@@ -23,6 +23,19 @@ import {
 import { FILE_SERVICE } from "../TokenServices/Project.Token";
 import { GuardMiddleware } from "../middlewares/guard.middleware";
 
+// Multipart fields arrive as strings; Number(NaN) fails id() validation in the service.
+const optNum = (value: unknown) =>
+  value === undefined ||
+  value === null ||
+  value === "" ||
+  value === "null" ||
+  value === "undefined"
+    ? undefined
+    : Number(value);
+
+const optStr = (value: unknown) =>
+  typeof value === "string" && !value.trim() ? undefined : (value as string | undefined);
+
 @Controller("file")
 @UseGuards(GuardMiddleware)
 @Injectable()
@@ -68,26 +81,21 @@ export class FileController {
   )
   async createFile(
     @UploadedFile() file: UploadedFileData | undefined,
-    @Body() body: Record<string, any>,
+    @Body() body: Record<string, any> = {},
     @Headers("authorization") authorization?: string,
   ) {
-    // Multipart fields arrive as strings; Number(NaN) fails id() validation below.
-    const num = (value: unknown) =>
-      value === undefined || value === null || value === ""
-        ? undefined
-        : Number(value);
     return this.fileService.createFile(
       {
-        projectId: num(body.projectId),
-        taskId: num(body.taskId),
-        folderId: num(body.folderId),
-        folder: body.folder,
-        fileName: body.fileName,
-        originalName: body.originalName,
-        mimeType: body.mimeType,
-        size: num(body.size),
-        url: body.url,
-        description: body.description,
+        projectId: optNum(body?.projectId),
+        taskId: optNum(body?.taskId),
+        folderId: optNum(body?.folderId),
+        folder: optStr(body?.folder),
+        fileName: optStr(body?.fileName),
+        originalName: optStr(body?.originalName),
+        mimeType: optStr(body?.mimeType),
+        size: optNum(body?.size),
+        url: optStr(body?.url),
+        description: body?.description,
       },
       authorization?.replace(/^Bearer\s+/i, ""),
       file,
@@ -125,14 +133,12 @@ export class FileController {
     },
     @Headers("authorization") authorization?: string,
   ) {
-    const num = (v: unknown) =>
-      v === undefined || v === null || v === "" ? undefined : Number(v);
     return this.fileService.createFolder(
       {
-        name: body.name,
-        parentId: num(body.parentId),
-        projectId: num(body.projectId),
-        taskId: num(body.taskId),
+        name: body?.name,
+        parentId: optNum(body?.parentId),
+        projectId: optNum(body?.projectId),
+        taskId: optNum(body?.taskId),
       },
       authorization?.replace(/^Bearer\s+/i, ""),
     );

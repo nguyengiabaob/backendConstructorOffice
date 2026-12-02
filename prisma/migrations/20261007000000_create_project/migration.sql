@@ -1,4 +1,4 @@
-CREATE TABLE `Project` (
+CREATE TABLE IF NOT EXISTS `Project` (
     `id` INTEGER NOT NULL AUTO_INCREMENT,
     `name` VARCHAR(191) NOT NULL,
     `projectCode` VARCHAR(191) NOT NULL,
@@ -23,8 +23,8 @@ CREATE TABLE `Project` (
     PRIMARY KEY (`id`)
 ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
-ALTER TABLE `Project` ADD CONSTRAINT `Project_createdBy_fkey`
-    FOREIGN KEY (`createdBy`) REFERENCES `User`(`id`) ON DELETE CASCADE ON UPDATE CASCADE;
+-- ALTER TABLE `Project` ADD CONSTRAINT `Project_createdBy_fkey`
+--     FOREIGN KEY (`createdBy`) REFERENCES `User`(`id`) ON DELETE CASCADE ON UPDATE CASCADE;
 
-ALTER TABLE `Project` ADD CONSTRAINT `Project_modifiedBy_fkey`
-    FOREIGN KEY (`modifiedBy`) REFERENCES `User`(`id`) ON DELETE SET NULL ON UPDATE CASCADE;
+-- ALTER TABLE `Project` ADD CONSTRAINT `Project_modifiedBy_fkey`
+--     FOREIGN KEY (`modifiedBy`) REFERENCES `User`(`id`) ON DELETE SET NULL ON UPDATE CASCADE;
