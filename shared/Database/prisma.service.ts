@@ -1,6 +1,6 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
 import { PrismaClient } from "@prisma/client";
-//moi
+//moi12
 @Injectable()
 export class PrismaService
   extends PrismaClient
