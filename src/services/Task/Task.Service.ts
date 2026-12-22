@@ -207,18 +207,27 @@ export class TaskService implements ITaskService {
   async createTask(
     data: CreateTaskData,
     accessToken?: string,
+    actorUserId?: number,
   ): Promise<TaskData> {
     const values = this.normalize(data);
     if (!values.summary) throw new BadRequestException("Summary is required");
     const projectId = this.id(data.projectId);
     let reporterId: number;
-    try {
-      if (!accessToken) throw new Error();
-      reporterId = this.id(
-        Number(this.jwt.verify<{ sub: number }>(accessToken).sub),
-      );
-    } catch {
-      throw new UnauthorizedException("Invalid or missing access token");
+    if (actorUserId !== undefined) {
+      try {
+        reporterId = this.id(actorUserId);
+      } catch {
+        throw new UnauthorizedException("Invalid actor user ID");
+      }
+    } else {
+      try {
+        if (!accessToken) throw new Error();
+        reporterId = this.id(
+          Number(this.jwt.verify<{ sub: number }>(accessToken).sub),
+        );
+      } catch {
+        throw new UnauthorizedException("Invalid or missing access token");
+      }
     }
     return this.prisma.$transaction(async (db) => {
       const project = await db.project.findUnique({

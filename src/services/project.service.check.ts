@@ -51,6 +51,7 @@ async function checkCreateProject() {
 
 async function checkGetProjects() {
   const project = {
+    id: 7,
     name: "Central Park Residence",
     projectCode: "BF-2026-001",
     location: "Bangkok",
@@ -59,6 +60,9 @@ async function checkGetProjects() {
     budget: new Prisma.Decimal("2500.50"),
     expectedPersonnel: 25,
     imageUrl: null,
+    description: "Main tower",
+    managerIds: [1],
+    participantIds: [2],
   };
   let rows = [project];
   let expectedWhere: Prisma.ProjectWhereInput = { isDelete: false };
@@ -116,6 +120,7 @@ async function checkGetProjects() {
 
 async function checkGetProject() {
   const project = {
+    id: 7,
     name: "Central Park Residence",
     projectCode: "BF-2026-001",
     location: "Bangkok",
@@ -124,6 +129,9 @@ async function checkGetProject() {
     budget: new Prisma.Decimal("2500.50"),
     expectedPersonnel: 25,
     imageUrl: null,
+    description: "Main tower",
+    managerIds: [1],
+    participantIds: [2],
   };
   let found: typeof project | null = project;
   let queries = 0;

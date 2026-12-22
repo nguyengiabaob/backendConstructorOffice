@@ -9,7 +9,7 @@ import { JwtModule } from "@nestjs/jwt/dist/jwt.module";
   imports: [
     PrismaModule,
     JwtModule.register({
-      secret: "bao-it-key",
+      secret: process.env.ACCESS_TOKEN_SECRET || "bao-it-key",
       signOptions: { expiresIn: "1d" },
     }),
   ],

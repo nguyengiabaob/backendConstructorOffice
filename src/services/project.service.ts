@@ -11,6 +11,7 @@ import { PrismaService } from "../../shared/Database/prisma.service";
 import {
   CreateProjectData,
   IprojectService,
+  ProjectData,
   ProjectListData,
 } from "../IService/IProjectService";
 
@@ -62,6 +63,7 @@ export class ProjectServices implements IprojectService {
         take: pageSize,
         orderBy: { id: "desc" },
         select: {
+          id: true,
           name: true,
           projectCode: true,
           location: true,
@@ -70,6 +72,9 @@ export class ProjectServices implements IprojectService {
           budget: true,
           expectedPersonnel: true,
           imageUrl: true,
+          description: true,
+          managerIds: true,
+          participantIds: true,
         },
       }),
       this.prisma.project.count({ where }),
@@ -88,7 +93,7 @@ export class ProjectServices implements IprojectService {
     };
   }
 
-  public async getProject(id: number): Promise<CreateProjectData> {
+  public async getProject(id: number): Promise<ProjectData> {
     if (!Number.isSafeInteger(id) || id < 1) {
       throw new BadRequestException("Project ID must be a positive integer");
     }
@@ -96,6 +101,7 @@ export class ProjectServices implements IprojectService {
     const project = await this.prisma.project.findUnique({
       where: { id, isDelete: false },
       select: {
+        id: true,
         name: true,
         projectCode: true,
         location: true,
@@ -104,6 +110,9 @@ export class ProjectServices implements IprojectService {
         budget: true,
         expectedPersonnel: true,
         imageUrl: true,
+        description: true,
+        managerIds: true,
+        participantIds: true,
       },
     });
 
@@ -125,7 +134,10 @@ export class ProjectServices implements IprojectService {
       typeof data.projectCode !== "string" ||
       typeof data.location !== "string" ||
       (data.status !== undefined && typeof data.status !== "string") ||
-      (data.imageUrl !== undefined && typeof data.imageUrl !== "string")
+      (data.imageUrl !== undefined && typeof data.imageUrl !== "string") ||
+      (data.description !== undefined &&
+        data.description !== null &&
+        typeof data.description !== "string")
     ) {
       throw new BadRequestException(
         "Project name, code and location are required",
@@ -175,21 +187,39 @@ export class ProjectServices implements IprojectService {
       budget,
       expectedPersonnel,
       imageUrl: data.imageUrl?.trim() || null,
+      ...(data.description !== undefined
+        ? { description: data.description?.trim() || null }
+        : {}),
     };
   }
 
-  public async createProject(data: CreateProjectData, accessToken?: string) {
+  public async createProject(
+    data: CreateProjectData,
+    accessToken?: string,
+    actorUserId?: number,
+  ) {
     const projectData = this.normalizeProjectData(data);
-    if (!accessToken) {
-      throw new UnauthorizedException("Access token is required");
-    }
 
     let createdBy: number;
-    try {
-      createdBy = Number(this.jwt.verify<{ sub: number }>(accessToken).sub);
-      if (!Number.isInteger(createdBy) || createdBy < 1) throw new Error();
-    } catch {
-      throw new UnauthorizedException("Invalid or expired access token");
+    if (actorUserId !== undefined) {
+      if (
+        !Number.isSafeInteger(actorUserId) ||
+        actorUserId < 1 ||
+        actorUserId > 2147483647
+      ) {
+        throw new UnauthorizedException("Invalid actor user ID");
+      }
+      createdBy = actorUserId;
+    } else {
+      if (!accessToken) {
+        throw new UnauthorizedException("Access token is required");
+      }
+      try {
+        createdBy = Number(this.jwt.verify<{ sub: number }>(accessToken).sub);
+        if (!Number.isInteger(createdBy) || createdBy < 1) throw new Error();
+      } catch {
+        throw new UnauthorizedException("Invalid or expired access token");
+      }
     }
 
     try {

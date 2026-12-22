@@ -5,8 +5,17 @@ import { ProjectModule } from "./modules/projectModule";
 import { TaskModule } from "./modules/taskModule";
 import { FileModule } from "./modules/fileModule";
 import { LanguageModule } from "./modules/languageModule";
+import { AiModule } from "./modules/aiModule";
 @Global()
 @Module({
-  imports: [PrismaModule, AuthModule, ProjectModule, TaskModule, FileModule, LanguageModule],
+  imports: [
+    PrismaModule,
+    AuthModule,
+    ProjectModule,
+    TaskModule,
+    FileModule,
+    LanguageModule,
+    AiModule,
+  ],
 })
 export class AppModule {}

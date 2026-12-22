@@ -371,9 +371,12 @@ export class authServices {
       where: { id: userData.sub },
     });
     if (user) {
-      return Res.status(200).json({
-        ...user,
-      });
+      const {
+        password: _password,
+        verificationToken: _verificationToken,
+        ...safeUser
+      } = user;
+      return Res.status(200).json(safeUser);
     }
     return Res.status(404).json({
       message: "User not found",

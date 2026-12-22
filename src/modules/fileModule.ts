@@ -10,7 +10,7 @@ import { FileController } from "../controllers/file.controller";
   imports: [
     PrismaModule,
     JwtModule.register({
-      secret: "bao-it-key",
+      secret: process.env.ACCESS_TOKEN_SECRET || "bao-it-key",
       signOptions: { expiresIn: "1d" },
     }),
   ],
@@ -20,5 +20,6 @@ import { FileController } from "../controllers/file.controller";
       useClass: FileService,
     },
   ],
+  exports: [FILE_SERVICE],
 })
 export class FileModule {}

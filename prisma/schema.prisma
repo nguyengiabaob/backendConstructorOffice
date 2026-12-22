@@ -23,8 +23,10 @@ model User {
   reportedTasks     Task[]    @relation("TaskReporter")
   assignedTasks     Task[]    @relation("TaskAssignee")
   modifiedProjects  Project[] @relation("ProjectModifiedBy")
-  uploadedFiles     File[]    @relation("FileUploader")
-  createdFolders    Folder[]  @relation("FolderCreator")
+  uploadedFiles     File[]             @relation("FileUploader")
+  createdFolders    Folder[]           @relation("FolderCreator")
+  aiConversations   AiConversation[]
+  aiActionProposals AiActionProposal[]
 }
 
 model Session {
@@ -195,4 +197,66 @@ model Translation {
 
   @@unique([companyId, lang, key])
   @@index([companyId, lang])
+}
+
+enum AiActionRiskLevel {
+  WRITE
+  DESTRUCTIVE
+}
+
+enum AiActionProposalStatus {
+  PENDING
+  EXECUTED
+  REJECTED
+  EXPIRED
+}
+
+model AiConversation {
+  id        Int                @id @default(autoincrement())
+  userId    Int
+  provider  String             @db.VarChar(50)
+  model     String             @db.VarChar(100)
+  title     String             @db.VarChar(191)
+  createdAt DateTime           @default(now())
+  updatedAt DateTime           @updatedAt
+  user      User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages  AiMessage[]
+  proposals AiActionProposal[]
+
+  @@index([userId])
+  @@index([updatedAt])
+}
+
+model AiMessage {
+  id              Int            @id @default(autoincrement())
+  conversationId  Int
+  role            String         @db.VarChar(20)
+  content         String         @db.LongText
+  toolCallsJson   Json?
+  toolResultsJson Json?
+  createdAt       DateTime       @default(now())
+  conversation    AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId])
+}
+
+model AiActionProposal {
+  id             Int                    @id @default(autoincrement())
+  conversationId Int
+  userId         Int
+  toolName       String                 @db.VarChar(100)
+  riskLevel      AiActionRiskLevel      @default(WRITE)
+  argsJson       Json
+  previewSummary String                 @db.Text
+  status         AiActionProposalStatus @default(PENDING)
+  resultJson     Json?
+  expiresAt      DateTime
+  confirmedAt    DateTime?
+  createdAt      DateTime               @default(now())
+  conversation   AiConversation         @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  user           User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId])
+  @@index([userId])
+  @@index([status])
 }

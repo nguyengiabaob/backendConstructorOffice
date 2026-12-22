@@ -57,6 +57,17 @@ export class FileService implements IFileService {
     }
   }
 
+  private resolveActorUserId(accessToken?: string, actorUserId?: number): number {
+    if (actorUserId !== undefined) {
+      try {
+        return this.id(actorUserId);
+      } catch {
+        throw new UnauthorizedException("Invalid actor user ID");
+      }
+    }
+    return this.authUserId(accessToken);
+  }
+
   private toData(file: File & { folderId?: number | null }): FileData {
     return {
       ...file,
@@ -249,6 +260,7 @@ export class FileService implements IFileService {
   async createFolder(
     input: string | CreateFolderData,
     accessToken?: string,
+    actorUserId?: number,
   ): Promise<FolderData> {
     const data: CreateFolderData =
       typeof input === "string" ? { name: input } : input;
@@ -258,7 +270,7 @@ export class FileService implements IFileService {
       );
     }
     const folderName = data.name.trim().replace(/[<>:"|?*\0/\\]/g, "_");
-    const createdBy = accessToken ? this.authUserId(accessToken) : 1;
+    const createdBy = this.resolveActorUserId(accessToken, actorUserId);
 
     return (this.prisma as any).$transaction(async (db: any) => {
       const parent =
@@ -383,6 +395,7 @@ export class FileService implements IFileService {
     data: CreateFileData,
     accessToken?: string,
     file?: UploadedFileData,
+    actorUserId?: number,
   ): Promise<FileData> {
     const values = this.normalize(data);
     if (file && !file.buffer?.length)
@@ -390,7 +403,7 @@ export class FileService implements IFileService {
     const fileName =
       values.fileName ?? file?.originalname?.trim().slice(0, 191);
     if (!fileName) throw new BadRequestException("File name is required");
-    const uploadedBy = this.authUserId(accessToken);
+    const uploadedBy = this.resolveActorUserId(accessToken, actorUserId);
     const projectId = data.projectId != null ? this.id(data.projectId) : null;
     const baseDir = this.folderDir(data.folder);
     const storedName = file

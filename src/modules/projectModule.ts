@@ -10,7 +10,7 @@ import { PROJECT_SERVICE } from "../TokenServices/Project.Token";
   imports: [
     PrismaModule,
     JwtModule.register({
-      secret: "bao-it-key",
+      secret: process.env.ACCESS_TOKEN_SECRET || "bao-it-key",
       signOptions: { expiresIn: "1d" },
     }),
   ],
@@ -20,5 +20,6 @@ import { PROJECT_SERVICE } from "../TokenServices/Project.Token";
       useClass: ProjectServices,
     },
   ],
+  exports: [PROJECT_SERVICE],
 })
 export class ProjectModule {}
