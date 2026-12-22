@@ -5,7 +5,7 @@ import { ProjectModule } from "./modules/projectModule";
 import { TaskModule } from "./modules/taskModule";
 import { FileModule } from "./modules/fileModule";
 import { LanguageModule } from "./modules/languageModule";
-import { AiModule } from "./modules/aiModule";
+import { McpModule } from "./modules/mcpModule";
 @Global()
 @Module({
   imports: [
@@ -15,7 +15,7 @@ import { AiModule } from "./modules/aiModule";
     TaskModule,
     FileModule,
     LanguageModule,
-    AiModule,
+    McpModule,
   ],
 })
 export class AppModule {}

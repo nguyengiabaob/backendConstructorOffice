@@ -15,6 +15,15 @@ const startServer = async () => {
     app.enableCors({
       origin: "*", // hoặc http://localhost:5173
       methods: "GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS",
+      allowedHeaders: [
+        "Authorization",
+        "Content-Type",
+        "Accept",
+        "Mcp-Session-Id",
+        "Origin",
+        "X-Requested-With",
+      ],
+      exposedHeaders: ["Mcp-Session-Id"],
       credentials: true,
     });
     const config = new DocumentBuilder()

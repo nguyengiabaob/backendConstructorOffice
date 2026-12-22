@@ -1,9 +1,10 @@
 import { Module } from "@nestjs/common";
 import { JwtModule } from "@nestjs/jwt";
-import { AiController } from "../controllers/ai.controller";
-import { AiOrchestratorService } from "../services/AI/ai-orchestrator.service";
-import { LlmProviderRegistry } from "../services/AI/providers/llm-provider.registry";
-import { AiToolsRegistry } from "../services/AI/tools/ai-tools.registry";
+import { McpController } from "../controllers/mcp.controller";
+import { McpKeysController } from "../controllers/mcp-keys.controller";
+import { McpAuthGuard } from "../middlewares/mcp-auth.guard";
+import { McpAuthService } from "../services/MCP/mcp-auth.service";
+import { McpToolsService } from "../services/MCP/mcp-tools.service";
 import { FileModule } from "./fileModule";
 import { LanguageModule } from "./languageModule";
 import { PrismaModule } from "./prisma.module";
@@ -11,7 +12,8 @@ import { ProjectModule } from "./projectModule";
 import { TaskModule } from "./taskModule";
 
 @Module({
-  controllers: [AiController],
+  // Register McpKeysController before McpController so /mcp/keys and /mcp/audit bind first.
+  controllers: [McpKeysController, McpController],
   imports: [
     PrismaModule,
     ProjectModule,
@@ -23,6 +25,6 @@ import { TaskModule } from "./taskModule";
       signOptions: { expiresIn: "1d" },
     }),
   ],
-  providers: [LlmProviderRegistry, AiToolsRegistry, AiOrchestratorService],
+  providers: [McpAuthService, McpAuthGuard, McpToolsService],
 })
-export class AiModule {}
+export class McpModule {}
