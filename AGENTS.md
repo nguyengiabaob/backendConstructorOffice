@@ -30,3 +30,22 @@ Take the first option that fully works:
 Never cut: validation at trust boundaries, error handling that prevents data loss, security, accessibility, the calibration real hardware needs, anything the user asked for.
 
 (Yes, this file also applies to agents working on the ponytail repo itself. Especially to them.)
+
+## Tự động bàn giao kiểm thử cho Tester
+
+Mỗi khi chủ sở hữu gửi tin nhắn có chứa từ `test` (hoặc sau khi sửa xong và yêu cầu test), agent làm việc trong repo `backendConstructorOffice` phải tự động chạy lệnh sau để đánh thức `Tester` thực hiện kiểm thử và báo đánh giá về chat của `Tester`:
+
+```powershell
+orca orchestration send --to bot:Tester --type handoff --subject 'Test backendConstructorOffice' --body '<tóm tắt file/tính năng vừa sửa và nội dung cần kiểm thử>'
+```
+
+Ví dụ lệnh PowerShell thực tế:
+
+```powershell
+orca orchestration send --to bot:Tester --type handoff --subject 'Test backendConstructorOffice' --body 'Đã sửa Services/ProjectService.cs và Controllers/ProjectController.cs (validate dữ liệu đầu vào khi tạo dự án). Cần kiểm thử API POST /api/projects với payload hợp lệ và thiếu trường bắt buộc.'
+```
+
+Lưu ý khi điền `--body`:
+- Thay phần trong dấu `<>` bằng tóm tắt thực tế các file/tính năng vừa thay đổi và nội dung cần kiểm thử.
+- Không đưa secret, token, password hoặc thông tin nhạy cảm vào `--body`.
+- Trong PowerShell, nếu nội dung `--body` (nằm trong dấu nháy đơn) có dấu nháy đơn `'`, phải escape thành hai dấu nháy đơn `''` (ví dụ: `'Kiểm tra lỗi ''projectId'' không hợp lệ'`).
