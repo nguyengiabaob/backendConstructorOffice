@@ -26,38 +26,50 @@ export const LLM_PROVIDER_CATALOG: readonly LlmProviderCatalogItem[] = [
     id: "google",
     label: "Google Gemini",
     models: [
-      { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash" },
-      { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
-      { id: "gemini-2.0-flash", label: "Gemini 2.0 Flash" },
-    ],
-  },
-  {
-    id: "anthropic",
-    label: "Anthropic Claude",
-    models: [
-      { id: "claude-sonnet-4-20250514", label: "Claude Sonnet 4" },
-      { id: "claude-3-7-sonnet-latest", label: "Claude 3.7 Sonnet" },
-      { id: "claude-3-5-haiku-latest", label: "Claude 3.5 Haiku" },
+      { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite" },
+      { id: "gemini-3.6-flash", label: "Gemini 3.6 Flash" },
+      { id: "gemini-3-flash-preview", label: "Gemini 3 Flash Preview" },
+      { id: "gemini-3.1-pro", label: "Gemini 3.1 Pro" },
     ],
   },
   {
     id: "openai",
     label: "OpenAI ChatGPT",
     models: [
-      { id: "gpt-4.1-mini", label: "GPT-4.1 Mini" },
-      { id: "gpt-4.1", label: "GPT-4.1" },
+      { id: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
+      { id: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
+      { id: "gpt-6-luna", label: "GPT-6 Luna" },
+      { id: "gpt-4.1-mini", label: "GPT-4.1 mini" },
       { id: "gpt-4o", label: "GPT-4o" },
-      { id: "o4-mini", label: "o4-mini" },
+    ],
+  },
+  {
+    id: "anthropic",
+    label: "Anthropic Claude",
+    models: [
+      { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" },
+      { id: "claude-haiku-5-5", label: "Claude Haiku 5.5" },
+      { id: "claude-opus-5-6", label: "Claude Opus 5.6" },
+      { id: "claude-sonnet-4-20250514", label: "Claude Sonnet 4" },
     ],
   },
   {
     id: "openrouter",
     label: "OpenRouter",
     models: [
-      { id: "google/gemini-2.5-flash", label: "Google Gemini 2.5 Flash" },
-      { id: "anthropic/claude-sonnet-4", label: "Anthropic Claude Sonnet 4" },
-      { id: "openai/gpt-4.1", label: "OpenAI GPT-4.1" },
-      { id: "deepseek/deepseek-chat-v3-0324", label: "DeepSeek Chat V3" },
+      {
+        id: "google/gemini-3.5-flash-lite",
+        label: "Gemini 3.5 Flash-Lite (OpenRouter)",
+      },
+      {
+        id: "anthropic/claude-sonnet-5-6",
+        label: "Claude Sonnet 5.6 (OpenRouter)",
+      },
+      { id: "openai/gpt-6.2-sol", label: "GPT-6.2 Sol (OpenRouter)" },
+      {
+        id: "deepseek/deepseek-chat-v3-0324",
+        label: "DeepSeek V3 (OpenRouter)",
+      },
     ],
   },
 ] as const;
@@ -68,9 +80,14 @@ export class ByokModelFactory {
     return LLM_PROVIDER_CATALOG;
   }
 
+  public getCatalogModels(provider: LlmProviderId): LlmModelCatalogItem[] {
+    const entry = LLM_PROVIDER_CATALOG.find((p) => p.id === provider);
+    return entry ? entry.models.map((m) => ({ ...m })) : [];
+  }
+
   public getDefaultModel(provider: LlmProviderId): string {
     const entry = LLM_PROVIDER_CATALOG.find((p) => p.id === provider);
-    return entry?.models[0]?.id ?? "gemini-2.5-flash";
+    return entry?.models[0]?.id ?? "gemini-3.5-flash-lite";
   }
 
   public normalizeModelId(modelInput: unknown): string {

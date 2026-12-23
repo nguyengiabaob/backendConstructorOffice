@@ -12,7 +12,10 @@ import type { ILanguageService } from "../IService/ILanguageService";
 import type { IprojectService } from "../IService/IProjectService";
 import type { ITaskService } from "../IService/ITaskService";
 import { ByokModelFactory } from "./ChatWorkspace/byok-model.factory";
-import { ChatWorkspaceService } from "./ChatWorkspace/chat-workspace.service";
+import {
+  ChatWorkspaceService,
+  extractUpstreamProviderError,
+} from "./ChatWorkspace/chat-workspace.service";
 import { LlmKeyVaultService } from "./ChatWorkspace/llm-key-vault.service";
 import {
   McpBridgeService,
@@ -463,7 +466,18 @@ async function checkByokModelFactory() {
   const catalog = factory.getCatalog();
   assert.deepEqual(
     catalog.map((p) => p.id),
-    ["google", "anthropic", "openai", "openrouter"],
+    ["google", "openai", "anthropic", "openrouter"],
+  );
+  assert.equal(factory.getDefaultModel("google"), "gemini-3.5-flash-lite");
+  assert.equal(factory.getDefaultModel("openai"), "gpt-6.1-terra");
+  assert.equal(factory.getDefaultModel("anthropic"), "claude-sonnet-5-6");
+  assert.equal(
+    factory.getDefaultModel("openrouter"),
+    "google/gemini-3.5-flash-lite",
+  );
+  assert.equal(
+    factory.getCatalogModels("google").some((m) => m.id === "gemini-2.5-flash"),
+    false,
   );
 
   // Custom model IDs are accepted; overly long or invalid IDs are rejected.
@@ -476,10 +490,10 @@ async function checkByokModelFactory() {
 
   // Dynamic instantiation works for all 4 providers.
   for (const [provider, modelId] of [
-    ["google", "gemini-2.5-flash"],
-    ["anthropic", "claude-sonnet-4-20250514"],
-    ["openai", "gpt-4.1-mini"],
-    ["openrouter", "deepseek/deepseek-chat-v3-0324"],
+    ["google", "gemini-3.5-flash-lite"],
+    ["anthropic", "claude-sonnet-5-6"],
+    ["openai", "gpt-6.1-terra"],
+    ["openrouter", "google/gemini-3.5-flash-lite"],
   ] as const) {
     const model = factory.createModel(provider, modelId, "test-byok-key");
     assert.ok(model);
@@ -677,7 +691,7 @@ async function checkApprovalsOwnershipConcurrencyAndSseMissingKey() {
     {
       message: "List my projects",
       provider: "openai",
-      model: "gpt-4.1-mini",
+      model: "gpt-6.1-terra",
       language: "en",
     },
     fakeSse.res,
@@ -690,11 +704,169 @@ async function checkApprovalsOwnershipConcurrencyAndSseMissingKey() {
   assert.match(fakeSse.getBody(), /MISSING_API_KEY/);
 }
 
+async function checkLiveModelDiscoveryAndUpstreamErrorFormatting() {
+  // 1. Upstream AI_APICallError & RetryError extraction + secret redaction
+  const notFoundErr = {
+    name: "AI_APICallError",
+    statusCode: 404,
+    message: "Not Found",
+    responseBody: JSON.stringify({
+      error: {
+        code: 404,
+        message:
+          "models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite",
+        status: "NOT_FOUND",
+      },
+    }),
+  };
+  const formatted404 = extractUpstreamProviderError(notFoundErr);
+  assert.equal(formatted404.code, "MODEL_NOT_FOUND");
+  assert.match(formatted404.message, /gemini-3\.5-flash-lite/);
+
+  const rawSecret = "AIzaSy-SecretKey-DoNotLeak-9999";
+  const authErr = {
+    name: "AI_APICallError",
+    statusCode: 401,
+    data: { error: { message: `API key not valid: ${rawSecret}` } },
+  };
+  const formatted401 = extractUpstreamProviderError(authErr, rawSecret);
+  assert.equal(formatted401.code, "INVALID_API_KEY");
+  assert.equal(formatted401.message.includes(rawSecret), false);
+  assert.match(formatted401.message, /\[REDACTED\]/);
+
+  const retryWrapped429 = {
+    name: "AI_RetryError",
+    message: "Failed after 3 attempts.",
+    lastError: {
+      name: "AI_APICallError",
+      statusCode: 429,
+      data: { error: { message: "Quota exceeded for requests per minute." } },
+    },
+  };
+  const formatted429 = extractUpstreamProviderError(retryWrapped429);
+  assert.equal(formatted429.code, "RATE_LIMIT");
+  assert.equal(formatted429.message, "Quota exceeded for requests per minute.");
+
+  // 2. Live model discovery & graceful fallback
+  const { prisma } = createInMemoryPrisma();
+  const { mcpToolsService } = createMockMcpToolsService(prisma);
+  const vault = new LlmKeyVaultService(prisma);
+  const factory = new ByokModelFactory();
+  const bridge = new McpBridgeService(mcpToolsService);
+  const service = new ChatWorkspaceService(prisma, vault, factory, bridge);
+
+  // No saved or ephemeral key -> returns static catalog
+  const noKeyResult = await service.listProviderModels(7, "google");
+  assert.equal(noKeyResult.source, "catalog");
+  assert.equal(noKeyResult.models[0].id, "gemini-3.5-flash-lite");
+
+  const originalFetch = globalThis.fetch;
+  try {
+    // Google live discovery: filters generateContent + gemini, strips models/, sorts newest/flash first
+    globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      if (target.includes("generativelanguage.googleapis.com")) {
+        const hdrs = init?.headers as Record<string, string>;
+        assert.equal(hdrs["x-goog-api-key"], rawSecret);
+        return new Response(
+          JSON.stringify({
+            models: [
+              {
+                name: "models/embedding-001",
+                displayName: "Embedding",
+                supportedGenerationMethods: ["embedContent"],
+              },
+              {
+                name: "models/gemini-3.1-pro",
+                displayName: "Gemini 3.1 Pro",
+                supportedGenerationMethods: ["generateContent"],
+              },
+              {
+                name: "models/gemini-3.5-flash-lite",
+                displayName: "Gemini 3.5 Flash-Lite",
+                supportedGenerationMethods: ["generateContent"],
+              },
+              {
+                name: "models/gemini-3.6-flash",
+                displayName: "Gemini 3.6 Flash",
+                supportedGenerationMethods: ["generateContent"],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (target.includes("api.openai.com")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: "gpt-6.2-sol", created: 2000 },
+              { id: "gpt-4o-realtime-preview", created: 2100 },
+              { id: "text-embedding-3-large", created: 1900 },
+              { id: "o4-mini", created: 1800 },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (target.includes("openrouter.ai")) {
+        const data = Array.from({ length: 60 }, (_, idx) => ({
+          id: `vendor/model-${idx}`,
+          name: `Vendor Model ${idx}`,
+        }));
+        return new Response(JSON.stringify({ data }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ error: { message: `Bad key ${rawSecret}` } }),
+        { status: 401 },
+      );
+    }) as typeof fetch;
+
+    const googleLive = await service.listProviderModels(7, "google", rawSecret);
+    assert.equal(googleLive.source, "live");
+    assert.deepEqual(
+      googleLive.models.map((m) => m.id),
+      ["gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro"],
+    );
+
+    const openaiLive = await service.listProviderModels(7, "openai", rawSecret);
+    assert.equal(openaiLive.source, "live");
+    assert.deepEqual(
+      openaiLive.models.map((m) => m.id),
+      ["gpt-6.2-sol", "o4-mini"],
+    );
+
+    const openrouterLive = await service.listProviderModels(
+      7,
+      "openrouter",
+      rawSecret,
+    );
+    assert.equal(openrouterLive.source, "live");
+    assert.equal(openrouterLive.models.length, 40);
+    assert.equal(openrouterLive.models[0].id, "google/gemini-3.5-flash-lite");
+
+    // Upstream 401 on anthropic falls back to static catalog with redacted warning
+    const anthropicFallback = await service.listProviderModels(
+      7,
+      "anthropic",
+      rawSecret,
+    );
+    assert.equal(anthropicFallback.source, "catalog");
+    assert.equal(anthropicFallback.models[0].id, "claude-sonnet-5-6");
+    assert.ok(anthropicFallback.warning);
+    assert.equal(anthropicFallback.warning.includes(rawSecret), false);
+    assert.match(anthropicFallback.warning, /\[REDACTED\]/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
 void (async () => {
   await checkKeyVaultEncryptionAndMasking();
   await checkByokModelFactory();
   await checkMcpBridgeModesAndAudit();
   await checkApprovalsOwnershipConcurrencyAndSseMissingKey();
+  await checkLiveModelDiscoveryAndUpstreamErrorFormatting();
   console.log("All Chat Workspace verification checks passed.");
 })().catch((err) => {
   console.error(err);

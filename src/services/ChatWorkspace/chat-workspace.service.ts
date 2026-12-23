@@ -18,7 +18,10 @@ import {
 import type { Response } from "express";
 import { PrismaService } from "../../../shared/Database/prisma.service";
 import type { McpActorContext } from "../MCP/mcp-auth.service";
-import { ByokModelFactory } from "./byok-model.factory";
+import {
+  ByokModelFactory,
+  type LlmModelCatalogItem,
+} from "./byok-model.factory";
 import {
   assertValidLlmProvider,
   LlmKeyVaultService,
@@ -39,6 +42,8 @@ const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 const MAX_TEXT_ATTACHMENT_CHARS = 150_000;
 const HISTORY_MESSAGE_LIMIT = 30;
 const APPROVAL_TTL_MS = 30 * 60 * 1000;
+const MODEL_DISCOVERY_TIMEOUT_MS = 6_000;
+const OPENROUTER_MAX_MODELS = 40;
 const MYOFFICE_MCP_TOOL_COUNT = 15;
 const DEFAULT_THREAD_TITLES = new Set(["New Chat", "Cuộc trò chuyện mới"]);
 
@@ -278,27 +283,146 @@ function buildSystemPrompt(
   ].join(" ");
 }
 
-function sanitizeErrorMessage(error: unknown, rawApiKey?: string | null): string {
-  let message = "An unexpected error occurred while processing the request.";
+export interface FormattedProviderError {
+  message: string;
+  code: string;
+}
+
+function redactSecret(text: string, rawApiKey?: string | null): string {
+  if (rawApiKey && rawApiKey.length >= 6) {
+    return text.split(rawApiKey).join("[REDACTED]");
+  }
+  return text;
+}
+
+function extractMessageFromBodyObject(body: unknown): string | null {
+  if (!body || typeof body !== "object") return null;
+  const rec = body as Record<string, unknown>;
+  if (rec.error && typeof rec.error === "object") {
+    const nested = (rec.error as Record<string, unknown>).message;
+    if (typeof nested === "string" && nested.trim()) return nested.trim();
+  }
+  if (typeof rec.error === "string" && rec.error.trim()) {
+    return rec.error.trim();
+  }
+  if (typeof rec.message === "string" && rec.message.trim()) {
+    return rec.message.trim();
+  }
+  return null;
+}
+
+function parseBodyErrorMessage(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    return extractMessageFromBodyObject(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+function statusCodeToErrorCode(statusCode: number | undefined): string {
+  if (statusCode === 404) return "MODEL_NOT_FOUND";
+  if (statusCode === 401 || statusCode === 403) return "INVALID_API_KEY";
+  if (statusCode === 429) return "RATE_LIMIT";
+  if (statusCode !== undefined && statusCode >= 400 && statusCode < 500) {
+    return "PROVIDER_BAD_REQUEST";
+  }
+  if (statusCode !== undefined && statusCode >= 500) {
+    return "PROVIDER_UNAVAILABLE";
+  }
+  return "PROVIDER_ERROR";
+}
+
+export function extractUpstreamProviderError(
+  error: unknown,
+  rawApiKey?: string | null,
+  fallbackCode = "PROVIDER_ERROR",
+): FormattedProviderError {
   if (error instanceof HttpException) {
     const resp = error.getResponse();
+    let msg = error.message;
     if (resp && typeof resp === "object") {
       const m = (resp as Record<string, unknown>).message;
-      if (Array.isArray(m)) message = m.join("; ");
-      else if (typeof m === "string") message = m;
+      if (Array.isArray(m)) msg = m.join("; ");
+      else if (typeof m === "string") msg = m;
     } else if (typeof resp === "string") {
-      message = resp;
-    } else {
-      message = error.message;
+      msg = resp;
     }
-  } else if (error instanceof Error && error.message) {
-    message = error.message;
+    const code =
+      error instanceof BadRequestException
+        ? "BAD_REQUEST"
+        : error instanceof ForbiddenException
+          ? "FORBIDDEN"
+          : error instanceof NotFoundException
+            ? "NOT_FOUND"
+            : fallbackCode;
+    return { message: redactSecret(msg, rawApiKey), code };
   }
 
-  if (rawApiKey && rawApiKey.length >= 6) {
-    message = message.split(rawApiKey).join("[REDACTED]");
+  // Unwrap AI SDK RetryError to inspect the underlying AI_APICallError.
+  let target: unknown = error;
+  if (target && typeof target === "object") {
+    const rec = target as Record<string, unknown>;
+    if (rec.lastError) {
+      target = rec.lastError;
+    } else if (Array.isArray(rec.errors) && rec.errors.length > 0) {
+      target = rec.errors[rec.errors.length - 1];
+    }
   }
-  return message;
+
+  let statusCode: number | undefined;
+  let message: string | null = null;
+
+  if (target && typeof target === "object") {
+    const rec = target as Record<string, unknown>;
+    if (typeof rec.statusCode === "number") {
+      statusCode = rec.statusCode;
+    }
+    message =
+      extractMessageFromBodyObject(rec.data) ||
+      parseBodyErrorMessage(rec.responseBody) ||
+      (typeof rec.message === "string" && rec.message.trim()
+        ? rec.message.trim()
+        : null);
+  } else if (typeof target === "string" && target.trim()) {
+    message = target.trim();
+  }
+
+  const finalMessage = redactSecret(
+    message || "An unexpected error occurred while processing the request.",
+    rawApiKey,
+  );
+  const code =
+    statusCode !== undefined
+      ? statusCodeToErrorCode(statusCode)
+      : fallbackCode;
+
+  return { message: finalMessage, code };
+}
+
+function parseGeminiVersion(modelId: string): number {
+  const match = modelId.toLowerCase().match(/gemini-(\d+(?:\.\d+)?)/);
+  return match ? Number.parseFloat(match[1]) : 0;
+}
+
+function sortGoogleModels(models: LlmModelCatalogItem[]): LlmModelCatalogItem[] {
+  return [...models].sort((a, b) => {
+    const vDiff = parseGeminiVersion(b.id) - parseGeminiVersion(a.id);
+    if (vDiff !== 0) return vDiff;
+    const aFlash = a.id.toLowerCase().includes("flash") ? 0 : 1;
+    const bFlash = b.id.toLowerCase().includes("flash") ? 0 : 1;
+    if (aFlash !== bFlash) return aFlash - bFlash;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+function isOpenAiChatModel(id: string): boolean {
+  return (
+    /^(gpt-|o3|o4|chatgpt-)/i.test(id) &&
+    !/(realtime|transcribe|tts|audio|embedding|moderation|image|dall-e|whisper|instruct|search)/i.test(
+      id,
+    )
+  );
 }
 
 function writeSseEvent(res: Response, event: string, data: unknown): void {
@@ -337,6 +461,205 @@ export class ChatWorkspaceService {
         toolCount: MYOFFICE_MCP_TOOL_COUNT,
       },
     };
+  }
+
+  public async listProviderModels(
+    userId: number,
+    providerInput: unknown,
+    ephemeralApiKey?: unknown,
+  ): Promise<{
+    provider: LlmProviderId;
+    source: "live" | "catalog";
+    models: LlmModelCatalogItem[];
+    warning?: string;
+  }> {
+    const provider = assertValidLlmProvider(providerInput);
+    const staticCatalogModels = this.modelFactory.getCatalogModels(provider);
+
+    const apiKey = await this.keyVault.resolveRawKey(
+      userId,
+      provider,
+      ephemeralApiKey,
+    );
+    if (!apiKey) {
+      return {
+        provider,
+        source: "catalog",
+        models: staticCatalogModels,
+      };
+    }
+
+    try {
+      const models = await this.fetchLiveModels(
+        provider,
+        apiKey,
+        staticCatalogModels,
+      );
+      if (models.length === 0) {
+        return {
+          provider,
+          source: "catalog",
+          models: staticCatalogModels,
+          warning:
+            "Provider returned no compatible chat models; showing built-in catalog.",
+        };
+      }
+      return {
+        provider,
+        source: "live",
+        models,
+      };
+    } catch (error) {
+      const formatted = extractUpstreamProviderError(error, apiKey);
+      const warning =
+        formatted.message.length > 220
+          ? `${formatted.message.slice(0, 217)}...`
+          : formatted.message;
+      return {
+        provider,
+        source: "catalog",
+        models: staticCatalogModels,
+        warning,
+      };
+    }
+  }
+
+  private async fetchLiveModels(
+    provider: LlmProviderId,
+    apiKey: string,
+    staticCatalogModels: LlmModelCatalogItem[],
+  ): Promise<LlmModelCatalogItem[]> {
+    const signal = AbortSignal.timeout(MODEL_DISCOVERY_TIMEOUT_MS);
+
+    let url: string;
+    let headers: Record<string, string>;
+    switch (provider) {
+      case "google":
+        url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100";
+        headers = { "x-goog-api-key": apiKey };
+        break;
+      case "openai":
+        url = "https://api.openai.com/v1/models";
+        headers = { Authorization: `Bearer ${apiKey}` };
+        break;
+      case "anthropic":
+        url = "https://api.anthropic.com/v1/models";
+        headers = {
+          "x-api-key": apiKey,
+          "anthropic-version": "2023-06-01",
+        };
+        break;
+      case "openrouter":
+        url = "https://openrouter.ai/api/v1/models";
+        headers = { Authorization: `Bearer ${apiKey}` };
+        break;
+    }
+
+    const res = await fetch(url, { method: "GET", headers, signal });
+    const rawBody = await res.text();
+    if (!res.ok) {
+      const upstreamMsg =
+        parseBodyErrorMessage(rawBody) ||
+        `HTTP ${res.status} fetching ${provider} models`;
+      throw Object.assign(new Error(upstreamMsg), { statusCode: res.status });
+    }
+
+    const payload = JSON.parse(rawBody) as Record<string, unknown>;
+
+    if (provider === "google") {
+      const entries = Array.isArray(payload.models) ? payload.models : [];
+      const seen = new Set<string>();
+      const collected: LlmModelCatalogItem[] = [];
+      for (const item of entries) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const rawName = typeof rec.name === "string" ? rec.name : "";
+        const methods = Array.isArray(rec.supportedGenerationMethods)
+          ? rec.supportedGenerationMethods
+          : [];
+        if (
+          !methods.includes("generateContent") ||
+          !rawName.toLowerCase().includes("gemini")
+        ) {
+          continue;
+        }
+        const id = rawName.replace(/^models\//, "").trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const displayName =
+          typeof rec.displayName === "string" ? rec.displayName.trim() : "";
+        collected.push({ id, label: displayName || id });
+      }
+      return sortGoogleModels(collected);
+    }
+
+    if (provider === "openai") {
+      const entries = Array.isArray(payload.data) ? payload.data : [];
+      const rows: Array<{ id: string; created: number }> = [];
+      const seen = new Set<string>();
+      for (const item of entries) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const id = typeof rec.id === "string" ? rec.id.trim() : "";
+        if (!id || seen.has(id) || !isOpenAiChatModel(id)) continue;
+        seen.add(id);
+        rows.push({
+          id,
+          created: typeof rec.created === "number" ? rec.created : 0,
+        });
+      }
+      rows.sort((a, b) => b.created - a.created || a.id.localeCompare(b.id));
+      return rows.map((r) => ({ id: r.id, label: r.id }));
+    }
+
+    if (provider === "anthropic") {
+      const entries = Array.isArray(payload.data) ? payload.data : [];
+      const rows: Array<{ id: string; label: string; createdMs: number }> = [];
+      const seen = new Set<string>();
+      for (const item of entries) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const id = typeof rec.id === "string" ? rec.id.trim() : "";
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const displayName =
+          typeof rec.display_name === "string" ? rec.display_name.trim() : "";
+        const createdMs =
+          typeof rec.created_at === "string"
+            ? Date.parse(rec.created_at) || 0
+            : 0;
+        rows.push({ id, label: displayName || id, createdMs });
+      }
+      rows.sort((a, b) => b.createdMs - a.createdMs);
+      return rows.map(({ id, label }) => ({ id, label }));
+    }
+
+    // openrouter: keep recommended models at top, cap total at 40.
+    const entries = Array.isArray(payload.data) ? payload.data : [];
+    const liveById = new Map<string, LlmModelCatalogItem>();
+    for (const item of entries) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const id = typeof rec.id === "string" ? rec.id.trim() : "";
+      if (!id || liveById.has(id)) continue;
+      const name = typeof rec.name === "string" ? rec.name.trim() : "";
+      liveById.set(id, { id, label: name || id });
+    }
+
+    const result: LlmModelCatalogItem[] = [];
+    const seen = new Set<string>();
+    for (const recModel of staticCatalogModels) {
+      const live = liveById.get(recModel.id);
+      result.push(live ? { id: live.id, label: live.label } : recModel);
+      seen.add(recModel.id);
+    }
+    for (const live of liveById.values()) {
+      if (result.length >= OPENROUTER_MAX_MODELS) break;
+      if (seen.has(live.id)) continue;
+      seen.add(live.id);
+      result.push(live);
+    }
+    return result.slice(0, OPENROUTER_MAX_MODELS);
   }
 
   public async saveKey(
@@ -745,7 +1068,7 @@ export class ChatWorkspaceService {
       });
 
       let assistantText = "";
-      let streamErrorMessage: string | null = null;
+      let streamError: FormattedProviderError | null = null;
       const pendingApprovalSummaries: string[] = [];
 
       for await (const part of streamResult.fullStream) {
@@ -801,14 +1124,14 @@ export class ChatWorkspaceService {
             });
           }
         } else if (part.type === "error") {
-          streamErrorMessage = sanitizeErrorMessage(part.error, rawApiKey);
+          streamError = extractUpstreamProviderError(part.error, rawApiKey);
         }
       }
 
-      if (streamErrorMessage && !assistantText && pendingApprovalSummaries.length === 0) {
+      if (streamError && !assistantText && pendingApprovalSummaries.length === 0) {
         writeSseEvent(res, "error", {
-          code: "PROVIDER_ERROR",
-          message: streamErrorMessage,
+          code: streamError.code,
+          message: streamError.message,
         });
         res.end();
         return;
@@ -840,10 +1163,10 @@ export class ChatWorkspaceService {
         data: { updatedAt: new Date() },
       });
 
-      if (streamErrorMessage) {
+      if (streamError) {
         writeSseEvent(res, "error", {
-          code: "PROVIDER_ERROR",
-          message: streamErrorMessage,
+          code: streamError.code,
+          message: streamError.message,
         });
       }
 
@@ -853,17 +1176,14 @@ export class ChatWorkspaceService {
       });
     } catch (error) {
       if (!abortController.signal.aborted) {
-        const code =
-          error instanceof BadRequestException
-            ? "BAD_REQUEST"
-            : error instanceof ForbiddenException
-              ? "FORBIDDEN"
-              : error instanceof NotFoundException
-                ? "NOT_FOUND"
-                : "STREAM_ERROR";
+        const formatted = extractUpstreamProviderError(
+          error,
+          rawApiKey,
+          "STREAM_ERROR",
+        );
         writeSseEvent(res, "error", {
-          code,
-          message: sanitizeErrorMessage(error, rawApiKey),
+          code: formatted.code,
+          message: formatted.message,
         });
       }
     } finally {

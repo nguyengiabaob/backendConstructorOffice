@@ -25,6 +25,7 @@ const startServer = async () => {
         "Content-Type",
         "Accept",
         "Mcp-Session-Id",
+        "X-Ephemeral-Api-Key",
         "Origin",
         "X-Requested-With",
       ],

@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  Headers,
   Param,
   ParseIntPipe,
   Patch,
@@ -43,6 +44,19 @@ export class ChatWorkspaceController {
   @Get("providers")
   getProviders(@Req() req: Request) {
     return this.chatWorkspaceService.getProviders(extractChatActor(req).userId);
+  }
+
+  @Get("providers/:provider/models")
+  getProviderModels(
+    @Req() req: Request,
+    @Param("provider") provider: string,
+    @Headers("x-ephemeral-api-key") ephemeralApiKey?: string,
+  ) {
+    return this.chatWorkspaceService.listProviderModels(
+      extractChatActor(req).userId,
+      provider,
+      ephemeralApiKey,
+    );
   }
 
   @Post("keys")
