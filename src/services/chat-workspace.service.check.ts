@@ -25,6 +25,7 @@ import {
   normalizeInputSchema,
   type ChatToolEvent,
 } from "./ChatWorkspace/mcp-bridge.service";
+import { shouldAttachMcpTools } from "./ChatWorkspace/mcp-intent-router";
 import { McpToolsService } from "./MCP/mcp-tools.service";
 
 interface StoredLlmKey {
@@ -177,17 +178,23 @@ function createInMemoryPrisma() {
             return true;
           })
           .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime()),
-      findUnique: async ({ where, include }: any) => {
+      findUnique: async ({ where, include, select }: any) => {
         const thread = threads.get(where.id);
         if (!thread) return null;
-        if (!include) return { ...thread };
-        return {
-          ...thread,
-          messages: messages.filter((m) => m.threadId === thread.id),
-          approvals: Array.from(approvals.values()).filter(
-            (a) => a.threadId === thread.id,
-          ),
-        };
+        const threadMessages = messages.filter((m) => m.threadId === thread.id);
+        if (include) {
+          return {
+            ...thread,
+            messages: threadMessages,
+            approvals: Array.from(approvals.values()).filter(
+              (a) => a.threadId === thread.id,
+            ),
+          };
+        }
+        if (select?._count) {
+          return { ...thread, _count: { messages: threadMessages.length } };
+        }
+        return { ...thread };
       },
       update: async ({ where, data }: any) => {
         const thread = threads.get(where.id)!;
@@ -217,10 +224,33 @@ function createInMemoryPrisma() {
         messages.push(msg);
         return { ...msg };
       },
-      findMany: async ({ where }: any) =>
-        messages.filter((m) => m.threadId === where.threadId),
+      findMany: async ({ where, orderBy, take }: any) => {
+        const list = messages.filter((m) => m.threadId === where.threadId);
+        const ordered =
+          orderBy?.createdAt === "desc" ? [...list].reverse() : [...list];
+        return typeof take === "number" ? ordered.slice(0, take) : ordered;
+      },
     },
     chatActionApproval: {
+      count: async ({ where }: any) => {
+        let count = 0;
+        for (const rec of approvals.values()) {
+          if (where?.threadId !== undefined && rec.threadId !== where.threadId) {
+            continue;
+          }
+          if (where?.userId !== undefined && rec.userId !== where.userId) {
+            continue;
+          }
+          if (where?.status !== undefined && rec.status !== where.status) {
+            continue;
+          }
+          if (where?.expiresAt?.gt && !(rec.expiresAt > where.expiresAt.gt)) {
+            continue;
+          }
+          count++;
+        }
+        return count;
+      },
       create: async ({ data }: any) => {
         const record: StoredApproval = {
           id: nextApprovalId++,
@@ -944,7 +974,8 @@ async function checkSanitizedToolSchemasAndSystemPrompt() {
 
   const disabledPrompt = buildSystemPrompt("vi", false, "approve");
   assert.match(disabledPrompt, /general-purpose AI assistant/i);
-  assert.match(disabledPrompt, /turned off/i);
+  assert.equal(/myoffice/i.test(disabledPrompt), false);
+  assert.equal(/LDN Design/i.test(disabledPrompt), false);
 
   // Unit check: recursive schema sanitization strips $schema, propertyNames, empty required, etc.
   const sanitizedCustom = normalizeInputSchema({
@@ -1318,6 +1349,323 @@ async function checkDualModeEndToEndStreaming() {
   }
 }
 
+async function checkMcpIntentRouterAndNoToolFastPath() {
+  // 1. Must NOT attach MCP (useMcp === false)
+  const mustNotAttachPrompts = [
+    "công ty long đại nam",
+    "bạn biết công ty long đại nam chứ",
+    "giới thiệu về Long Đại Nam",
+    "1 + 1 bằng mấy",
+    "Giải thích React useEffect là gì",
+    "Viết email xin nghỉ phép gửi sếp",
+    "Dịch đoạn văn này sang tiếng Anh: Xin chào",
+    "translate this sentence to English: Hello world",
+    "hướng dẫn tạo project React",
+    "khái niệm quản lý dự án là gì",
+    "file package.json là gì",
+  ];
+
+  for (const message of mustNotAttachPrompts) {
+    const decision = shouldAttachMcpTools({ message, mcpEnabled: true });
+    assert.equal(
+      decision.useMcp,
+      false,
+      `Expected useMcp=false for "${message}", got true (${decision.reason})`,
+    );
+  }
+
+  // Disabled mcpEnabled always returns false even for explicit workspace commands
+  assert.equal(
+    shouldAttachMcpTools({
+      message: "Liệt kê các dự án trong myoffice",
+      mcpEnabled: false,
+    }).useMcp,
+    false,
+  );
+
+  // 2. Must attach MCP (useMcp === true)
+  const mustAttachPrompts = [
+    "Liệt kê các dự án hiện tại",
+    "Tìm dự án Long Đại Nam trong hệ thống",
+    "Xem danh sách task ưu tiên cao đang mở",
+    "Tạo thư mục Hồ sơ nghiệm thu cho dự án số 1",
+    "Tìm nhân sự phụ trách dự án",
+    "Cập nhật bản dịch hệ thống i18n",
+    "Kiểm tra dữ liệu trong myoffice",
+    "search_projects",
+  ];
+
+  for (const message of mustAttachPrompts) {
+    const decision = shouldAttachMcpTools({ message, mcpEnabled: true });
+    assert.equal(
+      decision.useMcp,
+      true,
+      `Expected useMcp=true for "${message}", got false (${decision.reason})`,
+    );
+  }
+
+  // 3. Multi-turn follow-up continuity
+  assert.equal(
+    shouldAttachMcpTools({
+      message: "Xem chi tiết cái số 1",
+      mcpEnabled: true,
+      previousAssistantUsedTools: true,
+    }).useMcp,
+    true,
+  );
+  assert.equal(
+    shouldAttachMcpTools({
+      message: "ok tiếp tục",
+      mcpEnabled: true,
+      hasPendingApproval: true,
+    }).useMcp,
+    true,
+  );
+  assert.equal(
+    shouldAttachMcpTools({
+      message: "update it",
+      mcpEnabled: true,
+      previousAssistantUsedTools: true,
+    }).useMcp,
+    true,
+  );
+
+  // 4. Must NOT keep MCP on topic switch even when previous turn used tools
+  for (const switchedPrompt of [
+    "công ty long đại nam",
+    "bạn biết công ty long đại nam chứ",
+    "1 + 1 bằng mấy",
+  ]) {
+    assert.equal(
+      shouldAttachMcpTools({
+        message: switchedPrompt,
+        mcpEnabled: true,
+        previousAssistantUsedTools: true,
+      }).useMcp,
+      false,
+      `Topic switch "${switchedPrompt}" must drop MCP tools`,
+    );
+  }
+
+  // 5. End-to-end ChatWorkspaceService fast-path + multi-turn continuity + topic switch
+  const actor = { userId: 7, email: "bao@ldn.vn" };
+  const { prisma, auditLogs } = createInMemoryPrisma();
+  const { mcpToolsService } = createMockMcpToolsService(prisma);
+  const vault = new LlmKeyVaultService(prisma);
+  const bridge = new McpBridgeService(mcpToolsService);
+
+  let openSessionCalls = 0;
+  const origOpenSession = bridge.openSession.bind(bridge);
+  bridge.openSession = async (...args) => {
+    openSessionCalls++;
+    return origOpenSession(...args);
+  };
+
+  // Turn 1: "công ty long đại nam" with mcpEnabled=true -> NO MCP tools, clean general prompt
+  const generalModel = new MockLanguageModelV4({
+    provider: "google",
+    modelId: "gemini-3.5-flash-lite",
+    doStream: makeStreamResult([
+      { type: "text-start", id: "t-gen" },
+      {
+        type: "text-delta",
+        id: "t-gen",
+        delta: "Long Đại Nam là một doanh nghiệp tại Việt Nam.",
+      },
+      { type: "text-end", id: "t-gen" },
+      {
+        type: "finish",
+        finishReason: { unified: "stop", raw: undefined },
+        usage: MOCK_USAGE,
+      },
+    ]),
+  });
+  const factory = new ByokModelFactory();
+  factory.createModel = () => generalModel;
+  const service = new ChatWorkspaceService(prisma, vault, factory, bridge);
+
+  const sse1 = createFakeSseResponse();
+  await service.streamChat(
+    actor,
+    {
+      message: "công ty long đại nam",
+      provider: "google",
+      model: "gemini-3.5-flash-lite",
+      ephemeralApiKey: "test-byok-key",
+      mcpEnabled: true,
+      executionMode: "approve",
+      language: "vi",
+    },
+    sse1.res,
+  );
+
+  assert.equal(
+    openSessionCalls,
+    0,
+    "McpBridgeService.openSession must NOT be called for general entity prompt",
+  );
+  assert.equal(generalModel.doStreamCalls.length, 1);
+  const firstCall = generalModel.doStreamCalls[0];
+  assert.equal(
+    !firstCall.tools || firstCall.tools.length === 0,
+    true,
+    "streamText must not pass MCP tools on no-tool fast path",
+  );
+  const systemMsg = firstCall.prompt.find((p) => p.role === "system");
+  const systemText =
+    systemMsg && typeof systemMsg.content === "string" ? systemMsg.content : "";
+  assert.equal(/myoffice/i.test(systemText), false);
+  assert.equal(/LDN Design/i.test(systemText), false);
+  assert.equal(auditLogs.length, 0);
+
+  // Multi-turn test: workspace query -> contextual follow-up -> topic switch
+  const thread = await service.createThread(actor.userId, {
+    title: "Multi-turn Router Test",
+    provider: "google",
+    model: "gemini-3.5-flash-lite",
+    mcpEnabled: true,
+    executionMode: "approve",
+  });
+
+  // Step A: Workspace query attaches MCP and executes search_projects
+  const workspaceModel = new MockLanguageModelV4({
+    provider: "google",
+    modelId: "gemini-3.5-flash-lite",
+    doStream: [
+      makeStreamResult([
+        {
+          type: "tool-call",
+          toolCallId: "tc-mt-1",
+          toolName: "search_projects",
+          input: "{}",
+        },
+        {
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: undefined },
+          usage: MOCK_USAGE,
+        },
+      ]),
+      makeStreamResult([
+        { type: "text-start", id: "mt-1" },
+        { type: "text-delta", id: "mt-1", delta: "1. Landmark Tower (ID 1)" },
+        { type: "text-end", id: "mt-1" },
+        {
+          type: "finish",
+          finishReason: { unified: "stop", raw: undefined },
+          usage: MOCK_USAGE,
+        },
+      ]),
+    ],
+  });
+  factory.createModel = () => workspaceModel;
+  const sseA = createFakeSseResponse();
+  await service.streamChat(
+    actor,
+    {
+      threadId: thread.id,
+      message: "Liệt kê các dự án hiện tại",
+      provider: "google",
+      model: "gemini-3.5-flash-lite",
+      ephemeralApiKey: "test-byok-key",
+      mcpEnabled: true,
+      executionMode: "approve",
+      language: "vi",
+    },
+    sseA.res,
+  );
+  assert.equal(openSessionCalls, 1);
+
+  // Step B: Short follow-up "Xem chi tiết cái số 1" keeps MCP attached via previousAssistantUsedTools
+  const followupModel = new MockLanguageModelV4({
+    provider: "google",
+    modelId: "gemini-3.5-flash-lite",
+    doStream: [
+      makeStreamResult([
+        {
+          type: "tool-call",
+          toolCallId: "tc-mt-2",
+          toolName: "get_project",
+          input: JSON.stringify({ id: 1 }),
+        },
+        {
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: undefined },
+          usage: MOCK_USAGE,
+        },
+      ]),
+      makeStreamResult([
+        { type: "text-start", id: "mt-2" },
+        { type: "text-delta", id: "mt-2", delta: "Chi tiết Landmark Tower tại HCMC." },
+        { type: "text-end", id: "mt-2" },
+        {
+          type: "finish",
+          finishReason: { unified: "stop", raw: undefined },
+          usage: MOCK_USAGE,
+        },
+      ]),
+    ],
+  });
+  factory.createModel = () => followupModel;
+  const sseB = createFakeSseResponse();
+  await service.streamChat(
+    actor,
+    {
+      threadId: thread.id,
+      message: "Xem chi tiết cái số 1",
+      provider: "google",
+      model: "gemini-3.5-flash-lite",
+      ephemeralApiKey: "test-byok-key",
+      mcpEnabled: true,
+      executionMode: "approve",
+      language: "vi",
+    },
+    sseB.res,
+  );
+  assert.equal(openSessionCalls, 2);
+
+  // Step C: Topic switch "công ty long đại nam" drops MCP even though Step B used tools!
+  const switchModel = new MockLanguageModelV4({
+    provider: "google",
+    modelId: "gemini-3.5-flash-lite",
+    doStream: makeStreamResult([
+      { type: "text-start", id: "mt-3" },
+      { type: "text-delta", id: "mt-3", delta: "Trả lời tổng quát về Long Đại Nam." },
+      { type: "text-end", id: "mt-3" },
+      {
+        type: "finish",
+        finishReason: { unified: "stop", raw: undefined },
+        usage: MOCK_USAGE,
+      },
+    ]),
+  });
+  factory.createModel = () => switchModel;
+  const sseC = createFakeSseResponse();
+  await service.streamChat(
+    actor,
+    {
+      threadId: thread.id,
+      message: "công ty long đại nam",
+      provider: "google",
+      model: "gemini-3.5-flash-lite",
+      ephemeralApiKey: "test-byok-key",
+      mcpEnabled: true,
+      executionMode: "approve",
+      language: "vi",
+    },
+    sseC.res,
+  );
+  assert.equal(
+    openSessionCalls,
+    2,
+    "Topic switch after tool turn must not open McpBridgeService",
+  );
+  assert.equal(
+    !switchModel.doStreamCalls[0].tools ||
+      switchModel.doStreamCalls[0].tools.length === 0,
+    true,
+  );
+}
+
 void (async () => {
   await checkKeyVaultEncryptionAndMasking();
   await checkByokModelFactory();
@@ -1326,6 +1674,7 @@ void (async () => {
   await checkLiveModelDiscoveryAndUpstreamErrorFormatting();
   await checkSanitizedToolSchemasAndSystemPrompt();
   await checkDualModeEndToEndStreaming();
+  await checkMcpIntentRouterAndNoToolFastPath();
   console.log("All Chat Workspace verification checks passed.");
 })().catch((err) => {
   console.error(err);

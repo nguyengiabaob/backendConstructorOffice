@@ -34,6 +34,7 @@ import {
   type ChatToolEvent,
   type McpBridgeSession,
 } from "./mcp-bridge.service";
+import { shouldAttachMcpTools } from "./mcp-intent-router";
 
 const MAX_TITLE_LENGTH = 255;
 const MAX_MESSAGE_LENGTH = 50_000;
@@ -254,7 +255,7 @@ function parseAttachments(raw: unknown): ParsedAttachment[] {
 
 export function buildSystemPrompt(
   language: "vi" | "en",
-  mcpEnabled: boolean,
+  useMcp: boolean,
   executionMode: ChatExecutionMode,
 ): string {
   const langInstruction =
@@ -262,16 +263,16 @@ export function buildSystemPrompt(
       ? "Respond in clear, natural English unless the user writes in another language."
       : "Respond in clear, natural Vietnamese unless the user writes in another language.";
 
-  const generalAssistantRole =
-    "You are a helpful, capable general-purpose AI assistant inside ConstructorOffice (myoffice). Answer ANY general question freely, naturally, and thoroughly (coding, writing, math, analysis, general knowledge, brainstorming, or everyday conversation) using your own knowledge — just like ChatGPT, Gemini, or Claude. Never refuse general questions or claim you only know about myoffice.";
-
-  if (!mcpEnabled) {
+  if (!useMcp) {
     return [
-      generalAssistantRole,
+      "You are a helpful, knowledgeable general-purpose AI assistant.",
       langInstruction,
-      "myoffice workspace MCP tools are currently turned off for this thread, so answer from your general knowledge, conversation history, and any attached files; if the user asks for live workspace records, politely note they can enable myoffice MCP.",
+      "Answer naturally, accurately, and thoroughly across general knowledge, coding, writing, math, translation, analysis, and everyday conversation, using conversation context and any attached files when provided.",
     ].join(" ");
   }
+
+  const generalAssistantRole =
+    "You are a helpful, capable general-purpose AI assistant inside ConstructorOffice (myoffice). Answer ANY general question freely, naturally, and thoroughly (coding, writing, math, analysis, general knowledge, brainstorming, or everyday conversation) using your own knowledge — just like ChatGPT, Gemini, or Claude. Never refuse general questions or claim you only know about myoffice.";
 
   const modeNote =
     executionMode === "approve"
@@ -1001,9 +1002,35 @@ export class ChatWorkspaceService {
         where: { threadId },
         orderBy: { createdAt: "desc" },
         take: HISTORY_MESSAGE_LIMIT,
-        select: { role: true, content: true },
+        select: { role: true, content: true, toolEventsJson: true },
       });
       priorMessages.reverse();
+
+      const lastAssistantMessage = [...priorMessages]
+        .reverse()
+        .find((m) => m.role === "assistant");
+      const previousAssistantUsedTools =
+        Array.isArray(lastAssistantMessage?.toolEventsJson) &&
+        lastAssistantMessage.toolEventsJson.length > 0;
+
+      const hasPendingApproval =
+        mcpEnabled && priorMessages.length > 0
+          ? (await this.prisma.chatActionApproval.count({
+              where: {
+                threadId,
+                userId: actor.userId,
+                status: "PENDING",
+                expiresAt: { gt: new Date() },
+              },
+            })) > 0
+          : false;
+
+      const intentDecision = shouldAttachMcpTools({
+        message,
+        mcpEnabled,
+        previousAssistantUsedTools,
+        hasPendingApproval,
+      });
 
       await this.prisma.chatMessage.create({
         data: {
@@ -1045,7 +1072,7 @@ export class ChatWorkspaceService {
         authType: "jwt",
       };
 
-      if (mcpEnabled) {
+      if (intentDecision.useMcp) {
         bridgeSession = await this.mcpBridge.openSession(
           mcpActor,
           executionMode,
@@ -1064,9 +1091,13 @@ export class ChatWorkspaceService {
 
       const streamResult = streamText({
         model: languageModel,
-        system: buildSystemPrompt(language, mcpEnabled, executionMode),
+        system: buildSystemPrompt(
+          language,
+          intentDecision.useMcp,
+          executionMode,
+        ),
         messages,
-        tools: bridgeSession?.tools,
+        tools: intentDecision.useMcp ? bridgeSession?.tools : undefined,
         stopWhen: stepCountIs(8),
         abortSignal: abortController.signal,
       });
