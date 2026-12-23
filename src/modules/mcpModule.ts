@@ -26,5 +26,6 @@ import { TaskModule } from "./taskModule";
     }),
   ],
   providers: [McpAuthService, McpAuthGuard, McpToolsService],
+  exports: [McpToolsService],
 })
 export class McpModule {}

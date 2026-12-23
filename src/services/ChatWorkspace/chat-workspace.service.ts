@@ -1,0 +1,1056 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+  Injectable,
+  NotFoundException,
+} from "@nestjs/common";
+import type { Prisma } from "@prisma/client";
+import {
+  stepCountIs,
+  streamText,
+  type FilePart,
+  type ImagePart,
+  type ModelMessage,
+  type TextPart,
+} from "ai";
+import type { Response } from "express";
+import { PrismaService } from "../../../shared/Database/prisma.service";
+import type { McpActorContext } from "../MCP/mcp-auth.service";
+import { ByokModelFactory } from "./byok-model.factory";
+import {
+  assertValidLlmProvider,
+  LlmKeyVaultService,
+  type LlmProviderId,
+} from "./llm-key-vault.service";
+import {
+  McpBridgeService,
+  summarizeWriteToolCall,
+  type ChatExecutionMode,
+  type ChatToolEvent,
+  type McpBridgeSession,
+} from "./mcp-bridge.service";
+
+const MAX_TITLE_LENGTH = 255;
+const MAX_MESSAGE_LENGTH = 50_000;
+const MAX_ATTACHMENTS = 4;
+const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+const MAX_TEXT_ATTACHMENT_CHARS = 150_000;
+const HISTORY_MESSAGE_LIMIT = 30;
+const APPROVAL_TTL_MS = 30 * 60 * 1000;
+const MYOFFICE_MCP_TOOL_COUNT = 15;
+const DEFAULT_THREAD_TITLES = new Set(["New Chat", "Cuộc trò chuyện mới"]);
+
+export interface ChatAttachmentInput {
+  name?: unknown;
+  mimeType?: unknown;
+  dataBase64?: unknown;
+}
+
+export interface ChatAttachmentMeta {
+  name: string;
+  mimeType: string;
+  size: number;
+}
+
+export interface StreamChatInput {
+  threadId?: unknown;
+  message?: unknown;
+  provider?: unknown;
+  model?: unknown;
+  ephemeralApiKey?: unknown;
+  mcpEnabled?: unknown;
+  executionMode?: unknown;
+  language?: unknown;
+  attachments?: unknown;
+}
+
+export interface CreateThreadInput {
+  title?: unknown;
+  provider?: unknown;
+  model?: unknown;
+  mcpEnabled?: unknown;
+  executionMode?: unknown;
+}
+
+export interface UpdateThreadInput {
+  title?: unknown;
+  provider?: unknown;
+  model?: unknown;
+  mcpEnabled?: unknown;
+  executionMode?: unknown;
+}
+
+export interface ChatActor {
+  userId: number;
+  email?: string;
+}
+
+interface ParsedAttachment {
+  meta: ChatAttachmentMeta;
+  part: ImagePart | FilePart | TextPart;
+}
+
+function normalizeExecutionMode(
+  value: unknown,
+  fallback: ChatExecutionMode = "approve",
+): ChatExecutionMode {
+  if (value === undefined || value === null || value === "") return fallback;
+  if (value === "approve" || value === "auto") return value;
+  throw new BadRequestException(
+    `Invalid executionMode "${String(value)}". Expected "approve" or "auto".`,
+  );
+}
+
+function normalizeLanguage(value: unknown): "vi" | "en" {
+  return value === "en" ? "en" : "vi";
+}
+
+function normalizeTitle(value: unknown, fallback = "New Chat"): string {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== "string") {
+    throw new BadRequestException("title must be a string");
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return fallback;
+  if (trimmed.length > MAX_TITLE_LENGTH) {
+    throw new BadRequestException(
+      `title must be at most ${MAX_TITLE_LENGTH} characters`,
+    );
+  }
+  return trimmed;
+}
+
+function buildAutoTitle(
+  message: string,
+  attachments: ChatAttachmentMeta[],
+): string {
+  const firstLine = message
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  if (firstLine) {
+    const collapsed = firstLine.replace(/\s+/g, " ");
+    return collapsed.length > 72 ? `${collapsed.slice(0, 69)}...` : collapsed;
+  }
+  if (attachments.length > 0) {
+    return attachments[0].name.slice(0, 72);
+  }
+  return "New Chat";
+}
+
+function isTextMimeType(mimeType: string): boolean {
+  const normalized = mimeType.toLowerCase().split(";")[0].trim();
+  return (
+    normalized.startsWith("text/") ||
+    normalized === "application/json" ||
+    normalized === "application/xml" ||
+    normalized === "application/csv" ||
+    normalized === "application/x-yaml" ||
+    normalized === "application/yaml"
+  );
+}
+
+function parseAttachments(raw: unknown): ParsedAttachment[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new BadRequestException("attachments must be an array");
+  }
+  if (raw.length > MAX_ATTACHMENTS) {
+    throw new BadRequestException(
+      `At most ${MAX_ATTACHMENTS} attachments are allowed per message`,
+    );
+  }
+
+  const parsed: ParsedAttachment[] = [];
+  for (const item of raw as ChatAttachmentInput[]) {
+    if (!item || typeof item !== "object") {
+      throw new BadRequestException("Each attachment must be an object");
+    }
+    if (typeof item.name !== "string" || !item.name.trim()) {
+      throw new BadRequestException("Attachment name is required");
+    }
+    if (typeof item.mimeType !== "string" || !item.mimeType.trim()) {
+      throw new BadRequestException("Attachment mimeType is required");
+    }
+    if (typeof item.dataBase64 !== "string" || !item.dataBase64.trim()) {
+      throw new BadRequestException("Attachment dataBase64 is required");
+    }
+
+    const name = item.name.trim().slice(0, 255);
+    const mimeType = item.mimeType.trim().toLowerCase().slice(0, 120);
+    const base64Body = item.dataBase64
+      .trim()
+      .replace(/^data:[^;]+;base64,/i, "");
+
+    if (!base64Body) {
+      throw new BadRequestException(`Attachment "${name}" has empty content`);
+    }
+
+    const buffer = Buffer.from(base64Body, "base64");
+    if (buffer.byteLength === 0) {
+      throw new BadRequestException(
+        `Attachment "${name}" is not valid base64 content`,
+      );
+    }
+    if (buffer.byteLength > MAX_ATTACHMENT_BYTES) {
+      throw new BadRequestException(
+        `Attachment "${name}" exceeds the 5MB limit`,
+      );
+    }
+
+    const meta: ChatAttachmentMeta = {
+      name,
+      mimeType,
+      size: buffer.byteLength,
+    };
+
+    if (mimeType.startsWith("image/")) {
+      parsed.push({
+        meta,
+        part: {
+          type: "image",
+          image: buffer,
+          mediaType: mimeType,
+        },
+      });
+    } else if (mimeType === "application/pdf") {
+      parsed.push({
+        meta,
+        part: {
+          type: "file",
+          data: buffer,
+          filename: name,
+          mediaType: "application/pdf",
+        },
+      });
+    } else if (isTextMimeType(mimeType)) {
+      let text = buffer.toString("utf8");
+      if (text.length > MAX_TEXT_ATTACHMENT_CHARS) {
+        text = `${text.slice(0, MAX_TEXT_ATTACHMENT_CHARS)}\n...[truncated]`;
+      }
+      parsed.push({
+        meta,
+        part: {
+          type: "text",
+          text: `[Attached file: ${name} (${mimeType})]\n${text}`,
+        },
+      });
+    } else {
+      throw new BadRequestException(
+        `Unsupported attachment type "${mimeType}" for "${name}". Allowed: images, PDF, and plain text/JSON/CSV/Markdown.`,
+      );
+    }
+  }
+
+  return parsed;
+}
+
+function buildSystemPrompt(
+  language: "vi" | "en",
+  mcpEnabled: boolean,
+  executionMode: ChatExecutionMode,
+): string {
+  const langInstruction =
+    language === "en"
+      ? "Respond in clear, concise English unless the user explicitly writes in another language."
+      : "Respond in clear, concise Vietnamese unless the user explicitly writes in another language.";
+
+  if (!mcpEnabled) {
+    return [
+      "You are the AI assistant inside ConstructorOffice (myoffice), a construction project management workspace.",
+      langInstruction,
+      "Workspace MCP tools are currently disabled for this thread; answer from conversation context and attached files.",
+    ].join(" ");
+  }
+
+  const modeNote =
+    executionMode === "approve"
+      ? "Read tools execute immediately. Write tools (create/update projects, tasks, folders, translations) require user approval before taking effect — call the write tool with accurate parameters when the user asks to create or modify data, and never claim the change is already saved until approved."
+      : "Auto-execution mode is enabled: both read and write workspace tools execute directly when invoked. Be accurate and verify IDs with read tools before modifying records.";
+
+  return [
+    "You are the AI assistant inside ConstructorOffice (myoffice), a construction project management workspace.",
+    langInstruction,
+    "You are connected to the built-in myoffice MCP server for querying and managing projects, tasks, files, folders, users, and translations.",
+    modeNote,
+  ].join(" ");
+}
+
+function sanitizeErrorMessage(error: unknown, rawApiKey?: string | null): string {
+  let message = "An unexpected error occurred while processing the request.";
+  if (error instanceof HttpException) {
+    const resp = error.getResponse();
+    if (resp && typeof resp === "object") {
+      const m = (resp as Record<string, unknown>).message;
+      if (Array.isArray(m)) message = m.join("; ");
+      else if (typeof m === "string") message = m;
+    } else if (typeof resp === "string") {
+      message = resp;
+    } else {
+      message = error.message;
+    }
+  } else if (error instanceof Error && error.message) {
+    message = error.message;
+  }
+
+  if (rawApiKey && rawApiKey.length >= 6) {
+    message = message.split(rawApiKey).join("[REDACTED]");
+  }
+  return message;
+}
+
+function writeSseEvent(res: Response, event: string, data: unknown): void {
+  if (res.writableEnded) return;
+  res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+@Injectable()
+export class ChatWorkspaceService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly keyVault: LlmKeyVaultService,
+    private readonly modelFactory: ByokModelFactory,
+    private readonly mcpBridge: McpBridgeService,
+  ) {}
+
+  public async getProviders(userId: number) {
+    const statusMap = await this.keyVault.listProviderStatus(userId);
+    const providers = this.modelFactory.getCatalog().map((entry) => {
+      const keyStatus = statusMap.get(entry.id);
+      return {
+        id: entry.id,
+        label: entry.label,
+        hasKey: keyStatus?.hasKey ?? false,
+        keyHint: keyStatus?.keyHint ?? null,
+        updatedAt: keyStatus?.updatedAt ?? null,
+        models: entry.models,
+      };
+    });
+
+    return {
+      providers,
+      mcpBuiltIn: {
+        id: "myoffice",
+        label: "myoffice MCP",
+        toolCount: MYOFFICE_MCP_TOOL_COUNT,
+      },
+    };
+  }
+
+  public async saveKey(
+    userId: number,
+    body: { provider?: unknown; apiKey?: unknown; label?: unknown },
+  ) {
+    const saved = await this.keyVault.saveKey(
+      userId,
+      body?.provider,
+      body?.apiKey,
+      body?.label,
+    );
+    return {
+      provider: saved.provider,
+      hasKey: saved.hasKey,
+      keyHint: saved.keyHint,
+      updatedAt: saved.updatedAt,
+    };
+  }
+
+  public async deleteKey(userId: number, provider: string) {
+    return this.keyVault.deleteKey(userId, provider);
+  }
+
+  public async listThreads(userId: number, search?: string) {
+    const term = typeof search === "string" ? search.trim() : "";
+    const items = await this.prisma.chatThread.findMany({
+      where: {
+        userId,
+        ...(term ? { title: { contains: term } } : {}),
+      },
+      orderBy: { updatedAt: "desc" },
+      take: 100,
+      select: {
+        id: true,
+        title: true,
+        provider: true,
+        model: true,
+        mcpEnabled: true,
+        executionMode: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
+    return { items };
+  }
+
+  public async createThread(userId: number, input: CreateThreadInput) {
+    const provider: LlmProviderId =
+      input?.provider !== undefined && input?.provider !== null
+        ? assertValidLlmProvider(input.provider)
+        : "google";
+    const model =
+      input?.model !== undefined && input?.model !== null && input?.model !== ""
+        ? this.modelFactory.normalizeModelId(input.model)
+        : this.modelFactory.getDefaultModel(provider);
+    const title = normalizeTitle(input?.title, "New Chat");
+    const mcpEnabled =
+      input?.mcpEnabled !== undefined ? Boolean(input.mcpEnabled) : true;
+    const executionMode = normalizeExecutionMode(
+      input?.executionMode,
+      "approve",
+    );
+
+    return this.prisma.chatThread.create({
+      data: {
+        userId,
+        title,
+        provider,
+        model,
+        mcpEnabled,
+        executionMode,
+      },
+      select: {
+        id: true,
+        title: true,
+        provider: true,
+        model: true,
+        mcpEnabled: true,
+        executionMode: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
+  }
+
+  public async getThread(userId: number, threadId: number) {
+    const thread = await this.prisma.chatThread.findUnique({
+      where: { id: threadId },
+      include: {
+        messages: {
+          orderBy: { createdAt: "asc" },
+        },
+        approvals: {
+          orderBy: { createdAt: "asc" },
+        },
+      },
+    });
+
+    if (!thread) {
+      throw new NotFoundException(`Chat thread #${threadId} not found`);
+    }
+    if (thread.userId !== userId) {
+      throw new ForbiddenException("You do not own this chat thread");
+    }
+
+    const now = new Date();
+    const expiredIds = thread.approvals
+      .filter((a) => a.status === "PENDING" && a.expiresAt <= now)
+      .map((a) => a.id);
+
+    if (expiredIds.length > 0) {
+      await this.prisma.chatActionApproval.updateMany({
+        where: { id: { in: expiredIds }, status: "PENDING" },
+        data: { status: "EXPIRED" },
+      });
+    }
+
+    return {
+      id: thread.id,
+      title: thread.title,
+      provider: thread.provider,
+      model: thread.model,
+      mcpEnabled: thread.mcpEnabled,
+      executionMode: thread.executionMode,
+      messages: thread.messages,
+      approvals: thread.approvals.map((a) =>
+        expiredIds.includes(a.id) ? { ...a, status: "EXPIRED" } : a,
+      ),
+    };
+  }
+
+  public async updateThread(
+    userId: number,
+    threadId: number,
+    input: UpdateThreadInput,
+  ) {
+    const existing = await this.prisma.chatThread.findUnique({
+      where: { id: threadId },
+      select: { id: true, userId: true, provider: true },
+    });
+    if (!existing) {
+      throw new NotFoundException(`Chat thread #${threadId} not found`);
+    }
+    if (existing.userId !== userId) {
+      throw new ForbiddenException("You do not own this chat thread");
+    }
+
+    const data: Prisma.ChatThreadUpdateInput = {};
+    if (input?.title !== undefined) {
+      data.title = normalizeTitle(input.title, "New Chat");
+    }
+    if (input?.provider !== undefined) {
+      data.provider = assertValidLlmProvider(input.provider);
+    }
+    if (input?.model !== undefined) {
+      data.model = this.modelFactory.normalizeModelId(input.model);
+    }
+    if (input?.mcpEnabled !== undefined) {
+      data.mcpEnabled = Boolean(input.mcpEnabled);
+    }
+    if (input?.executionMode !== undefined) {
+      data.executionMode = normalizeExecutionMode(input.executionMode);
+    }
+
+    return this.prisma.chatThread.update({
+      where: { id: threadId },
+      data,
+      select: {
+        id: true,
+        title: true,
+        provider: true,
+        model: true,
+        mcpEnabled: true,
+        executionMode: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
+  }
+
+  public async deleteThread(userId: number, threadId: number) {
+    const existing = await this.prisma.chatThread.findUnique({
+      where: { id: threadId },
+      select: { id: true, userId: true },
+    });
+    if (!existing) {
+      throw new NotFoundException(`Chat thread #${threadId} not found`);
+    }
+    if (existing.userId !== userId) {
+      throw new ForbiddenException("You do not own this chat thread");
+    }
+
+    await this.prisma.chatThread.delete({ where: { id: threadId } });
+    return { id: threadId, deleted: true };
+  }
+
+  public async streamChat(
+    actor: ChatActor,
+    input: StreamChatInput,
+    res: Response,
+  ): Promise<void> {
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders();
+
+    const abortController = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    };
+    res.on("close", onClientClose);
+
+    let rawApiKey: string | null = null;
+    let bridgeSession: McpBridgeSession | null = null;
+
+    try {
+      const provider = assertValidLlmProvider(input?.provider);
+      const modelId = this.modelFactory.normalizeModelId(input?.model);
+      const executionMode = normalizeExecutionMode(
+        input?.executionMode,
+        "approve",
+      );
+      const mcpEnabled =
+        input?.mcpEnabled !== undefined ? Boolean(input.mcpEnabled) : true;
+      const language = normalizeLanguage(input?.language);
+      const parsedAttachments = parseAttachments(input?.attachments);
+
+      const message =
+        typeof input?.message === "string" ? input.message.trim() : "";
+      if (!message && parsedAttachments.length === 0) {
+        throw new BadRequestException(
+          "message or at least one attachment is required",
+        );
+      }
+      if (message.length > MAX_MESSAGE_LENGTH) {
+        throw new BadRequestException(
+          `message must be at most ${MAX_MESSAGE_LENGTH} characters`,
+        );
+      }
+
+      rawApiKey = await this.keyVault.resolveRawKey(
+        actor.userId,
+        provider,
+        input?.ephemeralApiKey,
+      );
+      if (!rawApiKey) {
+        writeSseEvent(res, "error", {
+          code: "MISSING_API_KEY",
+          message:
+            language === "en"
+              ? `No API key configured for provider "${provider}". Please add your BYOK API key in Settings or provide an ephemeral key.`
+              : `Chưa cấu hình API key cho nhà cung cấp "${provider}". Vui lòng thêm API key BYOK của bạn trong phần Cài đặt hoặc nhập khóa tạm thời.`,
+        });
+        res.end();
+        return;
+      }
+
+      const attachmentMetas = parsedAttachments.map((a) => a.meta);
+      let threadId: number;
+      let threadTitle: string;
+
+      if (input?.threadId !== undefined && input?.threadId !== null) {
+        const parsedId = Number(input.threadId);
+        if (!Number.isSafeInteger(parsedId) || parsedId < 1) {
+          throw new BadRequestException("threadId must be a positive integer");
+        }
+        const existing = await this.prisma.chatThread.findUnique({
+          where: { id: parsedId },
+          select: {
+            id: true,
+            userId: true,
+            title: true,
+            provider: true,
+            model: true,
+            mcpEnabled: true,
+            executionMode: true,
+            _count: { select: { messages: true } },
+          },
+        });
+        if (!existing) {
+          throw new NotFoundException(`Chat thread #${parsedId} not found`);
+        }
+        if (existing.userId !== actor.userId) {
+          throw new ForbiddenException("You do not own this chat thread");
+        }
+
+        const shouldAutoRename =
+          existing._count.messages === 0 &&
+          DEFAULT_THREAD_TITLES.has(existing.title);
+        const nextTitle = shouldAutoRename
+          ? buildAutoTitle(message, attachmentMetas)
+          : existing.title;
+
+        const updated = await this.prisma.chatThread.update({
+          where: { id: existing.id },
+          data: {
+            title: nextTitle,
+            provider,
+            model: modelId,
+            mcpEnabled,
+            executionMode,
+          },
+          select: { id: true, title: true },
+        });
+        threadId = updated.id;
+        threadTitle = updated.title;
+      } else {
+        const created = await this.prisma.chatThread.create({
+          data: {
+            userId: actor.userId,
+            title: buildAutoTitle(message, attachmentMetas),
+            provider,
+            model: modelId,
+            mcpEnabled,
+            executionMode,
+          },
+          select: { id: true, title: true },
+        });
+        threadId = created.id;
+        threadTitle = created.title;
+      }
+
+      writeSseEvent(res, "meta", {
+        threadId,
+        title: threadTitle,
+        provider,
+        model: modelId,
+      });
+
+      const priorMessages = await this.prisma.chatMessage.findMany({
+        where: { threadId },
+        orderBy: { createdAt: "desc" },
+        take: HISTORY_MESSAGE_LIMIT,
+        select: { role: true, content: true },
+      });
+      priorMessages.reverse();
+
+      await this.prisma.chatMessage.create({
+        data: {
+          threadId,
+          role: "user",
+          content: message,
+          attachmentsJson:
+            attachmentMetas.length > 0
+              ? (attachmentMetas as unknown as Prisma.InputJsonValue)
+              : undefined,
+        },
+      });
+
+      const messages: ModelMessage[] = priorMessages
+        .filter((m) => m.role === "user" || m.role === "assistant")
+        .map((m) => ({
+          role: m.role as "user" | "assistant",
+          content: m.content,
+        }));
+
+      if (parsedAttachments.length > 0) {
+        const parts: Array<TextPart | ImagePart | FilePart> = [];
+        if (message) {
+          parts.push({ type: "text", text: message });
+        }
+        for (const att of parsedAttachments) {
+          parts.push(att.part);
+        }
+        messages.push({ role: "user", content: parts });
+      } else {
+        messages.push({ role: "user", content: message });
+      }
+
+      const toolEventsById = new Map<string, ChatToolEvent>();
+      const mcpActor: McpActorContext = {
+        userId: actor.userId,
+        email: actor.email,
+        scopes: ["read", "write"],
+        authType: "jwt",
+      };
+
+      if (mcpEnabled) {
+        bridgeSession = await this.mcpBridge.openSession(
+          mcpActor,
+          executionMode,
+          (evt) => {
+            toolEventsById.set(evt.toolCallId, evt);
+            writeSseEvent(res, "tool_status", evt);
+          },
+        );
+      }
+
+      const languageModel = this.modelFactory.createModel(
+        provider,
+        modelId,
+        rawApiKey,
+      );
+
+      const streamResult = streamText({
+        model: languageModel,
+        system: buildSystemPrompt(language, mcpEnabled, executionMode),
+        messages,
+        tools: bridgeSession?.tools,
+        stopWhen: stepCountIs(8),
+        abortSignal: abortController.signal,
+      });
+
+      let assistantText = "";
+      let streamErrorMessage: string | null = null;
+      const pendingApprovalSummaries: string[] = [];
+
+      for await (const part of streamResult.fullStream) {
+        if (res.writableEnded) break;
+
+        if (part.type === "text-delta") {
+          if (part.text) {
+            assistantText += part.text;
+            writeSseEvent(res, "text_delta", { delta: part.text });
+          }
+        } else if (part.type === "tool-call") {
+          if (
+            executionMode === "approve" &&
+            bridgeSession?.isWriteTool(part.toolName)
+          ) {
+            const args =
+              part.input &&
+              typeof part.input === "object" &&
+              !Array.isArray(part.input)
+                ? (part.input as Record<string, unknown>)
+                : {};
+            const summary = summarizeWriteToolCall(part.toolName, args);
+            const expiresAt = new Date(Date.now() + APPROVAL_TTL_MS);
+
+            const approval = await this.prisma.chatActionApproval.create({
+              data: {
+                threadId,
+                userId: actor.userId,
+                toolName: part.toolName,
+                argsJson: args as Prisma.InputJsonValue,
+                summary,
+                status: "PENDING",
+                expiresAt,
+              },
+              select: {
+                id: true,
+                toolName: true,
+                argsJson: true,
+                summary: true,
+                status: true,
+                expiresAt: true,
+              },
+            });
+
+            pendingApprovalSummaries.push(summary);
+            writeSseEvent(res, "action_approval", {
+              id: approval.id,
+              toolName: approval.toolName,
+              args: approval.argsJson,
+              summary: approval.summary,
+              status: approval.status,
+              expiresAt: approval.expiresAt,
+            });
+          }
+        } else if (part.type === "error") {
+          streamErrorMessage = sanitizeErrorMessage(part.error, rawApiKey);
+        }
+      }
+
+      if (streamErrorMessage && !assistantText && pendingApprovalSummaries.length === 0) {
+        writeSseEvent(res, "error", {
+          code: "PROVIDER_ERROR",
+          message: streamErrorMessage,
+        });
+        res.end();
+        return;
+      }
+
+      if (!assistantText && pendingApprovalSummaries.length > 0) {
+        assistantText =
+          language === "en"
+            ? `Action awaiting your approval: ${pendingApprovalSummaries.join("; ")}`
+            : `Thao tác đang chờ bạn xác nhận: ${pendingApprovalSummaries.join("; ")}`;
+      }
+
+      const persistedToolEvents = Array.from(toolEventsById.values());
+      const assistantMessage = await this.prisma.chatMessage.create({
+        data: {
+          threadId,
+          role: "assistant",
+          content: assistantText,
+          toolEventsJson:
+            persistedToolEvents.length > 0
+              ? (persistedToolEvents as unknown as Prisma.InputJsonValue)
+              : undefined,
+        },
+        select: { id: true },
+      });
+
+      await this.prisma.chatThread.update({
+        where: { id: threadId },
+        data: { updatedAt: new Date() },
+      });
+
+      if (streamErrorMessage) {
+        writeSseEvent(res, "error", {
+          code: "PROVIDER_ERROR",
+          message: streamErrorMessage,
+        });
+      }
+
+      writeSseEvent(res, "done", {
+        threadId,
+        messageId: assistantMessage.id,
+      });
+    } catch (error) {
+      if (!abortController.signal.aborted) {
+        const code =
+          error instanceof BadRequestException
+            ? "BAD_REQUEST"
+            : error instanceof ForbiddenException
+              ? "FORBIDDEN"
+              : error instanceof NotFoundException
+                ? "NOT_FOUND"
+                : "STREAM_ERROR";
+        writeSseEvent(res, "error", {
+          code,
+          message: sanitizeErrorMessage(error, rawApiKey),
+        });
+      }
+    } finally {
+      res.off("close", onClientClose);
+      if (bridgeSession) {
+        await bridgeSession.close();
+      }
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  }
+
+  public async approveAction(actor: ChatActor, approvalId: number) {
+    const existing = await this.prisma.chatActionApproval.findUnique({
+      where: { id: approvalId },
+      select: {
+        id: true,
+        threadId: true,
+        userId: true,
+        toolName: true,
+        argsJson: true,
+        status: true,
+        expiresAt: true,
+      },
+    });
+
+    if (!existing) {
+      throw new NotFoundException(`Approval #${approvalId} not found`);
+    }
+    if (existing.userId !== actor.userId) {
+      throw new ForbiddenException("You do not own this approval request");
+    }
+    if (existing.status !== "PENDING") {
+      throw new ConflictException(
+        `Approval #${approvalId} is already ${existing.status}`,
+      );
+    }
+
+    const now = new Date();
+    if (existing.expiresAt <= now) {
+      await this.prisma.chatActionApproval.updateMany({
+        where: { id: approvalId, userId: actor.userId, status: "PENDING" },
+        data: { status: "EXPIRED" },
+      });
+      throw new BadRequestException(`Approval #${approvalId} has expired`);
+    }
+
+    // Atomic compare-and-swap prevents concurrent double execution of the same approval.
+    const claimed = await this.prisma.chatActionApproval.updateMany({
+      where: {
+        id: approvalId,
+        userId: actor.userId,
+        status: "PENDING",
+        expiresAt: { gt: now },
+      },
+      data: {
+        status: "APPROVED",
+        decidedAt: now,
+      },
+    });
+
+    if (claimed.count !== 1) {
+      throw new ConflictException(
+        `Approval #${approvalId} was already processed or expired`,
+      );
+    }
+
+    const mcpActor: McpActorContext = {
+      userId: actor.userId,
+      email: actor.email,
+      scopes: ["read", "write"],
+      authType: "jwt",
+    };
+
+    const execResult = await this.mcpBridge.executeApprovedTool(
+      mcpActor,
+      existing.toolName,
+      existing.argsJson,
+    );
+
+    const persistedResult = {
+      ok: execResult.ok,
+      data: execResult.data,
+      summary: execResult.summary,
+    };
+
+    await this.prisma.chatActionApproval.update({
+      where: { id: approvalId },
+      data: {
+        resultJson: persistedResult as unknown as Prisma.InputJsonValue,
+      },
+    });
+
+    const toolEvent: ChatToolEvent = {
+      toolCallId: `approval-${approvalId}`,
+      toolName: existing.toolName,
+      status: execResult.ok ? "done" : "error",
+      args:
+        existing.argsJson && typeof existing.argsJson === "object"
+          ? (existing.argsJson as Record<string, unknown>)
+          : {},
+      summary: execResult.summary,
+    };
+
+    await this.prisma.chatMessage.create({
+      data: {
+        threadId: existing.threadId,
+        role: "assistant",
+        content: execResult.ok
+          ? `Approved & executed ${execResult.summary}`
+          : `Approved ${existing.toolName}, but execution failed: ${execResult.summary}`,
+        toolEventsJson: [toolEvent] as unknown as Prisma.InputJsonValue,
+      },
+    });
+
+    await this.prisma.chatThread.update({
+      where: { id: existing.threadId },
+      data: { updatedAt: new Date() },
+    });
+
+    return {
+      id: approvalId,
+      toolName: existing.toolName,
+      status: "APPROVED",
+      result: execResult.data,
+      summary: execResult.summary,
+    };
+  }
+
+  public async rejectAction(
+    userId: number,
+    approvalId: number,
+    reason?: unknown,
+  ) {
+    const existing = await this.prisma.chatActionApproval.findUnique({
+      where: { id: approvalId },
+      select: {
+        id: true,
+        userId: true,
+        status: true,
+      },
+    });
+
+    if (!existing) {
+      throw new NotFoundException(`Approval #${approvalId} not found`);
+    }
+    if (existing.userId !== userId) {
+      throw new ForbiddenException("You do not own this approval request");
+    }
+    if (existing.status !== "PENDING") {
+      throw new ConflictException(
+        `Approval #${approvalId} is already ${existing.status}`,
+      );
+    }
+
+    const reasonText =
+      typeof reason === "string" && reason.trim()
+        ? reason.trim().slice(0, 500)
+        : undefined;
+
+    const now = new Date();
+    const updated = await this.prisma.chatActionApproval.updateMany({
+      where: { id: approvalId, userId, status: "PENDING" },
+      data: {
+        status: "REJECTED",
+        decidedAt: now,
+        ...(reasonText
+          ? {
+              resultJson: {
+                rejected: true,
+                reason: reasonText,
+              } as Prisma.InputJsonValue,
+            }
+          : {}),
+      },
+    });
+
+    if (updated.count !== 1) {
+      throw new ConflictException(
+        `Approval #${approvalId} was already processed`,
+      );
+    }
+
+    return {
+      id: approvalId,
+      status: "REJECTED",
+    };
+  }
+}

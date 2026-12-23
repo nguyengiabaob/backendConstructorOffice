@@ -27,6 +27,9 @@ model User {
   createdFolders    Folder[]      @relation("FolderCreator")
   mcpApiKeys        McpApiKey[]
   mcpAuditLogs      McpAuditLog[]
+  llmKeys           UserLlmKey[]
+  chatThreads       ChatThread[]
+  chatApprovals     ChatActionApproval[]
 }
 
 model Session {
@@ -234,4 +237,70 @@ model McpAuditLog {
   @@index([userId, createdAt])
   @@index([apiKeyId])
   @@index([toolName])
+}
+
+model UserLlmKey {
+  id           Int      @id @default(autoincrement())
+  userId       Int
+  provider     String   @db.VarChar(32)
+  label        String?  @db.VarChar(120)
+  keyHint      String   @db.VarChar(32)
+  encryptedKey String   @db.Text
+  iv           String   @db.VarChar(64)
+  authTag      String   @db.VarChar(64)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, provider])
+  @@index([userId])
+}
+
+model ChatThread {
+  id            Int                  @id @default(autoincrement())
+  userId        Int
+  title         String               @db.VarChar(255)
+  provider      String               @db.VarChar(32)
+  model         String               @db.VarChar(120)
+  mcpEnabled    Boolean              @default(true)
+  executionMode String               @default("approve") @db.VarChar(16)
+  createdAt     DateTime             @default(now())
+  updatedAt     DateTime             @updatedAt
+  user          User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages      ChatMessage[]
+  approvals     ChatActionApproval[]
+
+  @@index([userId, updatedAt])
+}
+
+model ChatMessage {
+  id              Int        @id @default(autoincrement())
+  threadId        Int
+  role            String     @db.VarChar(16)
+  content         String     @db.LongText
+  attachmentsJson Json?
+  toolEventsJson  Json?
+  createdAt       DateTime   @default(now())
+  thread          ChatThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+
+  @@index([threadId, createdAt])
+}
+
+model ChatActionApproval {
+  id         Int        @id @default(autoincrement())
+  threadId   Int
+  userId     Int
+  toolName   String     @db.VarChar(100)
+  argsJson   Json
+  summary    String     @db.Text
+  status     String     @default("PENDING") @db.VarChar(20)
+  resultJson Json?
+  expiresAt  DateTime
+  decidedAt  DateTime?
+  createdAt  DateTime   @default(now())
+  thread     ChatThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([threadId, createdAt])
+  @@index([userId, status])
 }

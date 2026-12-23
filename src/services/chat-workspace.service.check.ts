@@ -1,0 +1,702 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+} from "@nestjs/common";
+import type { Response } from "express";
+import type { PrismaService } from "../../shared/Database/prisma.service";
+import type { IFileService } from "../IService/IFileService";
+import type { ILanguageService } from "../IService/ILanguageService";
+import type { IprojectService } from "../IService/IProjectService";
+import type { ITaskService } from "../IService/ITaskService";
+import { ByokModelFactory } from "./ChatWorkspace/byok-model.factory";
+import { ChatWorkspaceService } from "./ChatWorkspace/chat-workspace.service";
+import { LlmKeyVaultService } from "./ChatWorkspace/llm-key-vault.service";
+import {
+  McpBridgeService,
+  type ChatToolEvent,
+} from "./ChatWorkspace/mcp-bridge.service";
+import { McpToolsService } from "./MCP/mcp-tools.service";
+
+interface StoredLlmKey {
+  id: number;
+  userId: number;
+  provider: string;
+  label: string | null;
+  keyHint: string;
+  encryptedKey: string;
+  iv: string;
+  authTag: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+interface StoredThread {
+  id: number;
+  userId: number;
+  title: string;
+  provider: string;
+  model: string;
+  mcpEnabled: boolean;
+  executionMode: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+interface StoredMessage {
+  id: number;
+  threadId: number;
+  role: string;
+  content: string;
+  attachmentsJson: unknown;
+  toolEventsJson: unknown;
+  createdAt: Date;
+}
+
+interface StoredApproval {
+  id: number;
+  threadId: number;
+  userId: number;
+  toolName: string;
+  argsJson: unknown;
+  summary: string;
+  status: string;
+  resultJson: unknown;
+  expiresAt: Date;
+  decidedAt: Date | null;
+  createdAt: Date;
+}
+
+interface StoredAuditLog {
+  id: number;
+  userId: number;
+  apiKeyId: number | null;
+  toolName: string;
+  riskLevel: string;
+  argsJson: unknown;
+  status: string;
+  errorMessage: string | null;
+  durationMs: number;
+  createdAt: Date;
+}
+
+function createInMemoryPrisma() {
+  const llmKeys = new Map<string, StoredLlmKey>();
+  const threads = new Map<number, StoredThread>();
+  const messages: StoredMessage[] = [];
+  const approvals = new Map<number, StoredApproval>();
+  const auditLogs: StoredAuditLog[] = [];
+
+  let nextKeyId = 1;
+  let nextThreadId = 1;
+  let nextMessageId = 1;
+  let nextApprovalId = 1;
+  let nextAuditId = 1;
+
+  const keySlot = (userId: number, provider: string) =>
+    `${userId}:${provider}`;
+
+  const prisma = {
+    userLlmKey: {
+      upsert: async ({ where, create, update }: any) => {
+        const slot = keySlot(
+          where.userId_provider.userId,
+          where.userId_provider.provider,
+        );
+        const now = new Date();
+        const existing = llmKeys.get(slot);
+        if (existing) {
+          Object.assign(existing, update, { updatedAt: now });
+          return { ...existing };
+        }
+        const record: StoredLlmKey = {
+          id: nextKeyId++,
+          userId: create.userId,
+          provider: create.provider,
+          label: create.label ?? null,
+          keyHint: create.keyHint,
+          encryptedKey: create.encryptedKey,
+          iv: create.iv,
+          authTag: create.authTag,
+          createdAt: now,
+          updatedAt: now,
+        };
+        llmKeys.set(slot, record);
+        return { ...record };
+      },
+      deleteMany: async ({ where }: any) => {
+        const slot = keySlot(where.userId, where.provider);
+        const existed = llmKeys.delete(slot);
+        return { count: existed ? 1 : 0 };
+      },
+      findMany: async ({ where }: any) =>
+        Array.from(llmKeys.values()).filter((r) => r.userId === where.userId),
+      findUnique: async ({ where }: any) => {
+        const slot = keySlot(
+          where.userId_provider.userId,
+          where.userId_provider.provider,
+        );
+        return llmKeys.get(slot) ?? null;
+      },
+    },
+    chatThread: {
+      create: async ({ data }: any) => {
+        const now = new Date();
+        const record: StoredThread = {
+          id: nextThreadId++,
+          userId: data.userId,
+          title: data.title,
+          provider: data.provider,
+          model: data.model,
+          mcpEnabled: data.mcpEnabled ?? true,
+          executionMode: data.executionMode ?? "approve",
+          createdAt: now,
+          updatedAt: now,
+        };
+        threads.set(record.id, record);
+        return { ...record };
+      },
+      findMany: async ({ where }: any) =>
+        Array.from(threads.values())
+          .filter((t) => {
+            if (t.userId !== where.userId) return false;
+            if (where.title?.contains) {
+              return t.title
+                .toLowerCase()
+                .includes(String(where.title.contains).toLowerCase());
+            }
+            return true;
+          })
+          .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime()),
+      findUnique: async ({ where, include }: any) => {
+        const thread = threads.get(where.id);
+        if (!thread) return null;
+        if (!include) return { ...thread };
+        return {
+          ...thread,
+          messages: messages.filter((m) => m.threadId === thread.id),
+          approvals: Array.from(approvals.values()).filter(
+            (a) => a.threadId === thread.id,
+          ),
+        };
+      },
+      update: async ({ where, data }: any) => {
+        const thread = threads.get(where.id)!;
+        Object.assign(thread, data, { updatedAt: data.updatedAt ?? new Date() });
+        return { ...thread };
+      },
+      delete: async ({ where }: any) => {
+        const thread = threads.get(where.id)!;
+        threads.delete(where.id);
+        for (const [id, approval] of approvals.entries()) {
+          if (approval.threadId === where.id) approvals.delete(id);
+        }
+        return thread;
+      },
+    },
+    chatMessage: {
+      create: async ({ data }: any) => {
+        const msg: StoredMessage = {
+          id: nextMessageId++,
+          threadId: data.threadId,
+          role: data.role,
+          content: data.content,
+          attachmentsJson: data.attachmentsJson ?? null,
+          toolEventsJson: data.toolEventsJson ?? null,
+          createdAt: new Date(),
+        };
+        messages.push(msg);
+        return { ...msg };
+      },
+      findMany: async ({ where }: any) =>
+        messages.filter((m) => m.threadId === where.threadId),
+    },
+    chatActionApproval: {
+      create: async ({ data }: any) => {
+        const record: StoredApproval = {
+          id: nextApprovalId++,
+          threadId: data.threadId,
+          userId: data.userId,
+          toolName: data.toolName,
+          argsJson: data.argsJson,
+          summary: data.summary,
+          status: data.status ?? "PENDING",
+          resultJson: data.resultJson ?? null,
+          expiresAt: data.expiresAt,
+          decidedAt: data.decidedAt ?? null,
+          createdAt: new Date(),
+        };
+        approvals.set(record.id, record);
+        return { ...record };
+      },
+      findUnique: async ({ where }: any) => approvals.get(where.id) ?? null,
+      update: async ({ where, data }: any) => {
+        const rec = approvals.get(where.id)!;
+        Object.assign(rec, data);
+        return { ...rec };
+      },
+      updateMany: async ({ where, data }: any) => {
+        let count = 0;
+        for (const rec of approvals.values()) {
+          if (where.id !== undefined) {
+            if (typeof where.id === "number" && rec.id !== where.id) continue;
+            if (
+              typeof where.id === "object" &&
+              Array.isArray(where.id.in) &&
+              !where.id.in.includes(rec.id)
+            ) {
+              continue;
+            }
+          }
+          if (where.userId !== undefined && rec.userId !== where.userId) {
+            continue;
+          }
+          if (where.status !== undefined && rec.status !== where.status) {
+            continue;
+          }
+          if (where.expiresAt?.gt && !(rec.expiresAt > where.expiresAt.gt)) {
+            continue;
+          }
+          Object.assign(rec, data);
+          count++;
+        }
+        return { count };
+      },
+    },
+    mcpAuditLog: {
+      create: async ({ data }: any) => {
+        const entry: StoredAuditLog = {
+          id: nextAuditId++,
+          userId: data.userId,
+          apiKeyId: data.apiKeyId ?? null,
+          toolName: data.toolName,
+          riskLevel: data.riskLevel,
+          argsJson: data.argsJson ?? null,
+          status: data.status,
+          errorMessage: data.errorMessage ?? null,
+          durationMs: data.durationMs ?? 0,
+          createdAt: new Date(),
+        };
+        auditLogs.push(entry);
+        return entry;
+      },
+    },
+    user: {
+      findMany: async () => [{ id: 7, name: "Bao", email: "bao@ldn.vn" }],
+    },
+  } as unknown as PrismaService;
+
+  return { prisma, llmKeys, threads, messages, approvals, auditLogs };
+}
+
+function createMockMcpToolsService(prisma: PrismaService) {
+  const writeExecutions: Array<{ tool: string; args: unknown[] }> = [];
+
+  const projectService = {
+    getProjects: async (search: string) => ({
+      data: [{ id: 1, name: "Landmark Tower", projectCode: "LT-01", search }],
+      page: 1,
+      pageSize: 10,
+      total: 1,
+      totalPages: 1,
+    }),
+    getProject: async (id: number) => ({
+      id,
+      name: "Landmark Tower",
+      projectCode: "LT-01",
+      location: "HCMC",
+    }),
+    createProject: async (...args: unknown[]) => {
+      writeExecutions.push({ tool: "create_project", args });
+      return { id: 100, ...(args[0] as object) };
+    },
+    updateProject: async (...args: unknown[]) => {
+      writeExecutions.push({ tool: "update_project", args });
+      return { id: args[0], ...(args[1] as object) };
+    },
+    deleteProject: async () => undefined,
+  } as unknown as IprojectService;
+
+  const taskService = {
+    getTasks: async () => ({ data: [], page: 1, pageSize: 10, total: 0, totalPages: 0 }),
+    getTask: async (id: number) => ({ id, summary: "Task 1" }) as any,
+    createTask: async (...args: unknown[]) => {
+      writeExecutions.push({ tool: "create_task", args });
+      return { id: 55, key: "LT-01-55", reporterId: args[2], ...(args[0] as object) } as any;
+    },
+    updateTask: async (...args: unknown[]) => {
+      writeExecutions.push({ tool: "update_task", args });
+      return { id: args[0], ...(args[1] as object) } as any;
+    },
+    deleteTask: async () => undefined,
+  } as unknown as ITaskService;
+
+  const fileService = {
+    getFiles: async () => ({ data: [], page: 1, pageSize: 10, total: 0, totalPages: 0 }),
+    getFile: async () => ({}) as any,
+    createFile: async () => ({}) as any,
+    updateFile: async () => ({}) as any,
+    deleteFile: async () => undefined,
+    createFolder: async (...args: unknown[]) => {
+      writeExecutions.push({ tool: "create_folder", args });
+      return { id: 77, ...(args[0] as object) } as any;
+    },
+    getFolders: async () => [],
+    updateFolder: async () => ({}) as any,
+    deleteFolder: async () => undefined,
+  } as unknown as IFileService;
+
+  const languageService = {
+    getLanguages: async () => [{ id: 1, code: "vi", name: "Vietnamese" }],
+    createLanguage: async () => ({}) as any,
+    deleteLanguage: async () => undefined,
+    getTranslations: async () => ({ hello: "Xin chao" }),
+    setTranslations: async (...args: unknown[]) => {
+      writeExecutions.push({ tool: "set_translations", args });
+      return { count: 1 };
+    },
+  } as unknown as ILanguageService;
+
+  const mcpToolsService = new McpToolsService(
+    projectService,
+    taskService,
+    fileService,
+    languageService,
+    prisma,
+  );
+
+  return { mcpToolsService, writeExecutions };
+}
+
+function createFakeSseResponse() {
+  const emitter = new EventEmitter();
+  const chunks: string[] = [];
+  const headers: Record<string, string> = {};
+  const res = Object.assign(emitter, {
+    writableEnded: false,
+    setHeader(name: string, value: string) {
+      headers[name.toLowerCase()] = value;
+    },
+    flushHeaders() {},
+    write(chunk: string) {
+      chunks.push(chunk);
+      return true;
+    },
+    end() {
+      res.writableEnded = true;
+    },
+  });
+  return {
+    res: res as unknown as Response,
+    headers,
+    getBody: () => chunks.join(""),
+  };
+}
+
+async function checkKeyVaultEncryptionAndMasking() {
+  const { prisma, llmKeys } = createInMemoryPrisma();
+  const vault = new LlmKeyVaultService(prisma);
+
+  const rawKey = "AIzaSyD-ExampleKey-9876543210-9f3a";
+  const enc1 = vault.encrypt(rawKey);
+  const enc2 = vault.encrypt(rawKey);
+
+  // Ciphertext must differ from plaintext and random IV must make each encryption unique.
+  assert.notEqual(enc1.encryptedKey, rawKey);
+  assert.equal(enc1.encryptedKey.includes(rawKey), false);
+  assert.notEqual(enc1.iv, enc2.iv);
+  assert.notEqual(enc1.encryptedKey, enc2.encryptedKey);
+  assert.equal(vault.decrypt(enc1), rawKey);
+  assert.equal(vault.decrypt(enc2), rawKey);
+
+  // Tampering with ciphertext or authTag must fail GCM verification.
+  const tamperedCipher = Buffer.from(enc1.encryptedKey, "base64");
+  tamperedCipher[0] ^= 0xff;
+  assert.throws(() =>
+    vault.decrypt({
+      ...enc1,
+      encryptedKey: tamperedCipher.toString("base64"),
+    }),
+  );
+
+  const tamperedTag = Buffer.from(enc1.authTag, "base64");
+  tamperedTag[0] ^= 0x01;
+  assert.throws(() =>
+    vault.decrypt({
+      ...enc1,
+      authTag: tamperedTag.toString("base64"),
+    }),
+  );
+
+  // Safe key hint masking.
+  assert.equal(vault.buildKeyHint(rawKey), "AIza...9f3a");
+  assert.equal(vault.buildKeyHint("abcd"), "****");
+  assert.equal(vault.buildKeyHint("sk-12345"), "sk...45");
+
+  // Save, resolve, ephemeral precedence, and delete.
+  const saved = await vault.saveKey(7, "google", rawKey, "My Gemini");
+  assert.equal(saved.hasKey, true);
+  assert.equal(saved.keyHint, "AIza...9f3a");
+  assert.equal("encryptedKey" in saved, false);
+  assert.equal(llmKeys.get("7:google")?.encryptedKey !== rawKey, true);
+
+  assert.equal(await vault.resolveRawKey(7, "google"), rawKey);
+  assert.equal(
+    await vault.resolveRawKey(7, "google", "ephemeral-override-key"),
+    "ephemeral-override-key",
+  );
+  assert.equal(await vault.resolveRawKey(7, "openai"), null);
+
+  await assert.rejects(
+    vault.saveKey(7, "invalid-provider", rawKey),
+    BadRequestException,
+  );
+
+  await vault.deleteKey(7, "google");
+  assert.equal(await vault.resolveRawKey(7, "google"), null);
+}
+
+async function checkByokModelFactory() {
+  const factory = new ByokModelFactory();
+  const catalog = factory.getCatalog();
+  assert.deepEqual(
+    catalog.map((p) => p.id),
+    ["google", "anthropic", "openai", "openrouter"],
+  );
+
+  // Custom model IDs are accepted; overly long or invalid IDs are rejected.
+  assert.equal(factory.normalizeModelId("  custom/model-v2  "), "custom/model-v2");
+  assert.throws(() => factory.normalizeModelId("   "), BadRequestException);
+  assert.throws(
+    () => factory.normalizeModelId("x".repeat(121)),
+    BadRequestException,
+  );
+
+  // Dynamic instantiation works for all 4 providers.
+  for (const [provider, modelId] of [
+    ["google", "gemini-2.5-flash"],
+    ["anthropic", "claude-sonnet-4-20250514"],
+    ["openai", "gpt-4.1-mini"],
+    ["openrouter", "deepseek/deepseek-chat-v3-0324"],
+  ] as const) {
+    const model = factory.createModel(provider, modelId, "test-byok-key");
+    assert.ok(model);
+  }
+}
+
+async function checkMcpBridgeModesAndAudit() {
+  const { prisma, auditLogs } = createInMemoryPrisma();
+  const { mcpToolsService, writeExecutions } = createMockMcpToolsService(prisma);
+  const bridge = new McpBridgeService(mcpToolsService);
+  const actor = {
+    userId: 7,
+    email: "bao@ldn.vn",
+    scopes: ["read", "write"] as ("read" | "write")[],
+    authType: "jwt" as const,
+  };
+
+  // 1. Approve mode: discover 15 tools; read tools have execute, write tools omit execute.
+  const approveEvents: ChatToolEvent[] = [];
+  const approveSession = await bridge.openSession(actor, "approve", (evt) =>
+    approveEvents.push(evt),
+  );
+  try {
+    assert.equal(approveSession.discoveredTools.length, 15);
+    assert.equal(Object.keys(approveSession.tools).length, 15);
+
+    const readTools = approveSession.discoveredTools.filter((t) => t.readOnly);
+    const writeTools = approveSession.discoveredTools.filter((t) => !t.readOnly);
+    assert.equal(readTools.length, 9);
+    assert.equal(writeTools.length, 6);
+
+    for (const rt of readTools) {
+      assert.equal(
+        typeof (approveSession.tools[rt.name] as any).execute,
+        "function",
+        `Read tool ${rt.name} must have execute`,
+      );
+      assert.equal(approveSession.isWriteTool(rt.name), false);
+    }
+    for (const wt of writeTools) {
+      assert.equal(
+        (approveSession.tools[wt.name] as any).execute,
+        undefined,
+        `Write tool ${wt.name} must omit execute in approve mode`,
+      );
+      assert.equal(approveSession.isWriteTool(wt.name), true);
+    }
+
+    // Execute a read tool through real InMemoryTransport MCP Client.
+    const readRes = await (approveSession.tools.search_projects as any).execute(
+      { search: "Landmark" },
+      { toolCallId: "tc-read-1" },
+    );
+    assert.equal(readRes.data[0].projectCode, "LT-01");
+    assert.equal(approveEvents.length, 2);
+    assert.equal(approveEvents[0].status, "running");
+    assert.equal(approveEvents[1].status, "done");
+    assert.equal(auditLogs[auditLogs.length - 1]?.toolName, "search_projects");
+    assert.equal(auditLogs[auditLogs.length - 1]?.status, "SUCCESS");
+  } finally {
+    await approveSession.close();
+  }
+
+  // 2. Auto mode: write tools DO have execute and write to McpAuditLog.
+  const autoEvents: ChatToolEvent[] = [];
+  const autoSession = await bridge.openSession(actor, "auto", (evt) =>
+    autoEvents.push(evt),
+  );
+  try {
+    assert.equal(
+      typeof (autoSession.tools.create_task as any).execute,
+      "function",
+    );
+    const created = await (autoSession.tools.create_task as any).execute(
+      { projectId: 1, summary: "Auto mode concrete check" },
+      { toolCallId: "tc-write-1" },
+    );
+    assert.equal(created.id, 55);
+    assert.equal(created.reporterId, 7);
+    assert.equal(writeExecutions.length, 1);
+    assert.equal(autoEvents[0].status, "running");
+    assert.equal(autoEvents[1].status, "done");
+    assert.equal(auditLogs[auditLogs.length - 1]?.toolName, "create_task");
+    assert.equal(auditLogs[auditLogs.length - 1]?.riskLevel, "WRITE");
+    assert.equal(auditLogs[auditLogs.length - 1]?.status, "SUCCESS");
+  } finally {
+    await autoSession.close();
+  }
+}
+
+async function checkApprovalsOwnershipConcurrencyAndSseMissingKey() {
+  const { prisma, approvals, auditLogs, messages } = createInMemoryPrisma();
+  const { mcpToolsService, writeExecutions } = createMockMcpToolsService(prisma);
+  const vault = new LlmKeyVaultService(prisma);
+  const factory = new ByokModelFactory();
+  const bridge = new McpBridgeService(mcpToolsService);
+  const service = new ChatWorkspaceService(prisma, vault, factory, bridge);
+
+  // Providers endpoint shape
+  const providersPayload = await service.getProviders(7);
+  assert.equal(providersPayload.providers.length, 4);
+  assert.equal(providersPayload.mcpBuiltIn.id, "myoffice");
+  assert.equal(providersPayload.mcpBuiltIn.toolCount, 15);
+
+  // Create thread & enforce ownership
+  const thread = await service.createThread(7, {
+    title: "Site A Ops",
+    provider: "google",
+    model: "gemini-2.5-flash",
+  });
+  await assert.rejects(service.getThread(999, thread.id), ForbiddenException);
+
+  // Seed pending approval for user 7
+  const pending = await prisma.chatActionApproval.create({
+    data: {
+      threadId: thread.id,
+      userId: 7,
+      toolName: "create_task",
+      argsJson: { projectId: 1, summary: "Approved site inspection" },
+      summary: "create_task (projectId=1, summary=Approved site inspection)",
+      status: "PENDING",
+      expiresAt: new Date(Date.now() + 30 * 60_000),
+    },
+  });
+
+  // Wrong user cannot approve or reject
+  await assert.rejects(
+    service.approveAction({ userId: 999 }, pending.id),
+    ForbiddenException,
+  );
+  await assert.rejects(
+    service.rejectAction(999, pending.id),
+    ForbiddenException,
+  );
+
+  // Atomic double-approval prevention: two concurrent approves -> exactly 1 succeeds & executes once
+  const [r1, r2] = await Promise.allSettled([
+    service.approveAction({ userId: 7, email: "bao@ldn.vn" }, pending.id),
+    service.approveAction({ userId: 7, email: "bao@ldn.vn" }, pending.id),
+  ]);
+  const fulfilled = [r1, r2].filter((r) => r.status === "fulfilled");
+  const rejected = [r1, r2].filter((r) => r.status === "rejected");
+  assert.equal(fulfilled.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.ok(
+    (rejected[0] as PromiseRejectedResult).reason instanceof ConflictException,
+  );
+  assert.equal(writeExecutions.length, 1);
+  assert.equal(approvals.get(pending.id)?.status, "APPROVED");
+  assert.equal(auditLogs[auditLogs.length - 1]?.toolName, "create_task");
+  assert.equal(auditLogs[auditLogs.length - 1]?.status, "SUCCESS");
+  assert.equal(messages.length, 1);
+
+  // Expired approval cannot be approved
+  const expired = await prisma.chatActionApproval.create({
+    data: {
+      threadId: thread.id,
+      userId: 7,
+      toolName: "create_folder",
+      argsJson: { name: "Old Docs" },
+      summary: "create_folder (name=Old Docs)",
+      status: "PENDING",
+      expiresAt: new Date(Date.now() - 5_000),
+    },
+  });
+  await assert.rejects(
+    service.approveAction({ userId: 7 }, expired.id),
+    BadRequestException,
+  );
+  assert.equal(approvals.get(expired.id)?.status, "EXPIRED");
+
+  // Reject pending approval works once, second reject conflicts
+  const toReject = await prisma.chatActionApproval.create({
+    data: {
+      threadId: thread.id,
+      userId: 7,
+      toolName: "create_folder",
+      argsJson: { name: "Skip Me" },
+      summary: "create_folder (name=Skip Me)",
+      status: "PENDING",
+      expiresAt: new Date(Date.now() + 30 * 60_000),
+    },
+  });
+  const rej = await service.rejectAction(7, toReject.id, "Not needed");
+  assert.deepEqual(rej, { id: toReject.id, status: "REJECTED" });
+  await assert.rejects(
+    service.rejectAction(7, toReject.id),
+    ConflictException,
+  );
+
+  // Streaming without saved or ephemeral BYOK key emits clean SSE MISSING_API_KEY error
+  const fakeSse = createFakeSseResponse();
+  await service.streamChat(
+    { userId: 7, email: "bao@ldn.vn" },
+    {
+      message: "List my projects",
+      provider: "openai",
+      model: "gpt-4.1-mini",
+      language: "en",
+    },
+    fakeSse.res,
+  );
+  assert.equal(
+    fakeSse.headers["content-type"],
+    "text/event-stream; charset=utf-8",
+  );
+  assert.match(fakeSse.getBody(), /event: error/);
+  assert.match(fakeSse.getBody(), /MISSING_API_KEY/);
+}
+
+void (async () => {
+  await checkKeyVaultEncryptionAndMasking();
+  await checkByokModelFactory();
+  await checkMcpBridgeModesAndAudit();
+  await checkApprovalsOwnershipConcurrencyAndSseMissingKey();
+  console.log("All Chat Workspace verification checks passed.");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

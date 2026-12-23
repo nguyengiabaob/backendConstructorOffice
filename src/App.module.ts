@@ -6,6 +6,7 @@ import { TaskModule } from "./modules/taskModule";
 import { FileModule } from "./modules/fileModule";
 import { LanguageModule } from "./modules/languageModule";
 import { McpModule } from "./modules/mcpModule";
+import { ChatWorkspaceModule } from "./modules/chatWorkspaceModule";
 @Global()
 @Module({
   imports: [
@@ -16,6 +17,7 @@ import { McpModule } from "./modules/mcpModule";
     FileModule,
     LanguageModule,
     McpModule,
+    ChatWorkspaceModule,
   ],
 })
 export class AppModule {}

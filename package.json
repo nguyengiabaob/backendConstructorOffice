@@ -1,5 +1,8 @@
 {
   "dependencies": {
+    "@ai-sdk/anthropic": "^4.0.127",
+    "@ai-sdk/google": "^4.0.148",
+    "@ai-sdk/openai": "^4.0.143",
     "@modelcontextprotocol/sdk": "^1.32.3",
     "@nestjs/cli": "^11.0.16",
     "@nestjs/common": "^11.1.17",
@@ -12,6 +15,7 @@
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
     "@types/nodemailer": "^7.0.9",
+    "ai": "^7.1.18",
     "bcrypt": "^6.0.0",
     "cors": "^2.8.6",
     "dotenv": "^17.2.3",
@@ -48,6 +52,7 @@
     "check:guard": "ts-node src/middlewares/guard.middleware.check.ts",
     "check:prisma-executor": "ts-node src/services/prisma-executor.service.check.ts",
     "check:mcp": "ts-node src/services/mcp.service.check.ts",
+    "check:chat-workspace": "ts-node src/services/chat-workspace.service.check.ts",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate deploy",
     "deploy": "npm install && prisma generate && prisma migrate && nest build && node dist/main"
