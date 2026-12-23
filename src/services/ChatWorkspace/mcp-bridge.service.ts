@@ -35,17 +35,76 @@ export interface ApprovedToolExecutionResult {
   summary: string;
 }
 
-function normalizeInputSchema(raw: unknown): JSONSchema7 {
+const UNSUPPORTED_JSON_SCHEMA_KEYS = new Set([
+  "$schema",
+  "$id",
+  "propertyNames",
+  "unevaluatedProperties",
+  "unevaluatedItems",
+  "patternProperties",
+  "dependentRequired",
+  "dependentSchemas",
+  "contentEncoding",
+  "contentMediaType",
+]);
+
+function sanitizeSchemaNode(node: unknown, isRoot = false): unknown {
+  if (Array.isArray(node)) {
+    return node.map((item) => sanitizeSchemaNode(item, false));
+  }
+  if (!node || typeof node !== "object") {
+    return node;
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+    if (UNSUPPORTED_JSON_SCHEMA_KEYS.has(key) || value === undefined) {
+      continue;
+    }
+    if (key === "properties" && value && typeof value === "object" && !Array.isArray(value)) {
+      const sanitizedProps: Record<string, unknown> = {};
+      for (const [propName, propSchema] of Object.entries(
+        value as Record<string, unknown>,
+      )) {
+        sanitizedProps[propName] = sanitizeSchemaNode(propSchema, false);
+      }
+      out.properties = sanitizedProps;
+      continue;
+    }
+    if (key === "required" && Array.isArray(value)) {
+      if (value.length > 0) {
+        out.required = value;
+      }
+      continue;
+    }
+    if (
+      key === "items" ||
+      key === "additionalProperties" ||
+      key === "anyOf" ||
+      key === "oneOf" ||
+      key === "allOf"
+    ) {
+      out[key] = sanitizeSchemaNode(value, false);
+      continue;
+    }
+    out[key] = value;
+  }
+
+  if (isRoot) {
+    if (!out.type) {
+      out.type = "object";
+    }
+    if (out.type === "object" && !out.properties) {
+      out.properties = {};
+    }
+  }
+
+  return out;
+}
+
+export function normalizeInputSchema(raw: unknown): JSONSchema7 {
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    const schema = { ...(raw as Record<string, unknown>) };
-    delete schema.$schema;
-    if (!schema.type) {
-      schema.type = "object";
-    }
-    if (schema.type === "object" && !schema.properties) {
-      schema.properties = {};
-    }
-    return schema as JSONSchema7;
+    return sanitizeSchemaNode(raw, true) as JSONSchema7;
   }
   return { type: "object", properties: {} };
 }

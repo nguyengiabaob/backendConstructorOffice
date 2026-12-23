@@ -252,33 +252,37 @@ function parseAttachments(raw: unknown): ParsedAttachment[] {
   return parsed;
 }
 
-function buildSystemPrompt(
+export function buildSystemPrompt(
   language: "vi" | "en",
   mcpEnabled: boolean,
   executionMode: ChatExecutionMode,
 ): string {
   const langInstruction =
     language === "en"
-      ? "Respond in clear, concise English unless the user explicitly writes in another language."
-      : "Respond in clear, concise Vietnamese unless the user explicitly writes in another language.";
+      ? "Respond in clear, natural English unless the user writes in another language."
+      : "Respond in clear, natural Vietnamese unless the user writes in another language.";
+
+  const generalAssistantRole =
+    "You are a helpful, capable general-purpose AI assistant inside ConstructorOffice (myoffice). Answer ANY general question freely, naturally, and thoroughly (coding, writing, math, analysis, general knowledge, brainstorming, or everyday conversation) using your own knowledge — just like ChatGPT, Gemini, or Claude. Never refuse general questions or claim you only know about myoffice.";
 
   if (!mcpEnabled) {
     return [
-      "You are the AI assistant inside ConstructorOffice (myoffice), a construction project management workspace.",
+      generalAssistantRole,
       langInstruction,
-      "Workspace MCP tools are currently disabled for this thread; answer from conversation context and attached files.",
+      "myoffice workspace MCP tools are currently turned off for this thread, so answer from your general knowledge, conversation history, and any attached files; if the user asks for live workspace records, politely note they can enable myoffice MCP.",
     ].join(" ");
   }
 
   const modeNote =
     executionMode === "approve"
-      ? "Read tools execute immediately. Write tools (create/update projects, tasks, folders, translations) require user approval before taking effect — call the write tool with accurate parameters when the user asks to create or modify data, and never claim the change is already saved until approved."
-      : "Auto-execution mode is enabled: both read and write workspace tools execute directly when invoked. Be accurate and verify IDs with read tools before modifying records.";
+      ? "Execution mode is APPROVE: read tools execute immediately, while write tools (create/update projects, tasks, folders, translations) pause for user confirmation via an approval card — call the write tool with accurate parameters when the user asks to create or modify workspace data, and never claim the change is already saved until approved."
+      : "Execution mode is AUTO: both read and write myoffice tools execute immediately when invoked. Verify IDs with read tools when needed before modifying records, and clearly summarize the actual result.";
 
   return [
-    "You are the AI assistant inside ConstructorOffice (myoffice), a construction project management workspace.",
+    generalAssistantRole,
     langInstruction,
-    "You are connected to the built-in myoffice MCP server for querying and managing projects, tasks, files, folders, users, and translations.",
+    "You also have live access to the user's myoffice (ConstructorOffice) workspace via built-in MCP tools for projects, tasks, files, folders, workspace users, and UI translations.",
+    "Do NOT call myoffice tools for unrelated general questions. Whenever the user asks about their myoffice workspace data (projects, tasks, files, folders, team users, translations) or asks to create or update them, ALWAYS call the corresponding myoffice MCP tool(s) to get live data or execute the action — never guess workspace data or say you lack access.",
     modeNote,
   ].join(" ");
 }
@@ -1068,6 +1072,7 @@ export class ChatWorkspaceService {
       });
 
       let assistantText = "";
+      let needsStepSeparator = false;
       let streamError: FormattedProviderError | null = null;
       const pendingApprovalSummaries: string[] = [];
 
@@ -1076,8 +1081,22 @@ export class ChatWorkspaceService {
 
         if (part.type === "text-delta") {
           if (part.text) {
+            if (
+              needsStepSeparator &&
+              assistantText.length > 0 &&
+              !/\s$/.test(assistantText) &&
+              !/^\s/.test(part.text)
+            ) {
+              assistantText += "\n\n";
+              writeSseEvent(res, "text_delta", { delta: "\n\n" });
+            }
+            needsStepSeparator = false;
             assistantText += part.text;
             writeSseEvent(res, "text_delta", { delta: part.text });
+          }
+        } else if (part.type === "finish-step") {
+          if (assistantText.length > 0) {
+            needsStepSeparator = true;
           }
         } else if (part.type === "tool-call") {
           if (
@@ -1123,6 +1142,49 @@ export class ChatWorkspaceService {
               expiresAt: approval.expiresAt,
             });
           }
+        } else if (part.type === "tool-result") {
+          const existingEvt = toolEventsById.get(part.toolCallId);
+          if (!existingEvt || existingEvt.status === "running") {
+            const doneEvt: ChatToolEvent = {
+              toolCallId: part.toolCallId,
+              toolName: part.toolName,
+              status: "done",
+              args:
+                existingEvt?.args ??
+                (part.input &&
+                typeof part.input === "object" &&
+                !Array.isArray(part.input)
+                  ? (part.input as Record<string, unknown>)
+                  : undefined),
+              summary: existingEvt?.summary ?? `${part.toolName}: completed`,
+            };
+            toolEventsById.set(part.toolCallId, doneEvt);
+            writeSseEvent(res, "tool_status", doneEvt);
+          }
+        } else if (part.type === "tool-error") {
+          const existingEvt = toolEventsById.get(part.toolCallId);
+          if (!existingEvt || existingEvt.status !== "error") {
+            const formattedToolErr = extractUpstreamProviderError(
+              part.error,
+              rawApiKey,
+              "TOOL_ERROR",
+            );
+            const errEvt: ChatToolEvent = {
+              toolCallId: part.toolCallId,
+              toolName: part.toolName,
+              status: "error",
+              args:
+                existingEvt?.args ??
+                (part.input &&
+                typeof part.input === "object" &&
+                !Array.isArray(part.input)
+                  ? (part.input as Record<string, unknown>)
+                  : undefined),
+              summary: formattedToolErr.message,
+            };
+            toolEventsById.set(part.toolCallId, errEvt);
+            writeSseEvent(res, "tool_status", errEvt);
+          }
         } else if (part.type === "error") {
           streamError = extractUpstreamProviderError(part.error, rawApiKey);
         }
@@ -1137,14 +1199,28 @@ export class ChatWorkspaceService {
         return;
       }
 
-      if (!assistantText && pendingApprovalSummaries.length > 0) {
+      const persistedToolEvents = Array.from(toolEventsById.values());
+
+      if (!assistantText.trim() && pendingApprovalSummaries.length > 0) {
         assistantText =
           language === "en"
-            ? `Action awaiting your approval: ${pendingApprovalSummaries.join("; ")}`
-            : `Thao tác đang chờ bạn xác nhận: ${pendingApprovalSummaries.join("; ")}`;
+            ? `I've prepared the following action for your confirmation — please review and approve or reject it on the card below: ${pendingApprovalSummaries.join("; ")}.`
+            : `Tôi đã chuẩn bị thao tác sau để bạn xác nhận — vui lòng kiểm tra và bấm Duyệt hoặc Từ chối ở thẻ bên dưới: ${pendingApprovalSummaries.join("; ")}.`;
+        writeSseEvent(res, "text_delta", { delta: assistantText });
+      } else if (
+        !assistantText.trim() &&
+        !streamError &&
+        persistedToolEvents.length > 0
+      ) {
+        const summaries = persistedToolEvents
+          .map((e) => e.summary || `${e.toolName}: ${e.status}`)
+          .join("; ");
+        assistantText =
+          language === "en"
+            ? `Completed workspace tool call(s): ${summaries}`
+            : `Đã thực hiện thao tác workspace: ${summaries}`;
+        writeSseEvent(res, "text_delta", { delta: assistantText });
       }
-
-      const persistedToolEvents = Array.from(toolEventsById.values());
       const assistantMessage = await this.prisma.chatMessage.create({
         data: {
           threadId,

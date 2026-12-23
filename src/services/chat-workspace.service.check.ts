@@ -5,6 +5,8 @@ import {
   ConflictException,
   ForbiddenException,
 } from "@nestjs/common";
+import type { LanguageModelV4StreamPart } from "@ai-sdk/provider";
+import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
 import type { Response } from "express";
 import type { PrismaService } from "../../shared/Database/prisma.service";
 import type { IFileService } from "../IService/IFileService";
@@ -13,12 +15,14 @@ import type { IprojectService } from "../IService/IProjectService";
 import type { ITaskService } from "../IService/ITaskService";
 import { ByokModelFactory } from "./ChatWorkspace/byok-model.factory";
 import {
+  buildSystemPrompt,
   ChatWorkspaceService,
   extractUpstreamProviderError,
 } from "./ChatWorkspace/chat-workspace.service";
 import { LlmKeyVaultService } from "./ChatWorkspace/llm-key-vault.service";
 import {
   McpBridgeService,
+  normalizeInputSchema,
   type ChatToolEvent,
 } from "./ChatWorkspace/mcp-bridge.service";
 import { McpToolsService } from "./MCP/mcp-tools.service";
@@ -861,12 +865,467 @@ async function checkLiveModelDiscoveryAndUpstreamErrorFormatting() {
   }
 }
 
+function parseSseEvents(raw: string): Array<{ event: string; data: any }> {
+  return raw
+    .split("\n\n")
+    .map((block) => block.trim())
+    .filter(Boolean)
+    .map((block) => {
+      let event = "";
+      let dataStr = "";
+      for (const line of block.split("\n")) {
+        if (line.startsWith("event:")) event = line.slice(6).trim();
+        else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+      }
+      return { event, data: dataStr ? JSON.parse(dataStr) : null };
+    });
+}
+
+const MOCK_USAGE = {
+  inputTokens: { total: 12, noCache: 12, cacheRead: 0, cacheWrite: 0 },
+  outputTokens: { total: 12, text: 12, reasoning: 0 },
+};
+
+function makeStreamResult(chunks: LanguageModelV4StreamPart[]) {
+  return {
+    stream: simulateReadableStream<LanguageModelV4StreamPart>({ chunks }),
+  };
+}
+
+function collectForbiddenSchemaKeys(
+  node: unknown,
+  path = "$",
+  found: string[] = [],
+): string[] {
+  const forbidden = new Set([
+    "$schema",
+    "$id",
+    "propertyNames",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "patternProperties",
+    "dependentRequired",
+    "dependentSchemas",
+    "contentEncoding",
+    "contentMediaType",
+  ]);
+  if (Array.isArray(node)) {
+    node.forEach((item, idx) =>
+      collectForbiddenSchemaKeys(item, `${path}[${idx}]`, found),
+    );
+    return found;
+  }
+  if (!node || typeof node !== "object") return found;
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    const nextPath = `${path}.${k}`;
+    if (forbidden.has(k)) {
+      found.push(nextPath);
+    }
+    if (k === "required" && Array.isArray(v) && v.length === 0) {
+      found.push(`${nextPath} (empty)`);
+    }
+    collectForbiddenSchemaKeys(v, nextPath, found);
+  }
+  return found;
+}
+
+async function checkSanitizedToolSchemasAndSystemPrompt() {
+  // Verify system prompt explicitly supports both general questions and myoffice MCP tools.
+  const viApprovePrompt = buildSystemPrompt("vi", true, "approve");
+  assert.match(viApprovePrompt, /general-purpose AI assistant/i);
+  assert.match(viApprovePrompt, /Never refuse general questions/i);
+  assert.match(viApprovePrompt, /Do NOT call myoffice tools for unrelated general questions/i);
+  assert.match(viApprovePrompt, /ALWAYS call the corresponding myoffice MCP tool/i);
+  assert.match(viApprovePrompt, /APPROVE/i);
+
+  const enAutoPrompt = buildSystemPrompt("en", true, "auto");
+  assert.match(enAutoPrompt, /general-purpose AI assistant/i);
+  assert.match(enAutoPrompt, /AUTO/i);
+
+  const disabledPrompt = buildSystemPrompt("vi", false, "approve");
+  assert.match(disabledPrompt, /general-purpose AI assistant/i);
+  assert.match(disabledPrompt, /turned off/i);
+
+  // Unit check: recursive schema sanitization strips $schema, propertyNames, empty required, etc.
+  const sanitizedCustom = normalizeInputSchema({
+    $schema: "http://json-schema.org/draft-07/schema#",
+    $id: "urn:test",
+    type: "object",
+    required: [],
+    properties: {
+      translations: {
+        type: "object",
+        $schema: "http://json-schema.org/draft-07/schema#",
+        propertyNames: { type: "string", minLength: 1 },
+        additionalProperties: { type: "string" },
+      },
+      nested: {
+        anyOf: [
+          { type: "string", contentMediaType: "text/plain" },
+          { type: "null" },
+        ],
+      },
+    },
+  });
+  assert.deepEqual(collectForbiddenSchemaKeys(sanitizedCustom), []);
+  assert.equal(sanitizedCustom.required, undefined);
+  assert.deepEqual(
+    (sanitizedCustom.properties?.translations as any).additionalProperties,
+    { type: "string" },
+  );
+
+  // Integration check: all 15 MCP tools discovered via McpBridgeService have sanitized schemas.
+  const { prisma } = createInMemoryPrisma();
+  const { mcpToolsService } = createMockMcpToolsService(prisma);
+  const bridge = new McpBridgeService(mcpToolsService);
+  const session = await bridge.openSession(
+    { userId: 7, email: "bao@ldn.vn", scopes: ["read", "write"], authType: "jwt" },
+    "auto",
+  );
+  try {
+    assert.equal(Object.keys(session.tools).length, 15);
+    for (const [toolName, aiTool] of Object.entries(session.tools)) {
+      const jsonSchemaObj = (aiTool as any).inputSchema?.jsonSchema;
+      assert.ok(jsonSchemaObj, `Tool ${toolName} must expose jsonSchema`);
+      assert.equal(jsonSchemaObj.type, "object");
+      assert.equal(typeof jsonSchemaObj.properties, "object");
+      assert.deepEqual(
+        collectForbiddenSchemaKeys(jsonSchemaObj),
+        [],
+        `Tool ${toolName} leaked unsupported JSON Schema keys`,
+      );
+    }
+
+    // All 6 list/read tools accept empty {} arguments cleanly through MCP.
+    for (const readToolName of [
+      "search_projects",
+      "search_tasks",
+      "search_files",
+      "get_folders",
+      "search_users",
+      "get_languages",
+    ]) {
+      const res = await (session.tools[readToolName] as any).execute(
+        {},
+        { toolCallId: `empty-${readToolName}` },
+      );
+      assert.equal(
+        (res as any)?.isError,
+        undefined,
+        `Read tool ${readToolName}({}) must succeed`,
+      );
+    }
+  } finally {
+    await session.close();
+  }
+}
+
+async function checkDualModeEndToEndStreaming() {
+  const actor = { userId: 7, email: "bao@ldn.vn" };
+
+  // (a) General non-MCP prompt: no tool called, natural reply streamed
+  {
+    const { prisma, messages, auditLogs } = createInMemoryPrisma();
+    const { mcpToolsService } = createMockMcpToolsService(prisma);
+    const vault = new LlmKeyVaultService(prisma);
+    const bridge = new McpBridgeService(mcpToolsService);
+    const mockModel = new MockLanguageModelV4({
+      provider: "google",
+      modelId: "gemini-3.5-flash-lite",
+      doStream: makeStreamResult([
+        { type: "text-start", id: "t1" },
+        { type: "text-delta", id: "t1", delta: "2 + 2 bằng 4." },
+        { type: "text-end", id: "t1" },
+        {
+          type: "finish",
+          finishReason: { unified: "stop", raw: undefined },
+          usage: MOCK_USAGE,
+        },
+      ]),
+    });
+    const factory = new ByokModelFactory();
+    factory.createModel = () => mockModel;
+    const service = new ChatWorkspaceService(prisma, vault, factory, bridge);
+
+    const sse = createFakeSseResponse();
+    await service.streamChat(
+      actor,
+      {
+        message: "2 + 2 bằng mấy?",
+        provider: "google",
+        model: "gemini-3.5-flash-lite",
+        ephemeralApiKey: "test-byok-key",
+        mcpEnabled: true,
+        executionMode: "approve",
+        language: "vi",
+      },
+      sse.res,
+    );
+
+    const events = parseSseEvents(sse.getBody());
+    assert.equal(events.some((e) => e.event === "meta"), true);
+    assert.equal(events.some((e) => e.event === "done"), true);
+    assert.equal(events.some((e) => e.event === "tool_status"), false);
+    assert.equal(events.some((e) => e.event === "action_approval"), false);
+    const streamedText = events
+      .filter((e) => e.event === "text_delta")
+      .map((e) => e.data.delta)
+      .join("");
+    assert.equal(streamedText, "2 + 2 bằng 4.");
+    assert.equal(auditLogs.length, 0);
+    assert.equal(messages.length, 2);
+    assert.equal(messages[1].content, "2 + 2 bằng 4.");
+    assert.equal(messages[1].toolEventsJson, null);
+    assert.equal(mockModel.doStreamCalls.length, 1);
+  }
+
+  // (b) myoffice Read prompt (multi-step: search_projects -> MCP InMemoryTransport -> final summary + McpAuditLog)
+  {
+    const { prisma, messages, auditLogs } = createInMemoryPrisma();
+    const { mcpToolsService } = createMockMcpToolsService(prisma);
+    const vault = new LlmKeyVaultService(prisma);
+    const bridge = new McpBridgeService(mcpToolsService);
+    const mockModel = new MockLanguageModelV4({
+      provider: "google",
+      modelId: "gemini-3.5-flash-lite",
+      doStream: [
+        makeStreamResult([
+          {
+            type: "tool-call",
+            toolCallId: "tc-read-projects",
+            toolName: "search_projects",
+            input: "{}",
+          },
+          {
+            type: "finish",
+            finishReason: { unified: "tool-calls", raw: undefined },
+            usage: MOCK_USAGE,
+          },
+        ]),
+        makeStreamResult([
+          { type: "text-start", id: "t2" },
+          {
+            type: "text-delta",
+            id: "t2",
+            delta: "Hiện có 1 dự án: Landmark Tower (LT-01).",
+          },
+          { type: "text-end", id: "t2" },
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: undefined },
+            usage: MOCK_USAGE,
+          },
+        ]),
+      ],
+    });
+    const factory = new ByokModelFactory();
+    factory.createModel = () => mockModel;
+    const service = new ChatWorkspaceService(prisma, vault, factory, bridge);
+
+    const sse = createFakeSseResponse();
+    await service.streamChat(
+      actor,
+      {
+        message: "Có bao nhiêu dự án trong myoffice?",
+        provider: "google",
+        model: "gemini-3.5-flash-lite",
+        ephemeralApiKey: "test-byok-key",
+        mcpEnabled: true,
+        executionMode: "approve",
+        language: "vi",
+      },
+      sse.res,
+    );
+
+    const events = parseSseEvents(sse.getBody());
+    assert.equal(mockModel.doStreamCalls.length, 2);
+    const toolStatuses = events
+      .filter((e) => e.event === "tool_status")
+      .map((e) => `${e.data.toolName}:${e.data.status}`);
+    assert.deepEqual(toolStatuses, [
+      "search_projects:running",
+      "search_projects:done",
+    ]);
+    const streamedText = events
+      .filter((e) => e.event === "text_delta")
+      .map((e) => e.data.delta)
+      .join("");
+    assert.match(streamedText, /Landmark Tower/);
+    assert.equal(auditLogs.length, 1);
+    assert.equal(auditLogs[0].toolName, "search_projects");
+    assert.equal(auditLogs[0].riskLevel, "READ");
+    assert.equal(auditLogs[0].status, "SUCCESS");
+    assert.equal(messages[1].content, streamedText);
+    assert.equal((messages[1].toolEventsJson as any[])?.length, 1);
+  }
+
+  // (c) myoffice Write prompt in approve mode: creates ChatActionApproval + streams explanation text_delta -> executes on approve
+  {
+    const { prisma, approvals, messages, auditLogs } = createInMemoryPrisma();
+    const { mcpToolsService, writeExecutions } =
+      createMockMcpToolsService(prisma);
+    const vault = new LlmKeyVaultService(prisma);
+    const bridge = new McpBridgeService(mcpToolsService);
+    const mockModel = new MockLanguageModelV4({
+      provider: "google",
+      modelId: "gemini-3.5-flash-lite",
+      doStream: makeStreamResult([
+        {
+          type: "tool-call",
+          toolCallId: "tc-write-approve",
+          toolName: "create_task",
+          input: JSON.stringify({
+            projectId: 1,
+            summary: "Kiểm tra bê tông tầng 3",
+          }),
+        },
+        {
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: undefined },
+          usage: MOCK_USAGE,
+        },
+      ]),
+    });
+    const factory = new ByokModelFactory();
+    factory.createModel = () => mockModel;
+    const service = new ChatWorkspaceService(prisma, vault, factory, bridge);
+
+    const sse = createFakeSseResponse();
+    await service.streamChat(
+      actor,
+      {
+        message: "Tạo task kiểm tra bê tông tầng 3 cho dự án 1",
+        provider: "google",
+        model: "gemini-3.5-flash-lite",
+        ephemeralApiKey: "test-byok-key",
+        mcpEnabled: true,
+        executionMode: "approve",
+        language: "vi",
+      },
+      sse.res,
+    );
+
+    const events = parseSseEvents(sse.getBody());
+    const approvalEvents = events.filter((e) => e.event === "action_approval");
+    assert.equal(approvalEvents.length, 1);
+    assert.equal(approvalEvents[0].data.toolName, "create_task");
+    assert.equal(approvalEvents[0].data.status, "PENDING");
+    // Must not execute write before approval!
+    assert.equal(writeExecutions.length, 0);
+    assert.equal(auditLogs.length, 0);
+    // Must emit non-empty text_delta so live bubble is never blank.
+    const streamedText = events
+      .filter((e) => e.event === "text_delta")
+      .map((e) => e.data.delta)
+      .join("");
+    assert.ok(streamedText.trim().length > 0);
+    assert.match(streamedText, /xác nhận/i);
+    assert.equal(messages[1].content, streamedText);
+
+    // Approving executes the write via MCP and writes McpAuditLog.
+    const approvalId = approvalEvents[0].data.id as number;
+    const approved = await service.approveAction(actor, approvalId);
+    assert.equal(approved.status, "APPROVED");
+    assert.equal(writeExecutions.length, 1);
+    assert.equal(approvals.get(approvalId)?.status, "APPROVED");
+    assert.equal(auditLogs.length, 1);
+    assert.equal(auditLogs[0].toolName, "create_task");
+    assert.equal(auditLogs[0].riskLevel, "WRITE");
+    assert.equal(auditLogs[0].status, "SUCCESS");
+  }
+
+  // (d) myoffice Write prompt in auto mode: executes immediately via MCP + McpAuditLog + streams final answer
+  {
+    const { prisma, approvals, messages, auditLogs } = createInMemoryPrisma();
+    const { mcpToolsService, writeExecutions } =
+      createMockMcpToolsService(prisma);
+    const vault = new LlmKeyVaultService(prisma);
+    const bridge = new McpBridgeService(mcpToolsService);
+    const mockModel = new MockLanguageModelV4({
+      provider: "google",
+      modelId: "gemini-3.5-flash-lite",
+      doStream: [
+        makeStreamResult([
+          {
+            type: "tool-call",
+            toolCallId: "tc-write-auto",
+            toolName: "create_task",
+            input: JSON.stringify({
+              projectId: 1,
+              summary: "Auto task đổ cột",
+            }),
+          },
+          {
+            type: "finish",
+            finishReason: { unified: "tool-calls", raw: undefined },
+            usage: MOCK_USAGE,
+          },
+        ]),
+        makeStreamResult([
+          { type: "text-start", id: "t-auto" },
+          {
+            type: "text-delta",
+            id: "t-auto",
+            delta: "Đã tạo công việc LT-01-55 thành công.",
+          },
+          { type: "text-end", id: "t-auto" },
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: undefined },
+            usage: MOCK_USAGE,
+          },
+        ]),
+      ],
+    });
+    const factory = new ByokModelFactory();
+    factory.createModel = () => mockModel;
+    const service = new ChatWorkspaceService(prisma, vault, factory, bridge);
+
+    const sse = createFakeSseResponse();
+    await service.streamChat(
+      actor,
+      {
+        message: "Tạo luôn task đổ cột cho dự án 1",
+        provider: "google",
+        model: "gemini-3.5-flash-lite",
+        ephemeralApiKey: "test-byok-key",
+        mcpEnabled: true,
+        executionMode: "auto",
+        language: "vi",
+      },
+      sse.res,
+    );
+
+    const events = parseSseEvents(sse.getBody());
+    assert.equal(mockModel.doStreamCalls.length, 2);
+    assert.equal(events.some((e) => e.event === "action_approval"), false);
+    assert.equal(approvals.size, 0);
+    assert.equal(writeExecutions.length, 1);
+    const toolStatuses = events
+      .filter((e) => e.event === "tool_status")
+      .map((e) => `${e.data.toolName}:${e.data.status}`);
+    assert.deepEqual(toolStatuses, ["create_task:running", "create_task:done"]);
+    const streamedText = events
+      .filter((e) => e.event === "text_delta")
+      .map((e) => e.data.delta)
+      .join("");
+    assert.match(streamedText, /LT-01-55/);
+    assert.equal(auditLogs.length, 1);
+    assert.equal(auditLogs[0].toolName, "create_task");
+    assert.equal(auditLogs[0].riskLevel, "WRITE");
+    assert.equal(auditLogs[0].status, "SUCCESS");
+    assert.equal(messages[1].content, streamedText);
+  }
+}
+
 void (async () => {
   await checkKeyVaultEncryptionAndMasking();
   await checkByokModelFactory();
   await checkMcpBridgeModesAndAudit();
   await checkApprovalsOwnershipConcurrencyAndSseMissingKey();
   await checkLiveModelDiscoveryAndUpstreamErrorFormatting();
+  await checkSanitizedToolSchemasAndSystemPrompt();
+  await checkDualModeEndToEndStreaming();
   console.log("All Chat Workspace verification checks passed.");
 })().catch((err) => {
   console.error(err);
