@@ -17,6 +17,8 @@ import { ByokModelFactory } from "./ChatWorkspace/byok-model.factory";
 import {
   buildSystemPrompt,
   ChatWorkspaceService,
+  collectSourceCitations,
+  extractSourcesFromToolEvents,
   extractUpstreamProviderError,
 } from "./ChatWorkspace/chat-workspace.service";
 import { LlmKeyVaultService } from "./ChatWorkspace/llm-key-vault.service";
@@ -25,7 +27,10 @@ import {
   normalizeInputSchema,
   type ChatToolEvent,
 } from "./ChatWorkspace/mcp-bridge.service";
-import { shouldAttachMcpTools } from "./ChatWorkspace/mcp-intent-router";
+import {
+  shouldAttachMcpTools,
+  shouldUseOpenRouterWebSearch,
+} from "./ChatWorkspace/mcp-intent-router";
 import { McpToolsService } from "./MCP/mcp-tools.service";
 
 interface StoredLlmKey {
@@ -1076,6 +1081,16 @@ async function checkDualModeEndToEndStreaming() {
     });
     const factory = new ByokModelFactory();
     factory.createModel = () => mockModel;
+    factory.resolveWebSearchConfig = (provider, apiKey, modelId, message) => {
+      const real = ByokModelFactory.prototype.resolveWebSearchConfig.call(
+        factory,
+        provider,
+        apiKey,
+        modelId,
+        message,
+      );
+      return { ...real, model: mockModel };
+    };
     const service = new ChatWorkspaceService(prisma, vault, factory, bridge);
 
     const sse = createFakeSseResponse();
@@ -1151,6 +1166,16 @@ async function checkDualModeEndToEndStreaming() {
     });
     const factory = new ByokModelFactory();
     factory.createModel = () => mockModel;
+    factory.resolveWebSearchConfig = (provider, apiKey, modelId, message) => {
+      const real = ByokModelFactory.prototype.resolveWebSearchConfig.call(
+        factory,
+        provider,
+        apiKey,
+        modelId,
+        message,
+      );
+      return { ...real, model: mockModel };
+    };
     const service = new ChatWorkspaceService(prisma, vault, factory, bridge);
 
     const sse = createFakeSseResponse();
@@ -1219,6 +1244,16 @@ async function checkDualModeEndToEndStreaming() {
     });
     const factory = new ByokModelFactory();
     factory.createModel = () => mockModel;
+    factory.resolveWebSearchConfig = (provider, apiKey, modelId, message) => {
+      const real = ByokModelFactory.prototype.resolveWebSearchConfig.call(
+        factory,
+        provider,
+        apiKey,
+        modelId,
+        message,
+      );
+      return { ...real, model: mockModel };
+    };
     const service = new ChatWorkspaceService(prisma, vault, factory, bridge);
 
     const sse = createFakeSseResponse();
@@ -1310,6 +1345,16 @@ async function checkDualModeEndToEndStreaming() {
     });
     const factory = new ByokModelFactory();
     factory.createModel = () => mockModel;
+    factory.resolveWebSearchConfig = (provider, apiKey, modelId, message) => {
+      const real = ByokModelFactory.prototype.resolveWebSearchConfig.call(
+        factory,
+        provider,
+        apiKey,
+        modelId,
+        message,
+      );
+      return { ...real, model: mockModel };
+    };
     const service = new ChatWorkspaceService(prisma, vault, factory, bridge);
 
     const sse = createFakeSseResponse();
@@ -1481,7 +1526,20 @@ async function checkMcpIntentRouterAndNoToolFastPath() {
     ]),
   });
   const factory = new ByokModelFactory();
-  factory.createModel = () => generalModel;
+  const bindMockModel = (mock: MockLanguageModelV4) => {
+    factory.createModel = () => mock;
+    factory.resolveWebSearchConfig = (provider, apiKey, modelId, message) => {
+      const real = ByokModelFactory.prototype.resolveWebSearchConfig.call(
+        factory,
+        provider,
+        apiKey,
+        modelId,
+        message,
+      );
+      return { ...real, model: mock };
+    };
+  };
+  bindMockModel(generalModel);
   const service = new ChatWorkspaceService(prisma, vault, factory, bridge);
 
   const sse1 = createFakeSseResponse();
@@ -1507,9 +1565,16 @@ async function checkMcpIntentRouterAndNoToolFastPath() {
   assert.equal(generalModel.doStreamCalls.length, 1);
   const firstCall = generalModel.doStreamCalls[0];
   assert.equal(
-    !firstCall.tools || firstCall.tools.length === 0,
+    (firstCall.tools ?? []).some((t) => t.type === "function"),
+    false,
+    "streamText must not pass MCP function tools on non-MCP path",
+  );
+  assert.equal(
+    (firstCall.tools ?? []).some(
+      (t) => t.type === "provider" && t.id === "google.google_search",
+    ),
     true,
-    "streamText must not pass MCP tools on no-tool fast path",
+    "Native google_search provider tool should be attached on non-MCP Google path",
   );
   const systemMsg = firstCall.prompt.find((p) => p.role === "system");
   const systemText =
@@ -1638,7 +1703,7 @@ async function checkMcpIntentRouterAndNoToolFastPath() {
       },
     ]),
   });
-  factory.createModel = () => switchModel;
+  bindMockModel(switchModel);
   const sseC = createFakeSseResponse();
   await service.streamChat(
     actor,
@@ -1660,10 +1725,467 @@ async function checkMcpIntentRouterAndNoToolFastPath() {
     "Topic switch after tool turn must not open McpBridgeService",
   );
   assert.equal(
-    !switchModel.doStreamCalls[0].tools ||
-      switchModel.doStreamCalls[0].tools.length === 0,
+    (switchModel.doStreamCalls[0].tools ?? []).some(
+      (t) => t.type === "function",
+    ),
+    false,
+  );
+}
+
+async function checkAutoNativeWebSearchCitationsAndFallback() {
+  // 1. Native web search config builds cleanly for all 4 providers + OpenRouter smart :online
+  const factory = new ByokModelFactory();
+
+  const googleCfg = factory.resolveWebSearchConfig(
+    "google",
+    "test-key",
+    "gemini-3.5-flash-lite",
+    "Tìm kiếm thông tin Công ty Long Đại Nam",
+  );
+  assert.equal(googleCfg.webSearchActive, true);
+  assert.ok(googleCfg.model);
+  assert.equal((googleCfg.tools?.google_search as any)?.id, "google.google_search");
+
+  const openaiCfg = factory.resolveWebSearchConfig(
+    "openai",
+    "test-key",
+    "gpt-6.1-terra",
+    "latest news",
+  );
+  assert.equal(openaiCfg.webSearchActive, true);
+  assert.ok(openaiCfg.model);
+  assert.equal((openaiCfg.tools?.web_search as any)?.id, "openai.web_search");
+
+  const anthropicCfg = factory.resolveWebSearchConfig(
+    "anthropic",
+    "test-key",
+    "claude-sonnet-5-6",
+    "latest news",
+  );
+  assert.equal(anthropicCfg.webSearchActive, true);
+  assert.ok(anthropicCfg.model);
+  assert.equal(
+    (anthropicCfg.tools?.web_search as any)?.id,
+    "anthropic.web_search_20250305",
+  );
+
+  // OpenRouter smart :online routing
+  assert.equal(
+    shouldUseOpenRouterWebSearch("Tìm kiếm thông tin Công ty Long Đại Nam"),
     true,
   );
+  assert.equal(shouldUseOpenRouterWebSearch("Giá vàng hôm nay bao nhiêu?"), true);
+  assert.equal(shouldUseOpenRouterWebSearch("1 + 1 bằng mấy"), false);
+  assert.equal(
+    shouldUseOpenRouterWebSearch("Viết email xin nghỉ phép gửi sếp"),
+    false,
+  );
+  assert.equal(
+    shouldUseOpenRouterWebSearch("Giải thích React useEffect là gì"),
+    false,
+  );
+
+  const orOnlineCfg = factory.resolveWebSearchConfig(
+    "openrouter",
+    "test-key",
+    "google/gemini-3.5-flash-lite",
+    "Thông tin công ty Long Đại Nam ở đâu?",
+  );
+  assert.equal(orOnlineCfg.webSearchActive, true);
+  assert.equal(
+    (orOnlineCfg.model as any).modelId,
+    "google/gemini-3.5-flash-lite:online",
+  );
+
+  const orAlreadyOnlineCfg = factory.resolveWebSearchConfig(
+    "openrouter",
+    "test-key",
+    "google/gemini-3.5-flash-lite:online",
+    "1 + 1 bằng mấy",
+  );
+  assert.equal(orAlreadyOnlineCfg.webSearchActive, true);
+  assert.equal(
+    (orAlreadyOnlineCfg.model as any).modelId,
+    "google/gemini-3.5-flash-lite:online",
+  );
+
+  const orPlainCfg = factory.resolveWebSearchConfig(
+    "openrouter",
+    "test-key",
+    "google/gemini-3.5-flash-lite",
+    "1 + 1 bằng mấy",
+  );
+  assert.equal(orPlainCfg.webSearchActive, false);
+  assert.equal(
+    (orPlainCfg.model as any).modelId,
+    "google/gemini-3.5-flash-lite",
+  );
+
+  // 2. Citation extraction, deduplication, non-http filtering, fallback title & cap at 12
+  const manyChunks = Array.from({ length: 15 }, (_, idx) => ({
+    web: {
+      uri: `https://example${idx}.com/page`,
+      title: idx === 0 ? "" : `Page ${idx}`,
+    },
+  }));
+  const extracted = collectSourceCitations({
+    streamSources: [
+      {
+        type: "source",
+        sourceType: "url",
+        id: "s1",
+        url: "https://longdainam.vn/gioi-thieu",
+        title: "Công ty Long Đại Nam",
+      },
+      {
+        type: "source",
+        sourceType: "url",
+        id: "s-bad-js",
+        url: "javascript:alert(1)",
+        title: "XSS",
+      },
+      {
+        type: "source",
+        sourceType: "url",
+        id: "s-bad-file",
+        url: "file:///etc/passwd",
+        title: "Local file",
+      },
+    ],
+    resultSources: [
+      {
+        sourceType: "url",
+        url: "https://longdainam.vn/gioi-thieu",
+        title: "Duplicate should dedupe",
+      },
+      {
+        sourceType: "url",
+        url: "https://www.masothue.com/company-ldn",
+      },
+    ],
+    providerMetadata: {
+      google: {
+        groundingMetadata: {
+          groundingChunks: manyChunks,
+        },
+      },
+    },
+  });
+  assert.equal(extracted.length, 12, "Citations must be capped at 12");
+  assert.equal(extracted[0].url, "https://longdainam.vn/gioi-thieu");
+  assert.equal(extracted[0].title, "Công ty Long Đại Nam");
+  assert.equal(extracted[1].url, "https://www.masothue.com/company-ldn");
+  assert.equal(extracted[1].title, "masothue.com");
+  assert.equal(extracted[2].title, "example0.com");
+  assert.equal(
+    extracted.some((s) => !s.url.startsWith("http")),
+    false,
+  );
+
+  // extractSourcesFromToolEvents extracts persisted citations cleanly
+  assert.deepEqual(
+    extractSourcesFromToolEvents([
+      {
+        toolCallId: "web_search",
+        toolName: "web_search",
+        status: "done",
+        summary: "1 nguồn web",
+        sources: [
+          { title: "Long Đại Nam", url: "https://longdainam.vn/" },
+          { title: "Bad", url: "javascript:void(0)" },
+        ],
+      },
+    ]),
+    [{ title: "Long Đại Nam", url: "https://longdainam.vn/" }],
+  );
+
+  // 3. Automatic safe fallback when web search fails before streaming text (and NO retry on 401/429)
+  const actor = { userId: 7, email: "bao@ldn.vn" };
+  {
+    const { prisma } = createInMemoryPrisma();
+    const { mcpToolsService } = createMockMcpToolsService(prisma);
+    const vault = new LlmKeyVaultService(prisma);
+    const bridge = new McpBridgeService(mcpToolsService);
+    const f = new ByokModelFactory();
+
+    const failingWebSearchModel = new MockLanguageModelV4({
+      provider: "google",
+      modelId: "gemini-3.5-flash-lite",
+      doStream: makeStreamResult([
+        {
+          type: "error",
+          error: {
+            name: "AI_APICallError",
+            statusCode: 400,
+            message: "Search grounding tool not supported for this model",
+          },
+        },
+      ]),
+    });
+    const plainFallbackModel = new MockLanguageModelV4({
+      provider: "google",
+      modelId: "gemini-3.5-flash-lite",
+      doStream: makeStreamResult([
+        { type: "text-start", id: "fb-1" },
+        { type: "text-delta", id: "fb-1", delta: "Trả lời fallback thành công." },
+        { type: "text-end", id: "fb-1" },
+        {
+          type: "finish",
+          finishReason: { unified: "stop", raw: undefined },
+          usage: MOCK_USAGE,
+        },
+      ]),
+    });
+
+    f.resolveWebSearchConfig = (provider, apiKey, modelId, message) => {
+      const real = ByokModelFactory.prototype.resolveWebSearchConfig.call(
+        f,
+        provider,
+        apiKey,
+        modelId,
+        message,
+      );
+      return { ...real, model: failingWebSearchModel };
+    };
+    f.createModel = () => plainFallbackModel;
+
+    const service = new ChatWorkspaceService(prisma, vault, f, bridge);
+    const sse = createFakeSseResponse();
+    await service.streamChat(
+      actor,
+      {
+        message: "Tìm kiếm thông tin Công ty Long Đại Nam",
+        provider: "google",
+        model: "gemini-3.5-flash-lite",
+        ephemeralApiKey: "AIzaSy-DoNotLogThisSecretKey",
+        mcpEnabled: true,
+        executionMode: "approve",
+        language: "vi",
+      },
+      sse.res,
+    );
+
+    const events = parseSseEvents(sse.getBody());
+    assert.equal(failingWebSearchModel.doStreamCalls.length, 1);
+    assert.equal(plainFallbackModel.doStreamCalls.length, 1);
+    assert.equal(
+      !plainFallbackModel.doStreamCalls[0].tools ||
+        plainFallbackModel.doStreamCalls[0].tools.length === 0,
+      true,
+      "Fallback retry must omit web search tools",
+    );
+    assert.equal(events.some((e) => e.event === "error"), false);
+    assert.equal(
+      events
+        .filter((e) => e.event === "text_delta")
+        .map((e) => e.data.delta)
+        .join(""),
+      "Trả lời fallback thành công.",
+    );
+  }
+
+  // Must NOT swallow 401 INVALID_API_KEY or 429 RATE_LIMIT
+  for (const [statusCode, expectedCode] of [
+    [401, "INVALID_API_KEY"],
+    [429, "RATE_LIMIT"],
+  ] as const) {
+    const { prisma } = createInMemoryPrisma();
+    const { mcpToolsService } = createMockMcpToolsService(prisma);
+    const vault = new LlmKeyVaultService(prisma);
+    const bridge = new McpBridgeService(mcpToolsService);
+    const f = new ByokModelFactory();
+
+    let fallbackCalled = 0;
+    const authFailModel = new MockLanguageModelV4({
+      provider: "google",
+      modelId: "gemini-3.5-flash-lite",
+      doStream: async () =>
+        makeStreamResult([
+          {
+            type: "error",
+            error: {
+              name: "AI_APICallError",
+              statusCode,
+              isRetryable: false,
+              message: `Upstream HTTP ${statusCode}`,
+            },
+          },
+        ]),
+    });
+    f.resolveWebSearchConfig = (provider, apiKey, modelId, message) => {
+      const real = ByokModelFactory.prototype.resolveWebSearchConfig.call(
+        f,
+        provider,
+        apiKey,
+        modelId,
+        message,
+      );
+      return { ...real, model: authFailModel };
+    };
+    f.createModel = () => {
+      fallbackCalled++;
+      return authFailModel;
+    };
+
+    const service = new ChatWorkspaceService(prisma, vault, f, bridge);
+    const sse = createFakeSseResponse();
+    await service.streamChat(
+      actor,
+      {
+        message: "Tìm kiếm thông tin Công ty Long Đại Nam",
+        provider: "google",
+        model: "gemini-3.5-flash-lite",
+        ephemeralApiKey: "bad-key",
+        mcpEnabled: true,
+        executionMode: "approve",
+        language: "vi",
+      },
+      sse.res,
+    );
+
+    const events = parseSseEvents(sse.getBody());
+    assert.equal(
+      fallbackCalled,
+      0,
+      `HTTP ${statusCode} must NOT trigger web-search fallback`,
+    );
+    const errEvent = events.find((e) => e.event === "error");
+    assert.ok(errEvent);
+    assert.equal(errEvent.data.code, expectedCode);
+  }
+
+  // 4. End-to-end streamChat + event: sources + getThread message.sources persistence
+  {
+    const { prisma } = createInMemoryPrisma();
+    const { mcpToolsService } = createMockMcpToolsService(prisma);
+    const vault = new LlmKeyVaultService(prisma);
+    const bridge = new McpBridgeService(mcpToolsService);
+    let mcpOpenCalls = 0;
+    const origOpen = bridge.openSession.bind(bridge);
+    bridge.openSession = async (...args) => {
+      mcpOpenCalls++;
+      return origOpen(...args);
+    };
+
+    const groundedModel = new MockLanguageModelV4({
+      provider: "google",
+      modelId: "gemini-3.5-flash-lite",
+      doStream: makeStreamResult([
+        { type: "text-start", id: "g1" },
+        {
+          type: "text-delta",
+          id: "g1",
+          delta:
+            "Công ty Xây dựng và Thiết kế Long Đại Nam hoạt động trong lĩnh vực thiết kế & thi công xây dựng.",
+        },
+        { type: "text-end", id: "g1" },
+        {
+          type: "source",
+          sourceType: "url",
+          id: "src-1",
+          url: "https://longdainam.vn/gioi-thieu",
+          title: "Long Đại Nam - Giới thiệu",
+        },
+        {
+          type: "finish",
+          finishReason: { unified: "stop", raw: undefined },
+          usage: MOCK_USAGE,
+          providerMetadata: {
+            google: {
+              groundingMetadata: {
+                groundingChunks: [
+                  {
+                    web: {
+                      uri: "https://longdainam.vn/gioi-thieu",
+                      title: "Long Đại Nam - Giới thiệu",
+                    },
+                  },
+                  {
+                    web: {
+                      uri: "https://masothue.com/long-dai-nam",
+                      title: "Mã số thuế Long Đại Nam",
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      ]),
+    });
+
+    const f = new ByokModelFactory();
+    f.resolveWebSearchConfig = (provider, apiKey, modelId, message) => {
+      const real = ByokModelFactory.prototype.resolveWebSearchConfig.call(
+        f,
+        provider,
+        apiKey,
+        modelId,
+        message,
+      );
+      return { ...real, model: groundedModel };
+    };
+
+    const service = new ChatWorkspaceService(prisma, vault, f, bridge);
+    const sse = createFakeSseResponse();
+    await service.streamChat(
+      actor,
+      {
+        message: "Tìm kiếm thông tin Công ty Xây dựng và Thiết kế Long Đại Nam",
+        provider: "google",
+        model: "gemini-3.5-flash-lite",
+        ephemeralApiKey: "test-byok-key",
+        mcpEnabled: true,
+        executionMode: "approve",
+        language: "vi",
+      },
+      sse.res,
+    );
+
+    assert.equal(mcpOpenCalls, 0, "McpBridgeService must NOT be invoked");
+    assert.equal(
+      (groundedModel.doStreamCalls[0].tools ?? []).some(
+        (t) => t.type === "provider" && t.id === "google.google_search",
+      ),
+      true,
+      "Native google_search must be attached",
+    );
+
+    const events = parseSseEvents(sse.getBody());
+    const sourcesIdx = events.findIndex((e) => e.event === "sources");
+    const doneIdx = events.findIndex((e) => e.event === "done");
+    assert.ok(sourcesIdx >= 0, "event: sources must be emitted");
+    assert.ok(doneIdx > sourcesIdx, "event: sources must precede event: done");
+    assert.deepEqual(events[sourcesIdx].data.sources, [
+      {
+        title: "Long Đại Nam - Giới thiệu",
+        url: "https://longdainam.vn/gioi-thieu",
+      },
+      {
+        title: "Mã số thuế Long Đại Nam",
+        url: "https://masothue.com/long-dai-nam",
+      },
+    ]);
+
+    const threadId = events[doneIdx].data.threadId as number;
+    const loadedThread = await service.getThread(actor.userId, threadId);
+    const assistantMsg = loadedThread.messages.find(
+      (m) => m.role === "assistant",
+    );
+    assert.ok(assistantMsg);
+    assert.deepEqual(assistantMsg.sources, [
+      {
+        title: "Long Đại Nam - Giới thiệu",
+        url: "https://longdainam.vn/gioi-thieu",
+      },
+      {
+        title: "Mã số thuế Long Đại Nam",
+        url: "https://masothue.com/long-dai-nam",
+      },
+    ]);
+    const userMsg = loadedThread.messages.find((m) => m.role === "user");
+    assert.deepEqual(userMsg?.sources, []);
+  }
 }
 
 void (async () => {
@@ -1675,6 +2197,7 @@ void (async () => {
   await checkSanitizedToolSchemasAndSystemPrompt();
   await checkDualModeEndToEndStreaming();
   await checkMcpIntentRouterAndNoToolFastPath();
+  await checkAutoNativeWebSearchCitationsAndFallback();
   console.log("All Chat Workspace verification checks passed.");
 })().catch((err) => {
   console.error(err);

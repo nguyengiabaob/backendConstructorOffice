@@ -14,6 +14,7 @@ export interface ChatToolEvent {
   status: "running" | "done" | "error";
   args?: Record<string, unknown>;
   summary?: string;
+  sources?: Array<{ title: string; url: string }>;
 }
 
 export interface DiscoveredMcpTool {

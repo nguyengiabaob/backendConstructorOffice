@@ -2,11 +2,18 @@ import { BadRequestException, Injectable } from "@nestjs/common";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
-import type { LanguageModel } from "ai";
+import type { LanguageModel, ToolSet } from "ai";
 import {
   assertValidLlmProvider,
   type LlmProviderId,
 } from "./llm-key-vault.service";
+import { shouldUseOpenRouterWebSearch } from "./mcp-intent-router";
+
+export interface WebSearchModelConfig {
+  model: LanguageModel;
+  tools?: ToolSet;
+  webSearchActive: boolean;
+}
 
 export interface LlmModelCatalogItem {
   id: string;
@@ -131,6 +138,65 @@ export class ByokModelFactory {
           baseURL: "https://openrouter.ai/api/v1",
         });
         return openrouter.chat(modelId);
+      }
+    }
+  }
+
+  public resolveWebSearchConfig(
+    providerInput: unknown,
+    apiKey: string,
+    modelInput: unknown,
+    message: string,
+  ): WebSearchModelConfig {
+    const provider = assertValidLlmProvider(providerInput);
+    const modelId = this.normalizeModelId(modelInput);
+
+    switch (provider) {
+      case "google": {
+        const google = createGoogleGenerativeAI({ apiKey });
+        return {
+          model: google(modelId),
+          tools: {
+            google_search: google.tools.googleSearch({}),
+          },
+          webSearchActive: true,
+        };
+      }
+      case "openai": {
+        const openai = createOpenAI({ apiKey });
+        return {
+          model: openai(modelId),
+          tools: {
+            web_search: openai.tools.webSearch({
+              searchContextSize: "medium",
+            }),
+          },
+          webSearchActive: true,
+        };
+      }
+      case "anthropic": {
+        const anthropic = createAnthropic({ apiKey });
+        return {
+          model: anthropic(modelId),
+          tools: {
+            web_search: anthropic.tools.webSearch_20250305({ maxUses: 3 }),
+          },
+          webSearchActive: true,
+        };
+      }
+      case "openrouter": {
+        const alreadyOnline = modelId.endsWith(":online");
+        const useOnline = alreadyOnline || shouldUseOpenRouterWebSearch(message);
+        const resolvedModelId =
+          useOnline && !alreadyOnline ? `${modelId}:online` : modelId;
+        const openrouter = createOpenAI({
+          apiKey,
+          baseURL: "https://openrouter.ai/api/v1",
+        });
+        return {
+          model: openrouter.chat(resolvedModelId),
+          webSearchActive: useOnline,
+        };
       }
     }
   }

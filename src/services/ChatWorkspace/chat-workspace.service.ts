@@ -12,8 +12,10 @@ import {
   streamText,
   type FilePart,
   type ImagePart,
+  type LanguageModel,
   type ModelMessage,
   type TextPart,
+  type ToolSet,
 } from "ai";
 import type { Response } from "express";
 import { PrismaService } from "../../../shared/Database/prisma.service";
@@ -46,7 +48,13 @@ const APPROVAL_TTL_MS = 30 * 60 * 1000;
 const MODEL_DISCOVERY_TIMEOUT_MS = 6_000;
 const OPENROUTER_MAX_MODELS = 40;
 const MYOFFICE_MCP_TOOL_COUNT = 15;
+const MAX_SOURCE_CITATIONS = 12;
 const DEFAULT_THREAD_TITLES = new Set(["New Chat", "Cuộc trò chuyện mới"]);
+
+export interface ChatSourceCitation {
+  title: string;
+  url: string;
+}
 
 export interface ChatAttachmentInput {
   name?: unknown;
@@ -257,6 +265,7 @@ export function buildSystemPrompt(
   language: "vi" | "en",
   useMcp: boolean,
   executionMode: ChatExecutionMode,
+  webSearchActive = false,
 ): string {
   const langInstruction =
     language === "en"
@@ -264,6 +273,14 @@ export function buildSystemPrompt(
       : "Respond in clear, natural Vietnamese unless the user writes in another language.";
 
   if (!useMcp) {
+    if (webSearchActive) {
+      return [
+        "You are a helpful, knowledgeable general-purpose AI assistant.",
+        langInstruction,
+        "Use web search when looking up real-world companies, people, prices, news, addresses, websites, or current facts, and answer naturally in the user's language.",
+        "Answer directly from your knowledge for coding, math, writing, or general concepts, using conversation context and attached files when provided.",
+      ].join(" ");
+    }
     return [
       "You are a helpful, knowledgeable general-purpose AI assistant.",
       langInstruction,
@@ -427,6 +444,115 @@ function isOpenAiChatModel(id: string): boolean {
     !/(realtime|transcribe|tts|audio|embedding|moderation|image|dall-e|whisper|instruct|search)/i.test(
       id,
     )
+  );
+}
+
+function addSourceCitation(
+  map: Map<string, ChatSourceCitation>,
+  rawUrl: unknown,
+  rawTitle?: unknown,
+): void {
+  if (typeof rawUrl !== "string") return;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return;
+  }
+
+  const key = parsed.href;
+  const fallbackTitle = parsed.hostname.replace(/^www\./i, "") || parsed.hostname;
+  const cleanTitle =
+    typeof rawTitle === "string" && rawTitle.trim()
+      ? rawTitle.trim().slice(0, 200)
+      : "";
+
+  const existing = map.get(key);
+  if (existing) {
+    if (existing.title === fallbackTitle && cleanTitle) {
+      existing.title = cleanTitle;
+    }
+    return;
+  }
+  if (map.size >= MAX_SOURCE_CITATIONS) return;
+
+  map.set(key, {
+    title: cleanTitle || fallbackTitle,
+    url: key,
+  });
+}
+
+function collectSourcesFromList(
+  map: Map<string, ChatSourceCitation>,
+  items: unknown,
+): void {
+  if (!Array.isArray(items)) return;
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.sourceType !== undefined && rec.sourceType !== "url") continue;
+    if (rec.type === "api") continue;
+    addSourceCitation(map, rec.url, rec.title);
+  }
+}
+
+export function collectSourceCitations(input: {
+  streamSources?: unknown[];
+  resultSources?: unknown;
+  providerMetadata?: unknown;
+}): ChatSourceCitation[] {
+  const map = new Map<string, ChatSourceCitation>();
+
+  collectSourcesFromList(map, input.streamSources);
+  collectSourcesFromList(map, input.resultSources);
+
+  if (input.providerMetadata && typeof input.providerMetadata === "object") {
+    const meta = input.providerMetadata as Record<string, unknown>;
+    for (const providerKey of ["google", "vertex"]) {
+      const providerBlock = meta[providerKey];
+      if (!providerBlock || typeof providerBlock !== "object") continue;
+      const grounding = (providerBlock as Record<string, unknown>)
+        .groundingMetadata;
+      if (!grounding || typeof grounding !== "object") continue;
+      const chunks = (grounding as Record<string, unknown>).groundingChunks;
+      if (!Array.isArray(chunks)) continue;
+      for (const chunk of chunks) {
+        if (!chunk || typeof chunk !== "object") continue;
+        const web = (chunk as Record<string, unknown>).web;
+        if (!web || typeof web !== "object") continue;
+        const webRec = web as Record<string, unknown>;
+        addSourceCitation(map, webRec.uri ?? webRec.url, webRec.title);
+      }
+    }
+  }
+
+  return Array.from(map.values()).slice(0, MAX_SOURCE_CITATIONS);
+}
+
+export function extractSourcesFromToolEvents(
+  toolEventsJson: unknown,
+): ChatSourceCitation[] {
+  if (!Array.isArray(toolEventsJson)) return [];
+  const map = new Map<string, ChatSourceCitation>();
+  for (const item of toolEventsJson) {
+    if (!item || typeof item !== "object") continue;
+    const sources = (item as Record<string, unknown>).sources;
+    collectSourcesFromList(map, sources);
+  }
+  return Array.from(map.values()).slice(0, MAX_SOURCE_CITATIONS);
+}
+
+function isNonRetryableWebSearchErrorCode(code: string): boolean {
+  return (
+    code === "INVALID_API_KEY" ||
+    code === "RATE_LIMIT" ||
+    code === "FORBIDDEN"
   );
 }
 
@@ -790,7 +916,10 @@ export class ChatWorkspaceService {
       model: thread.model,
       mcpEnabled: thread.mcpEnabled,
       executionMode: thread.executionMode,
-      messages: thread.messages,
+      messages: thread.messages.map((m) => ({
+        ...m,
+        sources: extractSourcesFromToolEvents(m.toolEventsJson),
+      })),
       approvals: thread.approvals.map((a) =>
         expiredIds.includes(a.id) ? { ...a, status: "EXPIRED" } : a,
       ),
@@ -1083,141 +1212,251 @@ export class ChatWorkspaceService {
         );
       }
 
-      const languageModel = this.modelFactory.createModel(
-        provider,
-        modelId,
-        rawApiKey,
-      );
-
-      const streamResult = streamText({
-        model: languageModel,
-        system: buildSystemPrompt(
-          language,
-          intentDecision.useMcp,
-          executionMode,
-        ),
-        messages,
-        tools: intentDecision.useMcp ? bridgeSession?.tools : undefined,
-        stopWhen: stepCountIs(8),
-        abortSignal: abortController.signal,
-      });
-
       let assistantText = "";
       let needsStepSeparator = false;
       let streamError: FormattedProviderError | null = null;
       const pendingApprovalSummaries: string[] = [];
+      const streamSourceParts: unknown[] = [];
 
-      for await (const part of streamResult.fullStream) {
-        if (res.writableEnded) break;
+      const runStreamAttempt = async (attempt: {
+        model: LanguageModel;
+        system: string;
+        tools?: ToolSet;
+      }) => {
+        const result = streamText({
+          model: attempt.model,
+          system: attempt.system,
+          messages,
+          tools: attempt.tools,
+          stopWhen: stepCountIs(8),
+          abortSignal: abortController.signal,
+          // Suppress AI SDK default stderr error logging; we redact and handle errors below.
+          onError: () => {},
+        });
 
-        if (part.type === "text-delta") {
-          if (part.text) {
-            if (
-              needsStepSeparator &&
-              assistantText.length > 0 &&
-              !/\s$/.test(assistantText) &&
-              !/^\s/.test(part.text)
-            ) {
-              assistantText += "\n\n";
-              writeSseEvent(res, "text_delta", { delta: "\n\n" });
+        let attemptError: FormattedProviderError | null = null;
+
+        for await (const part of result.fullStream) {
+          if (res.writableEnded) break;
+
+          if (part.type === "text-delta") {
+            if (part.text) {
+              if (
+                needsStepSeparator &&
+                assistantText.length > 0 &&
+                !/\s$/.test(assistantText) &&
+                !/^\s/.test(part.text)
+              ) {
+                assistantText += "\n\n";
+                writeSseEvent(res, "text_delta", { delta: "\n\n" });
+              }
+              needsStepSeparator = false;
+              assistantText += part.text;
+              writeSseEvent(res, "text_delta", { delta: part.text });
             }
-            needsStepSeparator = false;
-            assistantText += part.text;
-            writeSseEvent(res, "text_delta", { delta: part.text });
-          }
-        } else if (part.type === "finish-step") {
-          if (assistantText.length > 0) {
-            needsStepSeparator = true;
-          }
-        } else if (part.type === "tool-call") {
-          if (
-            executionMode === "approve" &&
-            bridgeSession?.isWriteTool(part.toolName)
-          ) {
-            const args =
-              part.input &&
-              typeof part.input === "object" &&
-              !Array.isArray(part.input)
-                ? (part.input as Record<string, unknown>)
-                : {};
-            const summary = summarizeWriteToolCall(part.toolName, args);
-            const expiresAt = new Date(Date.now() + APPROVAL_TTL_MS);
-
-            const approval = await this.prisma.chatActionApproval.create({
-              data: {
-                threadId,
-                userId: actor.userId,
-                toolName: part.toolName,
-                argsJson: args as Prisma.InputJsonValue,
-                summary,
-                status: "PENDING",
-                expiresAt,
-              },
-              select: {
-                id: true,
-                toolName: true,
-                argsJson: true,
-                summary: true,
-                status: true,
-                expiresAt: true,
-              },
-            });
-
-            pendingApprovalSummaries.push(summary);
-            writeSseEvent(res, "action_approval", {
-              id: approval.id,
-              toolName: approval.toolName,
-              args: approval.argsJson,
-              summary: approval.summary,
-              status: approval.status,
-              expiresAt: approval.expiresAt,
-            });
-          }
-        } else if (part.type === "tool-result") {
-          const existingEvt = toolEventsById.get(part.toolCallId);
-          if (!existingEvt || existingEvt.status === "running") {
-            const doneEvt: ChatToolEvent = {
-              toolCallId: part.toolCallId,
-              toolName: part.toolName,
-              status: "done",
-              args:
-                existingEvt?.args ??
-                (part.input &&
+          } else if (part.type === "finish-step") {
+            if (assistantText.length > 0) {
+              needsStepSeparator = true;
+            }
+          } else if (part.type === "source") {
+            if (part.sourceType === "url") {
+              streamSourceParts.push(part);
+            }
+          } else if (part.type === "tool-call") {
+            if (
+              intentDecision.useMcp &&
+              executionMode === "approve" &&
+              bridgeSession?.isWriteTool(part.toolName)
+            ) {
+              const args =
+                part.input &&
                 typeof part.input === "object" &&
                 !Array.isArray(part.input)
                   ? (part.input as Record<string, unknown>)
-                  : undefined),
-              summary: existingEvt?.summary ?? `${part.toolName}: completed`,
-            };
-            toolEventsById.set(part.toolCallId, doneEvt);
-            writeSseEvent(res, "tool_status", doneEvt);
+                  : {};
+              const summary = summarizeWriteToolCall(part.toolName, args);
+              const expiresAt = new Date(Date.now() + APPROVAL_TTL_MS);
+
+              const approval = await this.prisma.chatActionApproval.create({
+                data: {
+                  threadId,
+                  userId: actor.userId,
+                  toolName: part.toolName,
+                  argsJson: args as Prisma.InputJsonValue,
+                  summary,
+                  status: "PENDING",
+                  expiresAt,
+                },
+                select: {
+                  id: true,
+                  toolName: true,
+                  argsJson: true,
+                  summary: true,
+                  status: true,
+                  expiresAt: true,
+                },
+              });
+
+              pendingApprovalSummaries.push(summary);
+              writeSseEvent(res, "action_approval", {
+                id: approval.id,
+                toolName: approval.toolName,
+                args: approval.argsJson,
+                summary: approval.summary,
+                status: approval.status,
+                expiresAt: approval.expiresAt,
+              });
+            }
+          } else if (part.type === "tool-result") {
+            if (
+              part.output &&
+              typeof part.output === "object" &&
+              Array.isArray((part.output as Record<string, unknown>).sources)
+            ) {
+              for (const src of (part.output as Record<string, unknown>)
+                .sources as unknown[]) {
+                streamSourceParts.push(src);
+              }
+            }
+            if (intentDecision.useMcp) {
+              const existingEvt = toolEventsById.get(part.toolCallId);
+              if (!existingEvt || existingEvt.status === "running") {
+                const doneEvt: ChatToolEvent = {
+                  toolCallId: part.toolCallId,
+                  toolName: part.toolName,
+                  status: "done",
+                  args:
+                    existingEvt?.args ??
+                    (part.input &&
+                    typeof part.input === "object" &&
+                    !Array.isArray(part.input)
+                      ? (part.input as Record<string, unknown>)
+                      : undefined),
+                  summary: existingEvt?.summary ?? `${part.toolName}: completed`,
+                };
+                toolEventsById.set(part.toolCallId, doneEvt);
+                writeSseEvent(res, "tool_status", doneEvt);
+              }
+            }
+          } else if (part.type === "tool-error") {
+            if (intentDecision.useMcp) {
+              const existingEvt = toolEventsById.get(part.toolCallId);
+              if (!existingEvt || existingEvt.status !== "error") {
+                const formattedToolErr = extractUpstreamProviderError(
+                  part.error,
+                  rawApiKey,
+                  "TOOL_ERROR",
+                );
+                const errEvt: ChatToolEvent = {
+                  toolCallId: part.toolCallId,
+                  toolName: part.toolName,
+                  status: "error",
+                  args:
+                    existingEvt?.args ??
+                    (part.input &&
+                    typeof part.input === "object" &&
+                    !Array.isArray(part.input)
+                      ? (part.input as Record<string, unknown>)
+                      : undefined),
+                  summary: formattedToolErr.message,
+                };
+                toolEventsById.set(part.toolCallId, errEvt);
+                writeSseEvent(res, "tool_status", errEvt);
+              }
+            }
+          } else if (part.type === "error") {
+            const isNoOutput =
+              part.error &&
+              typeof part.error === "object" &&
+              (part.error as Record<string, unknown>).name ===
+                "AI_NoOutputGeneratedError";
+            if (!attemptError || !isNoOutput) {
+              attemptError = extractUpstreamProviderError(
+                part.error,
+                rawApiKey,
+              );
+            }
           }
-        } else if (part.type === "tool-error") {
-          const existingEvt = toolEventsById.get(part.toolCallId);
-          if (!existingEvt || existingEvt.status !== "error") {
-            const formattedToolErr = extractUpstreamProviderError(
-              part.error,
-              rawApiKey,
-              "TOOL_ERROR",
-            );
-            const errEvt: ChatToolEvent = {
-              toolCallId: part.toolCallId,
-              toolName: part.toolName,
-              status: "error",
-              args:
-                existingEvt?.args ??
-                (part.input &&
-                typeof part.input === "object" &&
-                !Array.isArray(part.input)
-                  ? (part.input as Record<string, unknown>)
-                  : undefined),
-              summary: formattedToolErr.message,
-            };
-            toolEventsById.set(part.toolCallId, errEvt);
-            writeSseEvent(res, "tool_status", errEvt);
+        }
+
+        return { result, attemptError };
+      };
+
+      let activeStreamResult: ReturnType<typeof streamText> | null = null;
+
+      if (intentDecision.useMcp) {
+        const languageModel = this.modelFactory.createModel(
+          provider,
+          modelId,
+          rawApiKey,
+        );
+        const attempt = await runStreamAttempt({
+          model: languageModel,
+          system: buildSystemPrompt(language, true, executionMode, false),
+          tools: bridgeSession?.tools,
+        });
+        activeStreamResult = attempt.result;
+        streamError = attempt.attemptError;
+      } else {
+        const webConfig = this.modelFactory.resolveWebSearchConfig(
+          provider,
+          rawApiKey,
+          modelId,
+          message,
+        );
+        let initialError: FormattedProviderError | null = null;
+
+        try {
+          const attempt = await runStreamAttempt({
+            model: webConfig.model,
+            system: buildSystemPrompt(
+              language,
+              false,
+              executionMode,
+              webConfig.webSearchActive,
+            ),
+            tools: webConfig.tools,
+          });
+          activeStreamResult = attempt.result;
+          initialError = attempt.attemptError;
+        } catch (err) {
+          if (abortController.signal.aborted) {
+            throw err;
           }
-        } else if (part.type === "error") {
-          streamError = extractUpstreamProviderError(part.error, rawApiKey);
+          initialError = extractUpstreamProviderError(
+            err,
+            rawApiKey,
+            "STREAM_ERROR",
+          );
+        }
+
+        if (
+          initialError &&
+          webConfig.webSearchActive &&
+          assistantText.length === 0 &&
+          !abortController.signal.aborted &&
+          !res.writableEnded &&
+          !isNonRetryableWebSearchErrorCode(initialError.code)
+        ) {
+          console.warn(
+            `[ChatWorkspace] Native web search failed (${initialError.code}); retrying without web search: ${initialError.message}`,
+          );
+          streamSourceParts.length = 0;
+          needsStepSeparator = false;
+          const fallbackModel = this.modelFactory.createModel(
+            provider,
+            modelId,
+            rawApiKey,
+          );
+          const fallbackAttempt = await runStreamAttempt({
+            model: fallbackModel,
+            system: buildSystemPrompt(language, false, executionMode, false),
+            tools: undefined,
+          });
+          activeStreamResult = fallbackAttempt.result;
+          streamError = fallbackAttempt.attemptError;
+        } else {
+          streamError = initialError;
         }
       }
 
@@ -1230,7 +1469,36 @@ export class ChatWorkspaceService {
         return;
       }
 
+      let sources: ChatSourceCitation[] = [];
+      if (!intentDecision.useMcp && activeStreamResult) {
+        const [settledSources, settledMeta] = await Promise.allSettled([
+          activeStreamResult.sources,
+          activeStreamResult.providerMetadata,
+        ]);
+        sources = collectSourceCitations({
+          streamSources: streamSourceParts,
+          resultSources:
+            settledSources.status === "fulfilled"
+              ? settledSources.value
+              : undefined,
+          providerMetadata:
+            settledMeta.status === "fulfilled" ? settledMeta.value : undefined,
+        });
+      }
+
       const persistedToolEvents = Array.from(toolEventsById.values());
+      if (sources.length > 0) {
+        persistedToolEvents.push({
+          toolCallId: "web_search",
+          toolName: "web_search",
+          status: "done",
+          summary:
+            language === "en"
+              ? `${sources.length} web source${sources.length === 1 ? "" : "s"}`
+              : `${sources.length} nguồn web`,
+          sources,
+        });
+      }
 
       if (!assistantText.trim() && pendingApprovalSummaries.length > 0) {
         assistantText =
@@ -1275,6 +1543,10 @@ export class ChatWorkspaceService {
           code: streamError.code,
           message: streamError.message,
         });
+      }
+
+      if (sources.length > 0) {
+        writeSseEvent(res, "sources", { sources });
       }
 
       writeSseEvent(res, "done", {

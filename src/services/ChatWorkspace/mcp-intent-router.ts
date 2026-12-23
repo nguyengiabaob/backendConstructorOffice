@@ -57,6 +57,9 @@ const FOLLOWUP_CONTINUITY_PATTERN =
 const GENERAL_TOPIC_SWITCH_PATTERN =
   /(^\s*\d+\s*[-+*/x]\s*\d+|\b(ban biet .* chu|gioi thieu ve|dich .* sang tieng|translate .* to |viet email|giai thich .* la gi)\b)/;
 
+const OPENROUTER_WEB_SEARCH_PATTERN =
+  /\b(cong ty|doanh nghiep|tap doan|tim kiem|tra cuu|thong tin|dia chi|website|trang web|so dien thoai|hotline|ma so thue|gia|bao nhieu tien|ty gia|tin tuc|thoi su|hom nay|hien nay|hien tai|moi nhat|gan day|la ai|o dau|thoi tiet|review|danh gia|search|lookup|latest|news|price|today|current|weather|who is|where is|company|official site|address)\b/;
+
 const MAX_FOLLOWUP_LENGTH = 140;
 
 export function normalizeIntentText(text: string): string {
@@ -67,6 +70,11 @@ export function normalizeIntentText(text: string): string {
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+export function shouldUseOpenRouterWebSearch(message: string): boolean {
+  const normalized = normalizeIntentText(message ?? "");
+  return Boolean(normalized) && OPENROUTER_WEB_SEARCH_PATTERN.test(normalized);
 }
 
 function isGeneralProjectTheoryOrCodingTutorial(normalized: string): boolean {
