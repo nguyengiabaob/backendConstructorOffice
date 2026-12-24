@@ -1,16 +1,19 @@
 import { Module } from "@nestjs/common";
+import { JwtModule } from "@nestjs/jwt";
+import { getAccessTokenSecret } from "../config/secrets";
 import { authServices } from "../services";
 import { PrismaModule } from "./prisma.module";
 import { authController } from "../controllers/auth.controller";
-import { JwtModule } from "@nestjs/jwt/dist/jwt.module";
 
 @Module({
   controllers: [authController],
   imports: [
     PrismaModule,
-    JwtModule.register({
-      secret: process.env.ACCESS_TOKEN_SECRET || "bao-it-key",
-      signOptions: { expiresIn: "1d" },
+    JwtModule.registerAsync({
+      useFactory: () => ({
+        secret: getAccessTokenSecret(),
+        signOptions: { expiresIn: "15m" },
+      }),
     }),
   ],
   providers: [authServices],

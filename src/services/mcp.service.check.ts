@@ -24,6 +24,14 @@ import {
 } from "./MCP/mcp-auth.service";
 import { McpToolsService } from "./MCP/mcp-tools.service";
 
+const TEST_ACCESS_SECRET =
+  "test-mcp-access-secret-0123456789abcdef0123456789abcdef0123";
+const TEST_REFRESH_SECRET =
+  "test-mcp-refresh-secret-fedcba9876543210fedcba9876543210fed";
+
+process.env.ACCESS_TOKEN_SECRET = TEST_ACCESS_SECRET;
+process.env.REFRESH_TOKEN_SECRET = TEST_REFRESH_SECRET;
+
 interface StoredKey {
   id: number;
   userId: number;
@@ -57,10 +65,20 @@ function createInMemoryPrisma() {
   let nextAuditId = 1;
   let lastUserSelect: Record<string, unknown> | undefined;
 
-  const users = new Map<number, { id: number; name: string; email: string }>([
-    [7, { id: 7, name: "Bao", email: "bao@ldn.vn" }],
-    [9, { id: 9, name: "Alice", email: "alice@ldn.vn" }],
+  const users = new Map<
+    number,
+    { id: number; name: string; email: string; isActive: boolean | null }
+  >([
+    [7, { id: 7, name: "Bao", email: "bao@ldn.vn", isActive: true }],
+    [9, { id: 9, name: "Alice", email: "alice@ldn.vn", isActive: true }],
+    [10, { id: 10, name: "Inactive", email: "inactive@ldn.vn", isActive: false }],
+    [11, { id: 11, name: "Pending", email: "pending@ldn.vn", isActive: null }],
   ]);
+
+  const sessions = new Map<
+    string,
+    { id: string; userId: number; expiredAt: Date }
+  >();
 
   const prisma = {
     mcpApiKey: {
@@ -122,7 +140,13 @@ function createInMemoryPrisma() {
         const user = users.get(found.userId);
         return {
           ...found,
-          ...(select?.user ? { user: user ? { email: user.email } : null } : {}),
+          ...(select?.user
+            ? {
+                user: user
+                  ? { email: user.email, isActive: user.isActive }
+                  : null,
+              }
+            : {}),
         };
       },
       update: async ({
@@ -176,12 +200,27 @@ function createInMemoryPrisma() {
         lastUserSelect = args.select;
         return Array.from(users.values());
       },
+      findUnique: async ({ where }: { where: { id: number } }) =>
+        users.get(where.id) ?? null,
+    },
+    session: {
+      findUnique: async ({ where }: { where: { id: string } }) => {
+        const session = sessions.get(where.id);
+        if (!session) return null;
+        const user = users.get(session.userId);
+        return {
+          ...session,
+          user: user ? { isActive: user.isActive } : null,
+        };
+      },
     },
   } as unknown as PrismaService;
 
   return {
     prisma,
     keys,
+    users,
+    sessions,
     auditLogs,
     getLastUserSelect: () => lastUserSelect,
   };
@@ -201,9 +240,9 @@ function parseMcpResponseBody(contentType: string | null, rawBody: string): any 
 }
 
 async function checkApiKeyLifecycleAndGuard() {
-  const { prisma, keys } = createInMemoryPrisma();
+  const { prisma, keys, sessions } = createInMemoryPrisma();
   const jwtService = new JwtService({
-    secret: process.env.ACCESS_TOKEN_SECRET || "bao-it-key",
+    secret: TEST_ACCESS_SECRET,
   });
   const authService = new McpAuthService(prisma, jwtService);
 
@@ -289,8 +328,12 @@ async function checkApiKeyLifecycleAndGuard() {
     null,
   );
 
-  // Standard app JWT fallback verification
-  const jwtToken = jwtService.sign({ sub: 7, email: "bao@ldn.vn" });
+  // Standard app JWT fallback verification (requires typ: "access" and active user)
+  const jwtToken = jwtService.sign({
+    sub: 7,
+    email: "bao@ldn.vn",
+    typ: "access",
+  });
   const jwtActor = await authService.verifyBearerToken(jwtToken);
   assert.deepEqual(jwtActor, {
     userId: 7,
@@ -299,6 +342,67 @@ async function checkApiKeyLifecycleAndGuard() {
     authType: "jwt",
   });
   assert.equal(await authService.verifyBearerToken("not-a-valid-jwt"), null);
+
+  // Negative JWT checks: untyped token, refresh token (wrong secret or typ: "refresh"), revoked sid, inactive/null users
+  const untypedToken = jwtService.sign({ sub: 7, email: "bao@ldn.vn" });
+  assert.equal(await authService.verifyBearerToken(untypedToken), null);
+
+  const refreshSameSecret = jwtService.sign({
+    sub: 7,
+    email: "bao@ldn.vn",
+    typ: "refresh",
+  });
+  assert.equal(await authService.verifyBearerToken(refreshSameSecret), null);
+
+  const refreshDiffSecret = jwtService.sign(
+    { sub: 7, email: "bao@ldn.vn", typ: "refresh" },
+    { secret: TEST_REFRESH_SECRET },
+  );
+  assert.equal(await authService.verifyBearerToken(refreshDiffSecret), null);
+
+  const inactiveJwt = jwtService.sign({
+    sub: 10,
+    email: "inactive@ldn.vn",
+    typ: "access",
+  });
+  assert.equal(await authService.verifyBearerToken(inactiveJwt), null);
+
+  const nullActiveJwt = jwtService.sign({
+    sub: 11,
+    email: "pending@ldn.vn",
+    typ: "access",
+  });
+  assert.equal(await authService.verifyBearerToken(nullActiveJwt), null);
+
+  // Active sid succeeds, deleted/expired sid is rejected immediately
+  sessions.set("sess-active", {
+    id: "sess-active",
+    userId: 7,
+    expiredAt: new Date(Date.now() + 60_000),
+  });
+  const sidToken = jwtService.sign({
+    sub: 7,
+    email: "bao@ldn.vn",
+    typ: "access",
+    sid: "sess-active",
+  });
+  assert.equal((await authService.verifyBearerToken(sidToken))?.userId, 7);
+  sessions.delete("sess-active");
+  assert.equal(await authService.verifyBearerToken(sidToken), null);
+
+  // Inactive / null-isActive user API keys must be rejected
+  const inactiveKey = await authService.createKey(10, { name: "Inactive Key" });
+  assert.equal(
+    await authService.verifyBearerToken(inactiveKey.rawToken),
+    null,
+  );
+  const nullActiveKey = await authService.createKey(11, {
+    name: "Pending Key",
+  });
+  assert.equal(
+    await authService.verifyBearerToken(nullActiveKey.rawToken),
+    null,
+  );
 
   // Guard sets WWW-Authenticate on 401 and attaches req.mcpActor on 200.
   const guard = new McpAuthGuard(authService);
@@ -338,7 +442,7 @@ async function checkApiKeyLifecycleAndGuard() {
 async function checkLiveStreamableHttpAndScopeEnforcement() {
   const { prisma, auditLogs, getLastUserSelect } = createInMemoryPrisma();
   const jwtService = new JwtService({
-    secret: process.env.ACCESS_TOKEN_SECRET || "bao-it-key",
+    secret: TEST_ACCESS_SECRET,
   });
   const authService = new McpAuthService(prisma, jwtService);
 

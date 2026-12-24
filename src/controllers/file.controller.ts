@@ -3,17 +3,18 @@ import {
   Controller,
   DefaultValuePipe,
   Get,
-  Headers,
   Inject,
   Injectable,
   Param,
   ParseIntPipe,
   Post,
   Query,
+  Req,
   UploadedFile,
   UseGuards,
   UseInterceptors,
 } from "@nestjs/common";
+import type { Request } from "express";
 import { FileInterceptor } from "@nestjs/platform-express";
 import {
   IFileService,
@@ -82,7 +83,7 @@ export class FileController {
   async createFile(
     @UploadedFile() file: UploadedFileData | undefined,
     @Body() body: Record<string, any> = {},
-    @Headers("authorization") authorization?: string,
+    @Req() req?: Request,
   ) {
     return this.fileService.createFile(
       {
@@ -97,8 +98,9 @@ export class FileController {
         url: optStr(body?.url),
         description: body?.description,
       },
-      authorization?.replace(/^Bearer\s+/i, ""),
+      undefined,
       file,
+      Number((req as any)?.user?.sub),
     );
   }
 
@@ -131,7 +133,7 @@ export class FileController {
       projectId?: number;
       taskId?: number;
     },
-    @Headers("authorization") authorization?: string,
+    @Req() req?: Request,
   ) {
     return this.fileService.createFolder(
       {
@@ -140,7 +142,8 @@ export class FileController {
         projectId: optNum(body?.projectId),
         taskId: optNum(body?.taskId),
       },
-      authorization?.replace(/^Bearer\s+/i, ""),
+      undefined,
+      Number((req as any)?.user?.sub),
     );
   }
 

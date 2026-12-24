@@ -4,10 +4,12 @@ import { NestFactory } from "@nestjs/core";
 import { NestExpressApplication } from "@nestjs/platform-express";
 import { join } from "node:path";
 import { AppModule } from "./src/App.module";
+import { validateRequiredSecrets } from "./src/config/secrets";
 import { SwaggerModule, DocumentBuilder } from "@nestjs/swagger";
 const startServer = async () => {
   try {
     console.log("APP STARTING...");
+    validateRequiredSecrets();
     const app = await NestFactory.create<NestExpressApplication>(AppModule, {
       bodyParser: false,
     });

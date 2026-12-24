@@ -1,5 +1,6 @@
 import { Module } from "@nestjs/common";
 import { JwtModule } from "@nestjs/jwt";
+import { getAccessTokenSecret } from "../config/secrets";
 import { McpController } from "../controllers/mcp.controller";
 import { McpKeysController } from "../controllers/mcp-keys.controller";
 import { McpAuthGuard } from "../middlewares/mcp-auth.guard";
@@ -20,9 +21,11 @@ import { TaskModule } from "./taskModule";
     TaskModule,
     FileModule,
     LanguageModule,
-    JwtModule.register({
-      secret: process.env.ACCESS_TOKEN_SECRET || "bao-it-key",
-      signOptions: { expiresIn: "1d" },
+    JwtModule.registerAsync({
+      useFactory: () => ({
+        secret: getAccessTokenSecret(),
+        signOptions: { expiresIn: "15m" },
+      }),
     }),
   ],
   providers: [McpAuthService, McpAuthGuard, McpToolsService],

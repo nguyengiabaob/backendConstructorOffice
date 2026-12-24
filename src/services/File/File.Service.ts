@@ -18,6 +18,7 @@ import {
   sep,
 } from "node:path";
 import { PrismaService } from "../../../shared/Database/prisma.service";
+import { getAccessTokenSecret } from "../../config/secrets";
 import {
   CreateFileData,
   CreateFolderData,
@@ -51,7 +52,12 @@ export class FileService implements IFileService {
     if (!accessToken)
       throw new UnauthorizedException("Invalid or missing access token");
     try {
-      return this.id(Number(this.jwt.verify<{ sub: number }>(accessToken).sub));
+      const payload = this.jwt.verify<{ sub: number; typ?: string }>(
+        accessToken,
+        { secret: getAccessTokenSecret() },
+      );
+      if (payload?.typ !== "access") throw new Error();
+      return this.id(Number(payload.sub));
     } catch {
       throw new UnauthorizedException("Invalid or missing access token");
     }

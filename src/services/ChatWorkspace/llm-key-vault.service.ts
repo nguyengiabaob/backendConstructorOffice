@@ -1,6 +1,21 @@
 import crypto from "node:crypto";
 import { BadRequestException, Injectable } from "@nestjs/common";
 import { PrismaService } from "../../../shared/Database/prisma.service";
+import {
+  getLlmKeyEncryptionSecret,
+  getLlmKeyEncryptionSecretPrevious,
+} from "../../config/secrets";
+
+export class LlmKeyDecryptionError extends Error {
+  public readonly code = "DECRYPTION_FAILED" as const;
+
+  constructor(
+    message = "Stored API key could not be decrypted. Please re-save your BYOK API key in Settings.",
+  ) {
+    super(message);
+    this.name = "LlmKeyDecryptionError";
+  }
+}
 
 export type LlmProviderId = "google" | "anthropic" | "openai" | "openrouter";
 
@@ -48,12 +63,27 @@ export interface ProviderKeyStatus {
 export class LlmKeyVaultService {
   constructor(private readonly prisma: PrismaService) {}
 
-  private getEncryptionKey(): Buffer {
-    const secret =
-      process.env.LLM_KEY_ENCRYPTION_SECRET ||
-      process.env.ACCESS_TOKEN_SECRET ||
-      "bao-it-key";
+  private deriveKey(secret: string): Buffer {
     return crypto.createHash("sha256").update(secret).digest();
+  }
+
+  private getEncryptionKey(): Buffer {
+    return this.deriveKey(getLlmKeyEncryptionSecret());
+  }
+
+  private decryptWithKey(payload: EncryptedKeyPayload, key: Buffer): string {
+    const iv = Buffer.from(payload.iv, "base64");
+    const authTag = Buffer.from(payload.authTag, "base64");
+    const ciphertext = Buffer.from(payload.encryptedKey, "base64");
+
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(authTag);
+
+    const plaintext = Buffer.concat([
+      decipher.update(ciphertext),
+      decipher.final(),
+    ]);
+    return plaintext.toString("utf8");
   }
 
   public buildKeyHint(rawKey: string): string {
@@ -85,19 +115,20 @@ export class LlmKeyVaultService {
   }
 
   public decrypt(payload: EncryptedKeyPayload): string {
-    const key = this.getEncryptionKey();
-    const iv = Buffer.from(payload.iv, "base64");
-    const authTag = Buffer.from(payload.authTag, "base64");
-    const ciphertext = Buffer.from(payload.encryptedKey, "base64");
-
-    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
-    decipher.setAuthTag(authTag);
-
-    const plaintext = Buffer.concat([
-      decipher.update(ciphertext),
-      decipher.final(),
-    ]);
-    return plaintext.toString("utf8");
+    const primaryKey = this.getEncryptionKey();
+    try {
+      return this.decryptWithKey(payload, primaryKey);
+    } catch {
+      const previousSecret = getLlmKeyEncryptionSecretPrevious();
+      if (previousSecret) {
+        try {
+          return this.decryptWithKey(payload, this.deriveKey(previousSecret));
+        } catch {
+          // Fall through to typed decryption error below.
+        }
+      }
+      throw new LlmKeyDecryptionError();
+    }
   }
 
   public async saveKey(

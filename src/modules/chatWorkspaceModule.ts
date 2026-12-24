@@ -1,5 +1,4 @@
 import { Module } from "@nestjs/common";
-import { JwtModule } from "@nestjs/jwt";
 import { ChatWorkspaceController } from "../controllers/chat-workspace.controller";
 import { ByokModelFactory } from "../services/ChatWorkspace/byok-model.factory";
 import { ChatWorkspaceService } from "../services/ChatWorkspace/chat-workspace.service";
@@ -10,14 +9,7 @@ import { PrismaModule } from "./prisma.module";
 
 @Module({
   controllers: [ChatWorkspaceController],
-  imports: [
-    PrismaModule,
-    McpModule,
-    JwtModule.register({
-      secret: process.env.ACCESS_TOKEN_SECRET || "bao-it-key",
-      signOptions: { expiresIn: "1d" },
-    }),
-  ],
+  imports: [PrismaModule, McpModule],
   providers: [
     LlmKeyVaultService,
     ByokModelFactory,

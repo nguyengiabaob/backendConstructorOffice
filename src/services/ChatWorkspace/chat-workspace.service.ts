@@ -26,6 +26,7 @@ import {
 } from "./byok-model.factory";
 import {
   assertValidLlmProvider,
+  LlmKeyDecryptionError,
   LlmKeyVaultService,
   type LlmProviderId,
 } from "./llm-key-vault.service";
@@ -607,11 +608,25 @@ export class ChatWorkspaceService {
     const provider = assertValidLlmProvider(providerInput);
     const staticCatalogModels = this.modelFactory.getCatalogModels(provider);
 
-    const apiKey = await this.keyVault.resolveRawKey(
-      userId,
-      provider,
-      ephemeralApiKey,
-    );
+    let apiKey: string | null;
+    try {
+      apiKey = await this.keyVault.resolveRawKey(
+        userId,
+        provider,
+        ephemeralApiKey,
+      );
+    } catch (error) {
+      if (error instanceof LlmKeyDecryptionError) {
+        return {
+          provider,
+          source: "catalog",
+          models: staticCatalogModels,
+          warning:
+            "Your saved API key could not be decrypted. Please re-save your BYOK API key in Settings; showing built-in catalog.",
+        };
+      }
+      throw error;
+    }
     if (!apiKey) {
       return {
         provider,
@@ -1038,11 +1053,26 @@ export class ChatWorkspaceService {
         );
       }
 
-      rawApiKey = await this.keyVault.resolveRawKey(
-        actor.userId,
-        provider,
-        input?.ephemeralApiKey,
-      );
+      try {
+        rawApiKey = await this.keyVault.resolveRawKey(
+          actor.userId,
+          provider,
+          input?.ephemeralApiKey,
+        );
+      } catch (error) {
+        if (error instanceof LlmKeyDecryptionError) {
+          writeSseEvent(res, "error", {
+            code: error.code,
+            message:
+              language === "en"
+                ? `Your saved API key for "${provider}" could not be decrypted. Please re-save your BYOK API key in Settings or provide an ephemeral key.`
+                : `Không thể giải mã API key đã lưu cho nhà cung cấp "${provider}". Vui lòng lưu lại API key BYOK trong phần Cài đặt hoặc nhập khóa tạm thời.`,
+          });
+          res.end();
+          return;
+        }
+        throw error;
+      }
       if (!rawApiKey) {
         writeSseEvent(res, "error", {
           code: "MISSING_API_KEY",
@@ -1555,15 +1585,22 @@ export class ChatWorkspaceService {
       });
     } catch (error) {
       if (!abortController.signal.aborted) {
-        const formatted = extractUpstreamProviderError(
-          error,
-          rawApiKey,
-          "STREAM_ERROR",
-        );
-        writeSseEvent(res, "error", {
-          code: formatted.code,
-          message: formatted.message,
-        });
+        if (error instanceof LlmKeyDecryptionError) {
+          writeSseEvent(res, "error", {
+            code: error.code,
+            message: error.message,
+          });
+        } else {
+          const formatted = extractUpstreamProviderError(
+            error,
+            rawApiKey,
+            "STREAM_ERROR",
+          );
+          writeSseEvent(res, "error", {
+            code: formatted.code,
+            message: formatted.message,
+          });
+        }
       }
     } finally {
       res.off("close", onClientClose);
