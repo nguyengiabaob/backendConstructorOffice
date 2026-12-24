@@ -14,6 +14,7 @@ import {
 } from "@prisma/client";
 import { randomUUID } from "node:crypto";
 import { PrismaService } from "../../../shared/Database/prisma.service";
+import { getAccessTokenSecret } from "../../config/secrets";
 import {
   CreateTaskData,
   ITaskService,
@@ -222,9 +223,12 @@ export class TaskService implements ITaskService {
     } else {
       try {
         if (!accessToken) throw new Error();
-        reporterId = this.id(
-          Number(this.jwt.verify<{ sub: number }>(accessToken).sub),
+        const payload = this.jwt.verify<{ sub: number; typ?: string }>(
+          accessToken,
+          { secret: getAccessTokenSecret() },
         );
+        if (payload?.typ !== "access") throw new Error();
+        reporterId = this.id(Number(payload.sub));
       } catch {
         throw new UnauthorizedException("Invalid or missing access token");
       }

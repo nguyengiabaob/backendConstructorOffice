@@ -1,7 +1,7 @@
 import { Module } from "@nestjs/common";
+import { JwtModule } from "@nestjs/jwt";
+import { getAccessTokenSecret } from "../config/secrets";
 import { PrismaModule } from "./prisma.module";
-
-import { JwtModule } from "@nestjs/jwt/dist/jwt.module";
 import { ProjectController } from "../controllers/project.controller";
 import { ProjectServices } from "../services/project.service";
 import { PROJECT_SERVICE } from "../TokenServices/Project.Token";
@@ -9,9 +9,11 @@ import { PROJECT_SERVICE } from "../TokenServices/Project.Token";
   controllers: [ProjectController],
   imports: [
     PrismaModule,
-    JwtModule.register({
-      secret: process.env.ACCESS_TOKEN_SECRET || "bao-it-key",
-      signOptions: { expiresIn: "1d" },
+    JwtModule.registerAsync({
+      useFactory: () => ({
+        secret: getAccessTokenSecret(),
+        signOptions: { expiresIn: "15m" },
+      }),
     }),
   ],
   providers: [

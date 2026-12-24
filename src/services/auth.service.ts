@@ -13,8 +13,17 @@ import * as Crypto from "crypto";
 import { sendSetupPasswordEmail } from "./email.service";
 import { OAuth2Client, TokenPayload } from "google-auth-library";
 import { TokenExpiredError } from "jsonwebtoken";
+import {
+  getAccessTokenSecret,
+  getRefreshTokenSecret,
+} from "../config/secrets";
 
 const googleOAuthClient = new OAuth2Client();
+const SESSION_TTL_MS = 7 * 86400000;
+
+export function hashRefreshToken(token: string): string {
+  return Crypto.createHash("sha256").update(token).digest("hex");
+}
 
 @Injectable()
 export class authServices {
@@ -34,8 +43,10 @@ export class authServices {
         message: "User not found",
       });
     }
-    if (!user.isActive)
-      throw new Error("User is not active. Please set up your password.");
+    if (user.isActive !== true)
+      throw new UnauthorizedException(
+        "User is not active. Please set up your password.",
+      );
     const match = await bcrypt.compare(password, user.password ?? "");
     if (match === false) {
       return res.status(400).json({
@@ -127,15 +138,17 @@ export class authServices {
     req: Request,
     res: Response,
   ) {
-    const tokens = this.generateTokens(user);
+    const sessionId = Crypto.randomUUID();
+    const tokens = this.generateTokens(user, sessionId);
 
     await this.prisma.session.create({
       data: {
+        id: sessionId,
         userId: user.id,
-        refreshToken: tokens.refreshToken,
+        refreshToken: hashRefreshToken(tokens.refreshToken),
         userAgent: req.headers["user-agent"],
         ip: req.ip,
-        expiredAt: new Date(Date.now() + 7 * 86400000),
+        expiredAt: new Date(Date.now() + SESSION_TTL_MS),
       },
     });
 
@@ -145,34 +158,58 @@ export class authServices {
     });
   }
 
-  generateTokens(user: any) {
-    const payload = { sub: user.id, email: user.email };
+  generateTokens(user: { id: number; email: string }, sessionId?: string) {
+    const basePayload = {
+      sub: user.id,
+      email: user.email,
+      ...(sessionId ? { sid: sessionId } : {}),
+    };
 
-    const accessToken = this.jwt.sign(payload, {
-      expiresIn: "15m",
-    });
+    const accessToken = this.jwt.sign(
+      { ...basePayload, typ: "access" },
+      {
+        secret: getAccessTokenSecret(),
+        expiresIn: "15m",
+      },
+    );
 
-    const refreshToken = this.jwt.sign(payload, {
-      expiresIn: "7d",
-    });
+    const refreshToken = this.jwt.sign(
+      { ...basePayload, typ: "refresh", jti: Crypto.randomUUID() },
+      {
+        secret: getRefreshTokenSecret(),
+        expiresIn: "7d",
+      },
+    );
 
     return { accessToken, refreshToken };
   }
 
   async refresh(refreshToken: string) {
-    const session = await this.prisma.session.findFirst({
-      where: { refreshToken },
-    });
+    if (!refreshToken || typeof refreshToken !== "string") {
+      throw new UnauthorizedException("Invalid or expired refresh token");
+    }
 
-    if (!session) throw new Error("Invalid token");
-
-    const payload = this.jwt.verify(refreshToken);
+    const session = await this.getValidRefreshSession(refreshToken);
 
     const user = await this.prisma.user.findUnique({
-      where: { id: payload.sub },
+      where: { id: session.userId },
     });
 
-    return this.generateTokens(user);
+    if (!user || user.isActive !== true) {
+      throw new UnauthorizedException("Account is not active");
+    }
+
+    const tokens = this.generateTokens(user, session.id);
+
+    await this.prisma.session.update({
+      where: { id: session.id },
+      data: {
+        refreshToken: hashRefreshToken(tokens.refreshToken),
+        expiredAt: new Date(Date.now() + SESSION_TTL_MS),
+      },
+    });
+
+    return tokens;
   }
 
   async checkAccessToken(accessToken: string, refreshToken: string) {
@@ -182,42 +219,74 @@ export class authServices {
       );
     }
 
-    let accessTokenPayload: { sub: number; email: string };
+    const accessSecret = getAccessTokenSecret();
+    let accessTokenPayload: {
+      sub: number;
+      email: string;
+      typ?: string;
+      sid?: string;
+    };
 
     try {
-      accessTokenPayload = this.jwt.verify(accessToken);
+      accessTokenPayload = this.jwt.verify(accessToken, {
+        secret: accessSecret,
+      });
+      if (accessTokenPayload.typ !== "access") {
+        throw new UnauthorizedException("Invalid access token");
+      }
     } catch (error) {
       if (!(error instanceof TokenExpiredError)) {
         throw new UnauthorizedException("Invalid access token");
       }
 
       const session = await this.getValidRefreshSession(refreshToken);
-      const expiredAccessTokenPayload = this.jwt.verify<{
+      let expiredAccessTokenPayload: {
         sub: number;
         email: string;
-      }>(accessToken, { ignoreExpiration: true });
+        typ?: string;
+        sid?: string;
+      };
+      try {
+        expiredAccessTokenPayload = this.jwt.verify(accessToken, {
+          secret: accessSecret,
+          ignoreExpiration: true,
+        });
+      } catch {
+        throw new UnauthorizedException("Invalid access token");
+      }
 
-      if (session.userId !== expiredAccessTokenPayload.sub) {
+      if (expiredAccessTokenPayload.typ !== "access") {
+        throw new UnauthorizedException("Invalid access token");
+      }
+
+      if (session.userId !== Number(expiredAccessTokenPayload.sub)) {
         throw new UnauthorizedException(
           "Access token and refresh token do not belong to the same account",
         );
+      }
+
+      if (
+        expiredAccessTokenPayload.sid &&
+        expiredAccessTokenPayload.sid !== session.id
+      ) {
+        throw new UnauthorizedException("Access token session mismatch");
       }
 
       const user = await this.prisma.user.findUnique({
         where: { id: session.userId },
       });
 
-      if (!user || !user.isActive) {
+      if (!user || user.isActive !== true) {
         throw new UnauthorizedException("Account is not active");
       }
 
-      const tokens = this.generateTokens(user);
+      const tokens = this.generateTokens(user, session.id);
 
       await this.prisma.session.update({
         where: { id: session.id },
         data: {
-          refreshToken: tokens.refreshToken,
-          expiredAt: new Date(Date.now() + 7 * 86400000),
+          refreshToken: hashRefreshToken(tokens.refreshToken),
+          expiredAt: new Date(Date.now() + SESSION_TTL_MS),
         },
       });
 
@@ -226,33 +295,52 @@ export class authServices {
 
     const session = await this.getValidRefreshSession(refreshToken);
 
-    if (session.userId !== accessTokenPayload.sub) {
+    if (session.userId !== Number(accessTokenPayload.sub)) {
       throw new UnauthorizedException(
         "Access token and refresh token do not belong to the same account",
       );
+    }
+
+    if (accessTokenPayload.sid && accessTokenPayload.sid !== session.id) {
+      throw new UnauthorizedException("Access token session mismatch");
+    }
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: session.userId },
+    });
+
+    if (!user || user.isActive !== true) {
+      throw new UnauthorizedException("Account is not active");
     }
 
     return { accessToken, refreshToken };
   }
 
   private async getValidRefreshSession(refreshToken: string) {
+    const refreshTokenHash = hashRefreshToken(refreshToken);
     const session = await this.prisma.session.findFirst({
-      where: { refreshToken },
+      where: { refreshToken: refreshTokenHash },
     });
 
     if (!session || session.expiredAt <= new Date()) {
       throw new UnauthorizedException("Invalid or expired refresh token");
     }
 
-    let refreshTokenPayload: { sub: number };
+    let refreshTokenPayload: { sub: number; typ?: string; sid?: string };
 
     try {
-      refreshTokenPayload = this.jwt.verify(refreshToken);
+      refreshTokenPayload = this.jwt.verify(refreshToken, {
+        secret: getRefreshTokenSecret(),
+      });
     } catch {
       throw new UnauthorizedException("Invalid or expired refresh token");
     }
 
-    if (refreshTokenPayload.sub !== session.userId) {
+    if (
+      refreshTokenPayload.typ !== "refresh" ||
+      Number(refreshTokenPayload.sub) !== session.userId ||
+      (refreshTokenPayload.sid && refreshTokenPayload.sid !== session.id)
+    ) {
       throw new UnauthorizedException("Invalid refresh token");
     }
 
@@ -265,7 +353,7 @@ export class authServices {
     }
 
     await this.prisma.session.deleteMany({
-      where: { refreshToken },
+      where: { refreshToken: hashRefreshToken(refreshToken) },
     });
 
     return { message: "Logged out successfully" };
@@ -366,20 +454,55 @@ export class authServices {
     }
   }
   async getCurrentUserLogin(accesstoken: string, Res: Response) {
-    const userData = this.jwt.verify(accesstoken);
-    const user = await this.prisma.user.findFirst({
-      where: { id: userData.sub },
-    });
-    if (user) {
-      const {
-        password: _password,
-        verificationToken: _verificationToken,
-        ...safeUser
-      } = user;
-      return Res.status(200).json(safeUser);
+    let userData: { sub: number; typ?: string; sid?: string };
+    try {
+      userData = this.jwt.verify(accesstoken, {
+        secret: getAccessTokenSecret(),
+      });
+    } catch {
+      throw new UnauthorizedException("Invalid or expired access token");
     }
-    return Res.status(404).json({
-      message: "User not found",
+
+    const userId = Number(userData?.sub);
+    if (
+      userData?.typ !== "access" ||
+      !Number.isSafeInteger(userId) ||
+      userId < 1
+    ) {
+      throw new UnauthorizedException("Invalid or expired access token");
+    }
+
+    if (typeof userData.sid === "string" && userData.sid.length > 0) {
+      const session = await this.prisma.session.findUnique({
+        where: { id: userData.sid },
+        select: { userId: true, expiredAt: true },
+      });
+      if (
+        !session ||
+        session.userId !== userId ||
+        session.expiredAt <= new Date()
+      ) {
+        throw new UnauthorizedException("Invalid or expired access token");
+      }
+    }
+
+    const user = await this.prisma.user.findFirst({
+      where: { id: userId },
     });
+    if (!user) {
+      return Res.status(404).json({
+        message: "User not found",
+      });
+    }
+    if (user.isActive !== true) {
+      throw new UnauthorizedException("Account is not active");
+    }
+
+    const {
+      password: _password,
+      verificationToken: _verificationToken,
+      ...safeUser
+    } = user;
+    return Res.status(200).json(safeUser);
   }
 }

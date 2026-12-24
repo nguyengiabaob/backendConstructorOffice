@@ -7,6 +7,7 @@ import {
 } from "@nestjs/common";
 import { JwtService } from "@nestjs/jwt";
 import { PrismaService } from "../../../shared/Database/prisma.service";
+import { getAccessTokenSecret } from "../../config/secrets";
 
 export type McpScope = "read" | "write";
 
@@ -123,7 +124,7 @@ export class McpAuthService {
         scopes: true,
         expiresAt: true,
         revokedAt: true,
-        user: { select: { email: true } },
+        user: { select: { email: true, isActive: true } },
       },
     });
     if (!record) return null;
@@ -131,6 +132,7 @@ export class McpAuthService {
     const now = new Date();
     if (record.revokedAt !== null) return null;
     if (record.expiresAt !== null && record.expiresAt <= now) return null;
+    if (record.user?.isActive !== true) return null;
 
     // Best-effort async touch so auth latency stays low.
     void this.prisma.mcpApiKey
@@ -147,21 +149,54 @@ export class McpAuthService {
   }
 
   private async verifyJwt(token: string): Promise<McpActorContext | null> {
+    let payload: Record<string, unknown>;
     try {
-      const payload = this.jwtService.verify<Record<string, unknown>>(token, {
-        secret: process.env.ACCESS_TOKEN_SECRET || "bao-it-key",
+      payload = this.jwtService.verify<Record<string, unknown>>(token, {
+        secret: getAccessTokenSecret(),
       });
-      const userId = parseUserId(payload?.sub);
-      if (!userId) return null;
-      return {
-        userId,
-        email: typeof payload.email === "string" ? payload.email : undefined,
-        scopes: ["read", "write"],
-        authType: "jwt",
-      };
     } catch {
       return null;
     }
+
+    if (payload?.typ !== "access") return null;
+    const userId = parseUserId(payload?.sub);
+    if (!userId) return null;
+
+    const sid =
+      typeof payload.sid === "string" && payload.sid.length > 0
+        ? payload.sid
+        : null;
+    if (sid) {
+      const session = await this.prisma.session.findUnique({
+        where: { id: sid },
+        select: {
+          userId: true,
+          expiredAt: true,
+          user: { select: { isActive: true } },
+        },
+      });
+      if (
+        !session ||
+        session.userId !== userId ||
+        session.expiredAt <= new Date() ||
+        session.user?.isActive !== true
+      ) {
+        return null;
+      }
+    } else {
+      const user = await this.prisma.user.findUnique({
+        where: { id: userId },
+        select: { isActive: true },
+      });
+      if (user?.isActive !== true) return null;
+    }
+
+    return {
+      userId,
+      email: typeof payload.email === "string" ? payload.email : undefined,
+      scopes: ["read", "write"],
+      authType: "jwt",
+    };
   }
 
   public getPublicEndpointUrl(): string {

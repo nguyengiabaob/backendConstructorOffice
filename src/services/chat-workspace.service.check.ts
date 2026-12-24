@@ -21,7 +21,10 @@ import {
   extractSourcesFromToolEvents,
   extractUpstreamProviderError,
 } from "./ChatWorkspace/chat-workspace.service";
-import { LlmKeyVaultService } from "./ChatWorkspace/llm-key-vault.service";
+import {
+  LlmKeyDecryptionError,
+  LlmKeyVaultService,
+} from "./ChatWorkspace/llm-key-vault.service";
 import {
   McpBridgeService,
   normalizeInputSchema,
@@ -32,6 +35,11 @@ import {
   shouldUseOpenRouterWebSearch,
 } from "./ChatWorkspace/mcp-intent-router";
 import { McpToolsService } from "./MCP/mcp-tools.service";
+
+const TEST_LLM_ENCRYPTION_SECRET =
+  "test-chat-workspace-llm-key-encryption-secret-0123456789abcdef";
+process.env.LLM_KEY_ENCRYPTION_SECRET = TEST_LLM_ENCRYPTION_SECRET;
+delete process.env.LLM_KEY_ENCRYPTION_SECRET_PREVIOUS;
 
 interface StoredLlmKey {
   id: number;
@@ -453,24 +461,44 @@ async function checkKeyVaultEncryptionAndMasking() {
   assert.equal(vault.decrypt(enc1), rawKey);
   assert.equal(vault.decrypt(enc2), rawKey);
 
-  // Tampering with ciphertext or authTag must fail GCM verification.
+  // Tampering with ciphertext or authTag must fail GCM verification with typed DECRYPTION_FAILED error.
   const tamperedCipher = Buffer.from(enc1.encryptedKey, "base64");
   tamperedCipher[0] ^= 0xff;
-  assert.throws(() =>
-    vault.decrypt({
-      ...enc1,
-      encryptedKey: tamperedCipher.toString("base64"),
-    }),
+  assert.throws(
+    () =>
+      vault.decrypt({
+        ...enc1,
+        encryptedKey: tamperedCipher.toString("base64"),
+      }),
+    (err: unknown) =>
+      err instanceof LlmKeyDecryptionError && err.code === "DECRYPTION_FAILED",
   );
 
   const tamperedTag = Buffer.from(enc1.authTag, "base64");
   tamperedTag[0] ^= 0x01;
-  assert.throws(() =>
-    vault.decrypt({
-      ...enc1,
-      authTag: tamperedTag.toString("base64"),
-    }),
+  assert.throws(
+    () =>
+      vault.decrypt({
+        ...enc1,
+        authTag: tamperedTag.toString("base64"),
+      }),
+    (err: unknown) =>
+      err instanceof LlmKeyDecryptionError && err.code === "DECRYPTION_FAILED",
   );
+
+  // Key rotation fallback via LLM_KEY_ENCRYPTION_SECRET_PREVIOUS, and DECRYPTION_FAILED without it.
+  const rotatedSecret =
+    "rotated-chat-workspace-llm-key-encryption-secret-fedcba9876543210";
+  process.env.LLM_KEY_ENCRYPTION_SECRET = rotatedSecret;
+  assert.throws(
+    () => vault.decrypt(enc1),
+    (err: unknown) =>
+      err instanceof LlmKeyDecryptionError && err.code === "DECRYPTION_FAILED",
+  );
+  process.env.LLM_KEY_ENCRYPTION_SECRET_PREVIOUS = TEST_LLM_ENCRYPTION_SECRET;
+  assert.equal(vault.decrypt(enc1), rawKey);
+  delete process.env.LLM_KEY_ENCRYPTION_SECRET_PREVIOUS;
+  process.env.LLM_KEY_ENCRYPTION_SECRET = TEST_LLM_ENCRYPTION_SECRET;
 
   // Safe key hint masking.
   assert.equal(vault.buildKeyHint(rawKey), "AIza...9f3a");
@@ -2185,6 +2213,53 @@ async function checkAutoNativeWebSearchCitationsAndFallback() {
     ]);
     const userMsg = loadedThread.messages.find((m) => m.role === "user");
     assert.deepEqual(userMsg?.sources, []);
+  }
+
+  // Safe DECRYPTION_FAILED UX: listProviderModels falls back to catalog with warning; streamChat emits SSE error.
+  {
+    const { prisma } = createInMemoryPrisma();
+    const vault = new LlmKeyVaultService(prisma);
+    const { mcpToolsService } = createMockMcpToolsService(prisma);
+    const mcpBridge = new McpBridgeService(mcpToolsService);
+    const service = new ChatWorkspaceService(
+      prisma,
+      vault,
+      new ByokModelFactory(),
+      mcpBridge,
+    );
+
+    await vault.saveKey(7, "google", "AIzaSyD-DecryptionTestKey-1234567890");
+    process.env.LLM_KEY_ENCRYPTION_SECRET =
+      "different-llm-key-encryption-secret-9876543210fedcba9876543210";
+    try {
+      const modelsRes = await service.listProviderModels(7, "google");
+      assert.equal(modelsRes.source, "catalog");
+      assert.ok(modelsRes.models.length > 0);
+      assert.match(modelsRes.warning ?? "", /re-save|decrypt/i);
+
+      const sse = createFakeSseResponse();
+      await service.streamChat(
+        { userId: 7, email: "bao@ldn.vn" },
+        {
+          message: "Hello",
+          provider: "google",
+          model: "gemini-3.5-flash-lite",
+          language: "en",
+        },
+        sse.res,
+      );
+      const events = parseSseEvents(sse.getBody());
+      const errEvt = events.find((e) => e.event === "error");
+      assert.ok(errEvt, "Expected SSE error event on DECRYPTION_FAILED");
+      assert.equal(errEvt.data.code, "DECRYPTION_FAILED");
+      assert.match(String(errEvt.data.message), /re-save/i);
+      assert.equal(
+        String(errEvt.data.message).includes("Unsupported state"),
+        false,
+      );
+    } finally {
+      process.env.LLM_KEY_ENCRYPTION_SECRET = TEST_LLM_ENCRYPTION_SECRET;
+    }
   }
 }
 

@@ -8,6 +8,7 @@ import {
 import { JwtService } from "@nestjs/jwt";
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "../../shared/Database/prisma.service";
+import { getAccessTokenSecret } from "../config/secrets";
 import {
   CreateProjectData,
   IprojectService,
@@ -215,7 +216,12 @@ export class ProjectServices implements IprojectService {
         throw new UnauthorizedException("Access token is required");
       }
       try {
-        createdBy = Number(this.jwt.verify<{ sub: number }>(accessToken).sub);
+        const payload = this.jwt.verify<{ sub: number; typ?: string }>(
+          accessToken,
+          { secret: getAccessTokenSecret() },
+        );
+        if (payload?.typ !== "access") throw new Error();
+        createdBy = Number(payload.sub);
         if (!Number.isInteger(createdBy) || createdBy < 1) throw new Error();
       } catch {
         throw new UnauthorizedException("Invalid or expired access token");

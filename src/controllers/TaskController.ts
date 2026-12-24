@@ -3,15 +3,16 @@ import {
   Controller,
   DefaultValuePipe,
   Get,
-  Headers,
   Inject,
   Injectable,
   Param,
   ParseIntPipe,
   Post,
   Query,
+  Req,
   UseGuards,
 } from "@nestjs/common";
+import type { Request } from "express";
 import {
   CreateTaskData,
   ITaskService,
@@ -61,13 +62,11 @@ export class TaskController {
   }
 
   @Post("createTask")
-  async createTask(
-    @Body() data: CreateTaskData,
-    @Headers("authorization") authorization?: string,
-  ) {
+  async createTask(@Body() data: CreateTaskData, @Req() req: Request) {
     return this.taskService.createTask(
       data,
-      authorization?.replace(/^Bearer\s+/i, ""),
+      undefined,
+      Number((req as any).user?.sub),
     );
   }
 

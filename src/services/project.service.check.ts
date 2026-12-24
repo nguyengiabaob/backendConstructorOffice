@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
-import { BadRequestException, ConflictException, NotFoundException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+  UnauthorizedException,
+} from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import type { JwtService } from "@nestjs/jwt";
 import type { PrismaService } from "../../shared/Database/prisma.service";
 import { ProjectServices } from "./project.service";
+
+process.env.ACCESS_TOKEN_SECRET =
+  "test-project-access-secret-0123456789abcdef0123456789abcdef";
 
 async function checkCreateProject() {
   let saved: Record<string, unknown> | undefined;
@@ -15,7 +23,12 @@ async function checkCreateProject() {
       },
     },
   } as unknown as PrismaService;
-  const jwt = { verify: () => ({ sub: 7 }) } as unknown as JwtService;
+  const jwt = {
+    verify: (token: string) =>
+      token === "refresh-token"
+        ? { sub: 7, typ: "refresh" }
+        : { sub: 7, typ: "access" },
+  } as unknown as JwtService;
   const service = new ProjectServices(prisma, jwt);
 
   await service.createProject(
@@ -46,6 +59,17 @@ async function checkCreateProject() {
       "access-token",
     ),
     BadRequestException,
+  );
+  await assert.rejects(
+    service.createProject(
+      {
+        name: "Wrong Token Type",
+        projectCode: "BF-2026-002",
+        location: "Bangkok",
+      },
+      "refresh-token",
+    ),
+    UnauthorizedException,
   );
 }
 

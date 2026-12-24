@@ -3,15 +3,16 @@ import {
   Controller,
   DefaultValuePipe,
   Get,
-  Headers,
   Inject,
   Injectable,
   Param,
   ParseIntPipe,
   Post,
   Query,
+  Req,
   UseGuards,
 } from "@nestjs/common";
+import type { Request } from "express";
 
 import {
   CreateProjectData,
@@ -46,11 +47,12 @@ export class ProjectController {
   @Post("createProject")
   async createProject(
     @Body() data: CreateProjectData,
-    @Headers("authorization") authorization?: string,
+    @Req() req: Request,
   ) {
     return this.projectService.createProject(
       data,
-      authorization?.replace(/^Bearer\s+/i, ""),
+      undefined,
+      Number((req as any).user?.sub),
     );
   }
   @Post("updateProject/:id")
