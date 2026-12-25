@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from "@nestjs/common";
 import { JwtService } from "@nestjs/jwt";
@@ -24,6 +25,7 @@ import {
   UpdateTaskData,
 } from "../../IService/ITaskService";
 import { ResourceAuthzService } from "../Auth/resource-authz.service";
+import { NotificationService } from "../Notification/notification.service";
 
 @Injectable()
 export class TaskService implements ITaskService {
@@ -32,7 +34,8 @@ export class TaskService implements ITaskService {
   constructor(
     private prisma: PrismaService,
     private jwt: JwtService,
-    authz?: ResourceAuthzService,
+    @Optional() authz?: ResourceAuthzService,
+    @Optional() private readonly notifications?: NotificationService,
   ) {
     this.authz = authz ?? new ResourceAuthzService(prisma);
   }
@@ -259,7 +262,7 @@ export class TaskService implements ITaskService {
       }
     }
     const actor = await this.authz.loadActor(reporterId);
-    return this.prisma.$transaction(async (db) => {
+    const created = await this.prisma.$transaction(async (db) => {
       await this.authz.assertProjectAccess(actor, projectId, "write", db);
       const project = await db.project.findUnique({
         where: { id: projectId, isDelete: false },
@@ -283,6 +286,21 @@ export class TaskService implements ITaskService {
         }),
       );
     });
+
+    if (created.assigneeId != null && created.assigneeId !== actor.userId) {
+      await this.notifications?.notifyUsers({
+        userIds: [created.assigneeId],
+        actorId: actor.userId,
+        type: "TASK_ASSIGNED",
+        title: `Assigned task ${created.key}`,
+        body: created.summary,
+        entityType: "TASK",
+        entityId: created.id,
+        linkUrl: `/projects/${created.projectId}`,
+      });
+    }
+
+    return created;
   }
 
   async updateTask(
@@ -293,17 +311,65 @@ export class TaskService implements ITaskService {
     const actor = await this.authz.loadActor(actorUserId);
     const taskId = this.id(id);
     const values = this.normalize(data);
-    return this.prisma.$transaction(async (db) => {
+    const { prevTask, updated } = await this.prisma.$transaction(async (db) => {
       await this.authz.assertTaskAccess(actor, taskId, "write", db);
       const task = await db.task.findFirst({
         where: { id: taskId, project: { isDelete: false } },
       });
       if (!task) throw new NotFoundException("Task not found");
       await this.checkRelations(db, data, task.projectId, taskId);
-      return this.toData(
+      const saved = this.toData(
         await db.task.update({ where: { id: taskId }, data: values }),
       );
+      return { prevTask: task, updated: saved };
     });
+
+    if (this.notifications) {
+      let assignedRecipient: number | null = null;
+      if (
+        updated.assigneeId != null &&
+        updated.assigneeId !== prevTask.assigneeId &&
+        updated.assigneeId !== actor.userId
+      ) {
+        assignedRecipient = updated.assigneeId;
+        await this.notifications.notifyUsers({
+          userIds: [assignedRecipient],
+          actorId: actor.userId,
+          type: "TASK_ASSIGNED",
+          title: `Assigned task ${updated.key}`,
+          body: updated.summary,
+          entityType: "TASK",
+          entityId: updated.id,
+          linkUrl: `/projects/${updated.projectId}`,
+        });
+      }
+
+      if (updated.status !== prevTask.status) {
+        const project = await this.prisma.project.findUnique({
+          where: { id: updated.projectId },
+          select: { createdBy: true, managerIds: true },
+        });
+        const statusRecipients = [
+          prevTask.reporterId,
+          ...(project
+            ? [project.createdBy, ...this.authz.parseMemberIds(project.managerIds)]
+            : []),
+        ].filter((uid) => uid !== assignedRecipient);
+
+        await this.notifications.notifyUsers({
+          userIds: statusRecipients,
+          actorId: actor.userId,
+          type: "TASK_STATUS_CHANGED",
+          title: `Task ${updated.key} -> ${updated.status}`,
+          body: updated.summary,
+          entityType: "TASK",
+          entityId: updated.id,
+          linkUrl: `/projects/${updated.projectId}`,
+        });
+      }
+    }
+
+    return updated;
   }
 
   async deleteTask(id: number, actorUserId?: number): Promise<void> {

@@ -32,6 +32,8 @@ model User {
   chatThreads       ChatThread[]
   chatApprovals     ChatActionApproval[]
   fileShareLinks    FileShareLink[]
+  notifications          Notification[] @relation("NotificationRecipient")
+  triggeredNotifications Notification[] @relation("NotificationActor")
 }
 
 model Session {
@@ -331,4 +333,25 @@ model ChatActionApproval {
 
   @@index([threadId, createdAt])
   @@index([userId, status])
+}
+
+model Notification {
+  id         Int       @id @default(autoincrement())
+  userId     Int
+  actorId    Int?
+  type       String    @db.VarChar(64)
+  title      String    @db.VarChar(200)
+  body       String    @db.Text
+  entityType String?   @db.VarChar(32)
+  entityId   Int?
+  linkUrl    String?   @db.VarChar(255)
+  isRead     Boolean   @default(false)
+  readAt     DateTime?
+  createdAt  DateTime  @default(now())
+
+  user  User  @relation("NotificationRecipient", fields: [userId], references: [id], onDelete: Cascade)
+  actor User? @relation("NotificationActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([userId, isRead, createdAt])
+  @@index([userId, createdAt])
 }

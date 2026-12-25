@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from "@nestjs/common";
 import { JwtService } from "@nestjs/jwt";
@@ -25,6 +26,7 @@ import {
   UploadedFileData,
 } from "../../IService/IFileService";
 import { ResourceAuthzService } from "../Auth/resource-authz.service";
+import { NotificationService } from "../Notification/notification.service";
 import {
   hasControlChars,
   parseExternalHttpUrl,
@@ -54,8 +56,9 @@ export class FileService implements IFileService {
   constructor(
     private prisma: PrismaService,
     private jwt: JwtService,
-    authz?: ResourceAuthzService,
-    cadPreview?: CadPreviewService,
+    @Optional() authz?: ResourceAuthzService,
+    @Optional() cadPreview?: CadPreviewService,
+    @Optional() private readonly notifications?: NotificationService,
   ) {
     this.authz = authz ?? new ResourceAuthzService(prisma);
     this.cadPreview = cadPreview ?? new CadPreviewService();
@@ -685,6 +688,7 @@ export class FileService implements IFileService {
       throw error;
     }
 
+    let result = saved;
     if (file && isCadExtension(getCadExtension(saved))) {
       try {
         const preview = await this.cadPreview.processFile(saved, {
@@ -700,13 +704,43 @@ export class FileService implements IFileService {
             conversionError: preview.conversionError,
           },
         });
-        return this.toData(updated);
+        result = this.toData(updated);
       } catch {
         // Preview extraction must never abort or fail the file upload itself.
       }
     }
 
-    return saved;
+    if (this.notifications && result.projectId != null) {
+      const project = await this.prisma.project.findUnique({
+        where: { id: result.projectId, isDelete: false },
+        select: {
+          name: true,
+          createdBy: true,
+          managerIds: true,
+          participantIds: true,
+        },
+      });
+      if (project) {
+        await this.notifications.notifyUsers({
+          userIds: [
+            project.createdBy,
+            ...this.authz.parseMemberIds(project.managerIds),
+            ...this.authz.parseMemberIds(project.participantIds),
+          ],
+          actorId: actor.userId,
+          type: "FILE_UPLOADED",
+          title: `New file: ${result.originalName || result.fileName}`,
+          body: project.name
+            ? `Uploaded to ${project.name}`
+            : result.fileName,
+          entityType: "FILE",
+          entityId: result.id,
+          linkUrl: "/files",
+        });
+      }
+    }
+
+    return result;
   }
 
   async updateFile(

@@ -3,6 +3,7 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from "@nestjs/common";
 import { JwtService } from "@nestjs/jwt";
@@ -18,6 +19,7 @@ import {
   UpdateProjectPermissionsData,
 } from "../IService/IProjectService";
 import { ResourceAuthzService } from "./Auth/resource-authz.service";
+import { NotificationService } from "./Notification/notification.service";
 
 @Injectable()
 export class ProjectServices implements IprojectService {
@@ -26,7 +28,8 @@ export class ProjectServices implements IprojectService {
   constructor(
     private prisma: PrismaService,
     private jwt: JwtService,
-    authz?: ResourceAuthzService,
+    @Optional() authz?: ResourceAuthzService,
+    @Optional() private readonly notifications?: NotificationService,
   ) {
     this.authz = authz ?? new ResourceAuthzService(prisma);
   }
@@ -361,7 +364,7 @@ export class ProjectServices implements IprojectService {
     const participantIds = await this.validateMemberIds(data.participantIds, "participantIds");
 
     try {
-      return await this.prisma.project.create({
+      const created = await this.prisma.project.create({
         data: {
           ...projectData,
           ...(managerIds !== undefined ? { managerIds } : {}),
@@ -369,6 +372,23 @@ export class ProjectServices implements IprojectService {
           createdBy: actor.userId,
         },
       });
+      const initialMembers = [
+        ...(managerIds ?? []),
+        ...(participantIds ?? []),
+      ];
+      if (initialMembers.length > 0) {
+        await this.notifications?.notifyUsers({
+          userIds: initialMembers,
+          actorId: actor.userId,
+          type: "PROJECT_MEMBER_ADDED",
+          title: `Added to project ${created.name}`,
+          body: `${created.projectCode} - ${created.name}`,
+          entityType: "PROJECT",
+          entityId: created.id,
+          linkUrl: `/projects/${created.id}`,
+        });
+      }
+      return created;
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -390,12 +410,12 @@ export class ProjectServices implements IprojectService {
       throw new BadRequestException("Project ID must be a positive integer");
     }
     const projectData = this.normalizeProjectData(data);
-    await this.authz.assertProjectAccess(actor, id, "manage");
+    const prevProject = await this.authz.assertProjectAccess(actor, id, "manage");
     const managerIds = await this.validateMemberIds(data.managerIds, "managerIds");
     const participantIds = await this.validateMemberIds(data.participantIds, "participantIds");
 
     try {
-      return await this.prisma.project.update({
+      const updated = await this.prisma.project.update({
         where: { id, isDelete: false },
         data: {
           ...projectData,
@@ -409,6 +429,14 @@ export class ProjectServices implements IprojectService {
           modifiedBy: actor.userId,
         },
       });
+      await this.notifyAddedMembers(
+        actor.userId,
+        prevProject,
+        updated,
+        managerIds,
+        participantIds,
+      );
+      return updated;
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError) {
         if (error.code === "P2025") {
@@ -419,6 +447,38 @@ export class ProjectServices implements IprojectService {
         }
       }
       throw error;
+    }
+  }
+
+  private async notifyAddedMembers(
+    actorUserId: number,
+    prevProject: { managerIds?: unknown; participantIds?: unknown },
+    updated: { id: number; name: string; projectCode: string },
+    nextManagers: number[] | undefined,
+    nextParticipants: number[] | undefined,
+  ): Promise<void> {
+    if (!this.notifications || (nextManagers === undefined && nextParticipants === undefined)) {
+      return;
+    }
+    const prevSet = new Set([
+      ...this.authz.parseMemberIds(prevProject.managerIds),
+      ...this.authz.parseMemberIds(prevProject.participantIds),
+    ]);
+    const added = [
+      ...(nextManagers ?? []),
+      ...(nextParticipants ?? []),
+    ].filter((uid) => !prevSet.has(uid));
+    if (added.length > 0) {
+      await this.notifications.notifyUsers({
+        userIds: added,
+        actorId: actorUserId,
+        type: "PROJECT_MEMBER_ADDED",
+        title: `Added to project ${updated.name}`,
+        body: `${updated.projectCode} - ${updated.name}`,
+        entityType: "PROJECT",
+        entityId: updated.id,
+        linkUrl: `/projects/${updated.id}`,
+      });
     }
   }
 
@@ -440,7 +500,7 @@ export class ProjectServices implements IprojectService {
         "At least one of managerIds or participantIds is required",
       );
     }
-    await this.authz.assertProjectAccess(actor, id, "manage");
+    const prevProject = await this.authz.assertProjectAccess(actor, id, "manage");
     const managerIds = await this.validateMemberIds(
       data.managerIds,
       "managerIds",
@@ -475,6 +535,13 @@ export class ProjectServices implements IprojectService {
           participantIds: true,
         },
       });
+      await this.notifyAddedMembers(
+        actor.userId,
+        prevProject,
+        updated,
+        managerIds,
+        participantIds,
+      );
       return {
         ...updated,
         budget: updated.budget.toNumber(),
