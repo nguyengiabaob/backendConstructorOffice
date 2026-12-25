@@ -132,9 +132,9 @@ export class FileController {
   @Get("download/:id")
   async downloadFile(
     @Param("id", ParseIntPipe) id: number,
-    @Query("variant") variant: string | undefined,
     @Req() req: Request,
     @Res() res: Response,
+    @Query("variant") variant?: string,
   ) {
     const target = await this.fileService.prepareFileDownload(
       id,

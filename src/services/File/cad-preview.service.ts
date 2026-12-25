@@ -321,7 +321,6 @@ class OpenSkpConverter implements ICadConverter {
           format: "skp",
           converter: this.id,
           has3d: true,
-          version: scene.version ?? undefined,
           meshCount: scene.meshResources.length,
         },
         conversionStatus: "READY",
@@ -578,11 +577,16 @@ class RevitCadConverter implements ICadConverter {
 
     try {
       await mkdir(tmpDir, { recursive: true });
-      await execFileAsync(bin, [inputPath, tmpGlbPath], {
-        timeout: CLI_CONVERT_TIMEOUT_MS,
-        maxBuffer: CLI_MAX_BUFFER_BYTES,
-        windowsHide: true,
-      });
+      const isJs = extname(bin).toLowerCase() === ".js";
+      await execFileAsync(
+        isJs ? process.execPath : bin,
+        isJs ? [bin, inputPath, tmpGlbPath] : [inputPath, tmpGlbPath],
+        {
+          timeout: CLI_CONVERT_TIMEOUT_MS,
+          maxBuffer: CLI_MAX_BUFFER_BYTES,
+          windowsHide: true,
+        },
+      );
       const info = await stat(tmpGlbPath);
       if (!info.isFile() || info.size < 12) {
         return { ok: false, error: "rvt-rs did not produce a valid .glb file" };

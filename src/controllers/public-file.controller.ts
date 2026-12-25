@@ -57,9 +57,9 @@ export class PublicFileController {
   async getPublicContent(
     @Param("token") token: string,
     @Query("download") download: string | undefined,
-    @Query("variant") variant: string | undefined,
     @Req() req: Request,
     @Res() res: Response,
+    @Query("variant") variant?: string,
   ) {
     this.enforceIpRateLimit(req, res);
     const forceDownload = download === "1" || download === "true";
