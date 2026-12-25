@@ -291,6 +291,10 @@ export class FileShareService {
     return link;
   }
 
+  async loadActiveShareLinkForOffice(rawToken: string) {
+    return this.loadActiveShareLink(rawToken);
+  }
+
   async getPublicMetadata(rawToken: string): Promise<PublicFileMetadata> {
     const link = await this.loadActiveShareLink(rawToken);
     const file = link.file;

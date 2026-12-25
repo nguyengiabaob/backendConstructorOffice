@@ -7,6 +7,7 @@ import { FileModule } from "./modules/fileModule";
 import { LanguageModule } from "./modules/languageModule";
 import { McpModule } from "./modules/mcpModule";
 import { ChatWorkspaceModule } from "./modules/chatWorkspaceModule";
+import { OnlyOfficeModule } from "./modules/onlyofficeModule";
 @Global()
 @Module({
   imports: [
@@ -18,6 +19,7 @@ import { ChatWorkspaceModule } from "./modules/chatWorkspaceModule";
     LanguageModule,
     McpModule,
     ChatWorkspaceModule,
+    OnlyOfficeModule,
   ],
 })
 export class AppModule {}
