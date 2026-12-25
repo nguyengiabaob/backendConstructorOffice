@@ -5,6 +5,12 @@ import { jsonSchema, tool, type ToolSet } from "ai";
 import type { JSONSchema7 } from "ai";
 import type { McpActorContext } from "../MCP/mcp-auth.service";
 import { McpToolsService } from "../MCP/mcp-tools.service";
+import {
+  createContextNonce,
+  wrapUntrustedData,
+} from "./untrusted-data.util";
+
+export const MAX_AUTO_WRITES_PER_TURN = 5;
 
 export type ChatExecutionMode = "approve" | "auto";
 
@@ -23,11 +29,67 @@ export interface DiscoveredMcpTool {
   readOnly: boolean;
 }
 
+export interface McpBridgeSessionOptions {
+  nonce?: string;
+  hasUntrustedAttachment?: boolean;
+  language?: "vi" | "en";
+}
+
 export interface McpBridgeSession {
   tools: ToolSet;
   discoveredTools: DiscoveredMcpTool[];
+  effectiveExecutionMode: ChatExecutionMode;
   isWriteTool: (toolName: string) => boolean;
+  checkWritePermission: (
+    toolName: string,
+    args: Record<string, unknown>,
+    options?: { logDenied?: boolean },
+  ) => Promise<{ allowed: true } | { allowed: false; reason: string }>;
   close: () => Promise<void>;
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  const keys = Object.keys(value as Record<string, unknown>).sort();
+  return `{${keys
+    .map((k) => `${JSON.stringify(k)}:${canonicalJson((value as Record<string, unknown>)[k])}`)
+    .join(",")}}`;
+}
+
+export function formatPermissionDeniedMessage(
+  reason: string,
+  language: "vi" | "en",
+): string {
+  const prefix =
+    language === "en"
+      ? "You don't have permission to perform this action."
+      : "Bạn không có quyền thực hiện thao tác này.";
+  return reason ? `${prefix} (${reason})` : prefix;
+}
+
+function buildPermissionDeniedPayload(
+  reason: string,
+  language: "vi" | "en",
+) {
+  return {
+    isError: true,
+    code: "PERMISSION_DENIED",
+    reason,
+    error: formatPermissionDeniedMessage(reason, language),
+    instruction:
+      "Do NOT retry this denied action. Inform the user plainly that they do not have permission to perform this action.",
+  };
+}
+
+function isPermissionDeniedText(text: string): boolean {
+  return /permission denied|do not have permission|admin role required|forbidden|account is not active/i.test(
+    text,
+  );
 }
 
 export interface ApprovedToolExecutionResult {
@@ -224,14 +286,24 @@ export class McpBridgeService {
     actor: McpActorContext,
     executionMode: ChatExecutionMode,
     onToolEvent?: (event: ChatToolEvent) => void,
+    options?: McpBridgeSessionOptions,
   ): Promise<McpBridgeSession> {
     const { client, close } = await this.connectClient(actor);
+    const nonce = options?.nonce ?? createContextNonce();
+    const language = options?.language ?? "vi";
+    const hasUntrustedAttachment = Boolean(options?.hasUntrustedAttachment);
+    // Downgrade auto writes to approve when untrusted attachments taint the turn.
+    const effectiveExecutionMode: ChatExecutionMode = hasUntrustedAttachment
+      ? "approve"
+      : executionMode;
 
     try {
       const listed = await client.listTools();
       const tools: ToolSet = {};
       const discoveredTools: DiscoveredMcpTool[] = [];
       const writeToolNames = new Set<string>();
+      let autoWriteCount = 0;
+      const seenWriteCalls = new Set<string>();
 
       for (const mcpTool of listed.tools) {
         const readOnly = mcpTool.annotations?.readOnlyHint === true;
@@ -248,19 +320,66 @@ export class McpBridgeService {
           normalizeInputSchema(mcpTool.inputSchema),
         );
 
-        const shouldAttachExecute = readOnly || executionMode === "auto";
+        const shouldAttachExecute =
+          readOnly || effectiveExecutionMode === "auto";
 
         if (shouldAttachExecute) {
           tools[mcpTool.name] = tool({
             description: mcpTool.description,
             inputSchema: schema,
-            execute: async (input, options) => {
+            execute: async (input, callOptions) => {
               const args =
                 input && typeof input === "object"
                   ? (input as Record<string, unknown>)
                   : {};
               const toolCallId =
-                options?.toolCallId || `${mcpTool.name}-${Date.now()}`;
+                callOptions?.toolCallId || `${mcpTool.name}-${Date.now()}`;
+
+              if (!readOnly) {
+                if (autoWriteCount >= MAX_AUTO_WRITES_PER_TURN) {
+                  const message =
+                    language === "en"
+                      ? `Auto-execution limit reached (max ${MAX_AUTO_WRITES_PER_TURN} write actions per turn). Ask the user to confirm in a follow-up turn before continuing.`
+                      : `Đã đạt giới hạn tự động thực thi (tối đa ${MAX_AUTO_WRITES_PER_TURN} thao tác ghi mỗi lượt). Hãy hỏi người dùng xác nhận ở lượt tiếp theo trước khi tiếp tục.`;
+                  onToolEvent?.({
+                    toolCallId,
+                    toolName: mcpTool.name,
+                    status: "error",
+                    args,
+                    summary: message,
+                  });
+                  return {
+                    isError: true,
+                    code: "AUTO_WRITE_LIMIT",
+                    error: message,
+                    instruction:
+                      "Stop calling write tools and ask the user to confirm in a follow-up turn.",
+                  };
+                }
+
+                const dedupKey = `${mcpTool.name}:${canonicalJson(args)}`;
+                if (seenWriteCalls.has(dedupKey)) {
+                  const message =
+                    language === "en"
+                      ? `Blocked duplicate write call "${mcpTool.name}" with identical arguments in this turn.`
+                      : `Đã chặn thao tác ghi trùng lặp "${mcpTool.name}" với cùng tham số trong lượt này.`;
+                  onToolEvent?.({
+                    toolCallId,
+                    toolName: mcpTool.name,
+                    status: "error",
+                    args,
+                    summary: message,
+                  });
+                  return {
+                    isError: true,
+                    code: "DUPLICATE_WRITE_BLOCKED",
+                    error: message,
+                    instruction:
+                      "Do NOT repeat the same write call in this turn.",
+                  };
+                }
+                seenWriteCalls.add(dedupKey);
+              }
 
               onToolEvent?.({
                 toolCallId,
@@ -277,11 +396,31 @@ export class McpBridgeService {
                 const isError = callResult.isError === true;
                 const text = extractMcpText(callResult);
                 const parsed = parseMcpPayload(text);
+
+                if (isError && isPermissionDeniedText(text)) {
+                  const deniedPayload = buildPermissionDeniedPayload(
+                    text,
+                    language,
+                  );
+                  onToolEvent?.({
+                    toolCallId,
+                    toolName: mcpTool.name,
+                    status: "error",
+                    args,
+                    summary: deniedPayload.error,
+                  });
+                  return deniedPayload;
+                }
+
                 const summary = summarizeToolResult(
                   mcpTool.name,
                   parsed,
                   isError,
                 );
+
+                if (!readOnly && !isError) {
+                  autoWriteCount += 1;
+                }
 
                 onToolEvent?.({
                   toolCallId,
@@ -291,12 +430,31 @@ export class McpBridgeService {
                   summary,
                 });
 
-                return isError
-                  ? { isError: true, error: text || "Tool execution failed" }
+                if (isError) {
+                  return { isError: true, error: text || "Tool execution failed" };
+                }
+
+                // Wrap every MCP read result in untrusted nonce-tagged framing.
+                return readOnly
+                  ? wrapUntrustedData(parsed, `mcp:${mcpTool.name}`, nonce)
                   : parsed;
               } catch (err) {
                 const message =
                   err instanceof Error ? err.message : "Tool execution failed";
+                if (isPermissionDeniedText(message)) {
+                  const deniedPayload = buildPermissionDeniedPayload(
+                    message,
+                    language,
+                  );
+                  onToolEvent?.({
+                    toolCallId,
+                    toolName: mcpTool.name,
+                    status: "error",
+                    args,
+                    summary: deniedPayload.error,
+                  });
+                  return deniedPayload;
+                }
                 onToolEvent?.({
                   toolCallId,
                   toolName: mcpTool.name,
@@ -320,7 +478,15 @@ export class McpBridgeService {
       return {
         tools,
         discoveredTools,
+        effectiveExecutionMode,
         isWriteTool: (toolName: string) => writeToolNames.has(toolName),
+        checkWritePermission: (toolName, args, checkOpts) =>
+          this.mcpToolsService.checkWritePermission(
+            actor,
+            toolName,
+            args,
+            checkOpts,
+          ),
         close,
       };
     } catch (err) {

@@ -43,22 +43,26 @@ export class TaskController {
     @Query("page", new DefaultValuePipe(1), ParseIntPipe) page: number = 1,
     @Query("pageSize", new DefaultValuePipe(10), ParseIntPipe)
     pageSize: number = 10,
+    @Req() req?: Request,
   ) {
-    return this.taskService.getTasks({
-      projectId,
-      search,
-      status,
-      type,
-      priority,
-      assigneeId,
-      page,
-      pageSize,
-    });
+    return this.taskService.getTasks(
+      {
+        projectId,
+        search,
+        status,
+        type,
+        priority,
+        assigneeId,
+        page,
+        pageSize,
+      },
+      Number((req as any)?.user?.sub),
+    );
   }
 
   @Get("getTask/:id")
-  async getTask(@Param("id", ParseIntPipe) id: number) {
-    return this.taskService.getTask(id);
+  async getTask(@Param("id", ParseIntPipe) id: number, @Req() req?: Request) {
+    return this.taskService.getTask(id, Number((req as any)?.user?.sub));
   }
 
   @Post("createTask")
@@ -74,12 +78,20 @@ export class TaskController {
   async updateTask(
     @Param("id", ParseIntPipe) id: number,
     @Body() data: UpdateTaskData,
+    @Req() req?: Request,
   ) {
-    return this.taskService.updateTask(id, data);
+    return this.taskService.updateTask(
+      id,
+      data,
+      Number((req as any)?.user?.sub),
+    );
   }
 
   @Post("deleteTask/:id")
-  async deleteTask(@Param("id", ParseIntPipe) id: number) {
-    return this.taskService.deleteTask(id);
+  async deleteTask(
+    @Param("id", ParseIntPipe) id: number,
+    @Req() req?: Request,
+  ) {
+    return this.taskService.deleteTask(id, Number((req as any)?.user?.sub));
   }
 }

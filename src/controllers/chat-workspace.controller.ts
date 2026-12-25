@@ -23,6 +23,12 @@ import {
   type StreamChatInput,
   type UpdateThreadInput,
 } from "../services/ChatWorkspace/chat-workspace.service";
+import {
+  applyRateLimitHeaders,
+  getRateLimitConfig,
+  RateLimitService,
+  sendRestRateLimitError,
+} from "../services/RateLimit/rate-limit.service";
 
 function extractChatActor(req: Request): ChatActor {
   const user = (req as any).user;
@@ -39,7 +45,14 @@ function extractChatActor(req: Request): ChatActor {
 @Controller("chat-workspace")
 @UseGuards(GuardMiddleware)
 export class ChatWorkspaceController {
-  constructor(private readonly chatWorkspaceService: ChatWorkspaceService) {}
+  private readonly rateLimit: RateLimitService;
+
+  constructor(
+    private readonly chatWorkspaceService: ChatWorkspaceService,
+    rateLimit?: RateLimitService,
+  ) {
+    this.rateLimit = rateLimit ?? new RateLimitService();
+  }
 
   @Get("providers")
   getProviders(@Req() req: Request) {
@@ -47,16 +60,56 @@ export class ChatWorkspaceController {
   }
 
   @Get("providers/:provider/models")
-  getProviderModels(
+  async getProviderModels(
     @Req() req: Request,
+    @Res() res: Response,
     @Param("provider") provider: string,
     @Headers("x-ephemeral-api-key") ephemeralApiKey?: string,
   ) {
-    return this.chatWorkspaceService.listProviderModels(
-      extractChatActor(req).userId,
-      provider,
-      ephemeralApiKey,
+    const actor = extractChatActor(req);
+    const cfg = getRateLimitConfig();
+    const key = `models:user:${actor.userId}`;
+    const rl = this.rateLimit.checkAndIncrement(
+      key,
+      cfg.modelsRateLimit,
+      cfg.windowMs,
     );
+    if (!rl.allowed) {
+      sendRestRateLimitError(
+        res,
+        rl,
+        "RATE_LIMITED",
+        "Too many model discovery requests. Please retry shortly.",
+      );
+      return;
+    }
+    applyRateLimitHeaders(res, rl);
+
+    const release = this.rateLimit.acquire(key, cfg.modelsMaxConcurrency);
+    if (!release) {
+      sendRestRateLimitError(
+        res,
+        { ...rl, allowed: false, remaining: 0, retryAfterSec: 1 },
+        "CONCURRENCY_LIMITED",
+        "Too many concurrent model discovery requests.",
+      );
+      return;
+    }
+
+    res.on("close", release);
+    try {
+      const data = await this.chatWorkspaceService.listProviderModels(
+        actor.userId,
+        provider,
+        ephemeralApiKey,
+      );
+      if (!res.headersSent) {
+        res.json(data);
+      }
+    } finally {
+      res.off("close", release);
+      release();
+    }
   }
 
   @Post("keys")
@@ -129,11 +182,43 @@ export class ChatWorkspaceController {
     @Res() res: Response,
     @Body() body: StreamChatInput,
   ) {
-    await this.chatWorkspaceService.streamChat(
-      extractChatActor(req),
-      body ?? {},
-      res,
+    const actor = extractChatActor(req);
+    const cfg = getRateLimitConfig();
+    const key = `chat-stream:user:${actor.userId}`;
+    const rl = this.rateLimit.checkAndIncrement(
+      key,
+      cfg.chatStreamRateLimit,
+      cfg.windowMs,
     );
+    if (!rl.allowed) {
+      sendRestRateLimitError(
+        res,
+        rl,
+        "RATE_LIMITED",
+        "Too many chat stream requests. Please retry shortly.",
+      );
+      return;
+    }
+    applyRateLimitHeaders(res, rl);
+
+    const release = this.rateLimit.acquire(key, cfg.chatStreamMaxConcurrency);
+    if (!release) {
+      sendRestRateLimitError(
+        res,
+        { ...rl, allowed: false, remaining: 0, retryAfterSec: 1 },
+        "CONCURRENCY_LIMITED",
+        "Too many active chat streams for this user.",
+      );
+      return;
+    }
+
+    res.on("close", release);
+    try {
+      await this.chatWorkspaceService.streamChat(actor, body ?? {}, res);
+    } finally {
+      res.off("close", release);
+      release();
+    }
   }
 
   @Post("approvals/:id/approve")

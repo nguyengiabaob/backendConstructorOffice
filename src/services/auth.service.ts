@@ -99,35 +99,30 @@ export class authServices {
     if (!user) {
       user = await this.prisma.user.findFirst({ where: { email } });
 
-      if (user?.ssoId && user.ssoId !== googleAccount.sub) {
+      if (!user) {
+        throw new UnauthorizedException(
+          "Account is not registered or has been deleted",
+        );
+      }
+
+      if (user.ssoId && user.ssoId !== googleAccount.sub) {
         return res.status(409).json({
           message: "This email is already linked to another Google account",
         });
       }
 
-      if (user) {
+      if (user.isActive !== true) {
+        throw new UnauthorizedException("Account is not active");
+      }
+
+      if (!user.ssoId) {
         user = await this.prisma.user.update({
           where: { id: user.id },
-          data: {
-            ssoId: googleAccount.sub,
-            isActive: true,
-          },
-        });
-      } else {
-        user = await this.prisma.user.create({
-          data: {
-            name: googleAccount.name?.trim() || email.split("@")[0],
-            email,
-            ssoId: googleAccount.sub,
-            isActive: true,
-          },
+          data: { ssoId: googleAccount.sub },
         });
       }
-    } else if (!user.isActive) {
-      user = await this.prisma.user.update({
-        where: { id: user.id },
-        data: { isActive: true },
-      });
+    } else if (user.isActive !== true) {
+      throw new UnauthorizedException("Account is not active");
     }
 
     return this.createLoginSession(user, req, res);
@@ -407,6 +402,11 @@ export class authServices {
       throw new Error("Token expired");
     }
 
+    // Only allow initial setup (no password yet) or active users completing password reset.
+    if (user.isActive !== true && user.password !== null) {
+      throw new UnauthorizedException("Account is not active");
+    }
+
     const hashedPassword = await bcrypt.hash(password, 10);
     await this.prisma.user.update({
       where: { id: user.id },
@@ -426,8 +426,8 @@ export class authServices {
     const user = await this.prisma.user.findFirst({
       where: { email: email },
     });
-    if (!user) {
-      throw new Error("Invalid user");
+    if (!user || user.isActive !== true) {
+      throw new UnauthorizedException("Account is not active");
     }
 
     let resetPassword = process.env.PASSWORDRESET;
@@ -490,9 +490,7 @@ export class authServices {
       where: { id: userId },
     });
     if (!user) {
-      return Res.status(404).json({
-        message: "User not found",
-      });
+      throw new UnauthorizedException("Invalid or expired access token");
     }
     if (user.isActive !== true) {
       throw new UnauthorizedException("Account is not active");

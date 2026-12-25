@@ -8,13 +8,29 @@ export interface CreateProjectData {
   expectedPersonnel?: number;
   imageUrl?: string;
   description?: string | null;
+  managerIds?: number[];
+  participantIds?: number[];
 }
 
-export interface ProjectData extends CreateProjectData {
+export interface ProjectData extends Omit<CreateProjectData, "managerIds" | "participantIds"> {
   id: number;
   description?: string | null;
+  createdBy?: number;
+  modifiedBy?: number | null;
   managerIds?: unknown;
   participantIds?: unknown;
+}
+
+export interface ProjectUserOption {
+  id: number;
+  name: string;
+  email: string;
+  role: string;
+}
+
+export interface UpdateProjectPermissionsData {
+  managerIds?: number[];
+  participantIds?: number[];
 }
 
 export interface ProjectListData {
@@ -26,9 +42,15 @@ export interface ProjectListData {
 }
 
 export interface IprojectService {
-  getProjects(search?: string, page?: number, pageSize?: number): Promise<ProjectListData>;
-  getProject(id: number): Promise<ProjectData>;
+  listActiveUsers(search?: string, actorUserId?: number): Promise<{ data: ProjectUserOption[] }>;
+  getProjects(search?: string, page?: number, pageSize?: number, actorUserId?: number): Promise<ProjectListData>;
+  getProject(id: number, actorUserId?: number): Promise<ProjectData>;
   createProject(data: CreateProjectData, accessToken?: string, actorUserId?: number): Promise<any>;
-  updateProject(id: number, data: CreateProjectData): Promise<any>;
-  deleteProject(id: string): Promise<void>;
+  updateProject(id: number, data: CreateProjectData, actorUserId?: number): Promise<any>;
+  updateProjectPermissions(
+    id: number,
+    data: UpdateProjectPermissionsData,
+    actorUserId?: number,
+  ): Promise<ProjectData>;
+  deleteProject(id: string, actorUserId?: number): Promise<void>;
 }

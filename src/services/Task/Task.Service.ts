@@ -23,13 +23,19 @@ import {
   TaskListQuery,
   UpdateTaskData,
 } from "../../IService/ITaskService";
+import { ResourceAuthzService } from "../Auth/resource-authz.service";
 
 @Injectable()
 export class TaskService implements ITaskService {
+  private readonly authz: ResourceAuthzService;
+
   constructor(
     private prisma: PrismaService,
     private jwt: JwtService,
-  ) {}
+    authz?: ResourceAuthzService,
+  ) {
+    this.authz = authz ?? new ResourceAuthzService(prisma);
+  }
 
   private id(value: number): number {
     if (!Number.isSafeInteger(value) || value < 1 || value > 2147483647) {
@@ -115,7 +121,11 @@ export class TaskService implements ITaskService {
     };
   }
 
-  async getTasks(query: TaskListQuery = {}): Promise<TaskListData> {
+  async getTasks(
+    query: TaskListQuery = {},
+    actorUserId?: number,
+  ): Promise<TaskListData> {
+    const actor = await this.authz.loadActor(actorUserId);
     const { page = 1, pageSize = 10 } = query;
     if (
       !Number.isSafeInteger(page) ||
@@ -134,11 +144,23 @@ export class TaskService implements ITaskService {
     });
     if (query.search !== undefined && typeof query.search !== "string")
       throw new BadRequestException("Search must be a string");
+
+    let projectIdFilter: Prisma.TaskWhereInput["projectId"];
+    if (query.projectId !== undefined) {
+      const requestedProjectId = this.id(query.projectId);
+      await this.authz.assertProjectAccess(actor, requestedProjectId, "read");
+      projectIdFilter = requestedProjectId;
+    } else {
+      const allowedProjectIds = await this.authz.getAccessibleProjectIds(actor);
+      if (allowedProjectIds !== "ALL") {
+        projectIdFilter = { in: allowedProjectIds };
+      }
+    }
+
     const search = query.search?.trim();
     const where: Prisma.TaskWhereInput = {
       project: { isDelete: false },
-      projectId:
-        query.projectId === undefined ? undefined : this.id(query.projectId),
+      projectId: projectIdFilter,
       status: query.status,
       type: query.type,
       priority: query.priority,
@@ -171,9 +193,12 @@ export class TaskService implements ITaskService {
     };
   }
 
-  async getTask(id: number): Promise<TaskData> {
+  async getTask(id: number, actorUserId?: number): Promise<TaskData> {
+    const actor = await this.authz.loadActor(actorUserId);
+    const taskId = this.id(id);
+    await this.authz.assertTaskAccess(actor, taskId, "read");
     const task = await this.prisma.task.findFirst({
-      where: { id: this.id(id), project: { isDelete: false } },
+      where: { id: taskId, project: { isDelete: false } },
     });
     if (!task) throw new NotFoundException("Task not found");
     return this.toData(task);
@@ -233,13 +258,13 @@ export class TaskService implements ITaskService {
         throw new UnauthorizedException("Invalid or missing access token");
       }
     }
+    const actor = await this.authz.loadActor(reporterId);
     return this.prisma.$transaction(async (db) => {
+      await this.authz.assertProjectAccess(actor, projectId, "write", db);
       const project = await db.project.findUnique({
         where: { id: projectId, isDelete: false },
       });
       if (!project) throw new NotFoundException("Project not found");
-      if (!(await db.user.findUnique({ where: { id: reporterId } })))
-        throw new UnauthorizedException("Reporter not found");
       await this.checkRelations(db, data, projectId);
       const task = await db.task.create({
         data: {
@@ -248,7 +273,7 @@ export class TaskService implements ITaskService {
           description: values.description ?? "",
           key: randomUUID(),
           projectId,
-          reporterId,
+          reporterId: actor.userId,
         },
       });
       return this.toData(
@@ -260,23 +285,33 @@ export class TaskService implements ITaskService {
     });
   }
 
-  async updateTask(id: number, data: UpdateTaskData): Promise<TaskData> {
-    this.id(id);
+  async updateTask(
+    id: number,
+    data: UpdateTaskData,
+    actorUserId?: number,
+  ): Promise<TaskData> {
+    const actor = await this.authz.loadActor(actorUserId);
+    const taskId = this.id(id);
     const values = this.normalize(data);
     return this.prisma.$transaction(async (db) => {
+      await this.authz.assertTaskAccess(actor, taskId, "write", db);
       const task = await db.task.findFirst({
-        where: { id, project: { isDelete: false } },
+        where: { id: taskId, project: { isDelete: false } },
       });
       if (!task) throw new NotFoundException("Task not found");
-      await this.checkRelations(db, data, task.projectId, id);
-      return this.toData(await db.task.update({ where: { id }, data: values }));
+      await this.checkRelations(db, data, task.projectId, taskId);
+      return this.toData(
+        await db.task.update({ where: { id: taskId }, data: values }),
+      );
     });
   }
 
-  async deleteTask(id: number): Promise<void> {
-    await this.getTask(id);
+  async deleteTask(id: number, actorUserId?: number): Promise<void> {
+    const actor = await this.authz.loadActor(actorUserId);
+    const taskId = this.id(id);
+    await this.authz.assertTaskAccess(actor, taskId, "write");
     try {
-      await this.prisma.task.delete({ where: { id } });
+      await this.prisma.task.delete({ where: { id: taskId } });
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&

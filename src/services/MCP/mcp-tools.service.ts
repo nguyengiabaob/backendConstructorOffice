@@ -1,8 +1,11 @@
 import {
   BadRequestException,
+  ForbiddenException,
   HttpException,
   Inject,
   Injectable,
+  NotFoundException,
+  UnauthorizedException,
 } from "@nestjs/common";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -19,6 +22,8 @@ import {
   PROJECT_SERVICE,
   TASK_SERVICE,
 } from "../../TokenServices/Project.Token";
+import { isValidSegmentName } from "../File/upload-path.util";
+import { ResourceAuthzService } from "../Auth/resource-authz.service";
 import type { McpActorContext, McpScope } from "./mcp-auth.service";
 
 const positiveInt = z.number().int().min(1).max(2147483647);
@@ -106,6 +111,8 @@ function extractErrorMessage(error: unknown): string {
 
 @Injectable()
 export class McpToolsService {
+  private readonly authz: ResourceAuthzService;
+
   constructor(
     @Inject(PROJECT_SERVICE) private readonly projectService: IprojectService,
     @Inject(TASK_SERVICE) private readonly taskService: ITaskService,
@@ -113,7 +120,113 @@ export class McpToolsService {
     @Inject(LANGUAGE_SERVICE)
     private readonly languageService: ILanguageService,
     private readonly prisma: PrismaService,
-  ) {}
+    authz?: ResourceAuthzService,
+  ) {
+    this.authz = authz ?? new ResourceAuthzService(prisma);
+  }
+
+  public async checkWritePermission(
+    actor: McpActorContext,
+    toolName: string,
+    args: Record<string, unknown>,
+    options?: { logDenied?: boolean },
+  ): Promise<
+    | { allowed: true }
+    | { allowed: false; reason: string }
+  > {
+    const startedAt = Date.now();
+    const deny = async (reason: string) => {
+      if (options?.logDenied) {
+        await this.writeAuditLog({
+          userId: actor.userId,
+          apiKeyId: actor.apiKeyId ?? null,
+          toolName,
+          riskLevel: "WRITE",
+          argsJson: buildAuditArgsJson(args),
+          status: "DENIED",
+          errorMessage: reason,
+          durationMs: Date.now() - startedAt,
+        });
+      }
+      return { allowed: false as const, reason };
+    };
+
+    if (!actor.scopes.includes("write")) {
+      return deny(
+        `Permission denied: tool "${toolName}" requires "write" scope, but this API key is read-only.`,
+      );
+    }
+
+    const toPosInt = (v: unknown): number | null => {
+      const n = Number(v);
+      return Number.isSafeInteger(n) && n >= 1 && n <= 2147483647 ? n : null;
+    };
+
+    try {
+      const authzActor = await this.authz.loadActor(actor.userId);
+      switch (toolName) {
+        case "create_project":
+          return { allowed: true };
+        case "update_project": {
+          const projectId = toPosInt(args?.id);
+          if (projectId !== null) {
+            await this.authz.assertProjectAccess(authzActor, projectId, "manage");
+          }
+          return { allowed: true };
+        }
+        case "create_task": {
+          const projectId = toPosInt(args?.projectId);
+          if (projectId !== null) {
+            await this.authz.assertProjectAccess(authzActor, projectId, "write");
+          }
+          return { allowed: true };
+        }
+        case "update_task": {
+          const taskId = toPosInt(args?.id);
+          if (taskId !== null) {
+            await this.authz.assertTaskAccess(authzActor, taskId, "write");
+          }
+          return { allowed: true };
+        }
+        case "create_folder": {
+          const parentId = toPosInt(args?.parentId);
+          if (parentId !== null) {
+            await this.authz.assertFolderAccess(authzActor, parentId, "write");
+          }
+          const projectId = toPosInt(args?.projectId);
+          if (projectId !== null) {
+            await this.authz.assertProjectAccess(authzActor, projectId, "write");
+          }
+          const taskId = toPosInt(args?.taskId);
+          if (taskId !== null) {
+            await this.authz.assertTaskAccess(authzActor, taskId, "write");
+          }
+          return { allowed: true };
+        }
+        case "set_translations": {
+          this.authz.assertAdmin(authzActor);
+          const companyId =
+            args?.companyId !== undefined ? toPosInt(args.companyId) : undefined;
+          this.authz.resolveCompanyId(companyId === null ? undefined : companyId);
+          return { allowed: true };
+        }
+        default:
+          return { allowed: true };
+      }
+    } catch (error) {
+      if (
+        error instanceof ForbiddenException ||
+        error instanceof UnauthorizedException
+      ) {
+        return deny(extractErrorMessage(error));
+      }
+      if (error instanceof NotFoundException) {
+        // Let actual execution return the 404 resource error cleanly.
+        return { allowed: true };
+      }
+      throw error;
+    }
+  }
 
   public createServerForActor(actor: McpActorContext): McpServer {
     const server = new McpServer({
@@ -157,7 +270,12 @@ export class McpToolsService {
       },
       (args) =>
         this.runTool(actor, "search_projects", "READ", "read", args, () =>
-          this.projectService.getProjects(args.search ?? "", args.page, args.pageSize),
+          this.projectService.getProjects(
+            args.search ?? "",
+            args.page,
+            args.pageSize,
+            actor.userId,
+          ),
         ),
     );
 
@@ -172,7 +290,7 @@ export class McpToolsService {
       },
       (args) =>
         this.runTool(actor, "get_project", "READ", "read", args, () =>
-          this.projectService.getProject(args.id),
+          this.projectService.getProject(args.id, actor.userId),
         ),
     );
 
@@ -195,7 +313,7 @@ export class McpToolsService {
       },
       (args) =>
         this.runTool(actor, "search_tasks", "READ", "read", args, () =>
-          this.taskService.getTasks(args),
+          this.taskService.getTasks(args, actor.userId),
         ),
     );
 
@@ -210,7 +328,7 @@ export class McpToolsService {
       },
       (args) =>
         this.runTool(actor, "get_task", "READ", "read", args, () =>
-          this.taskService.getTask(args.id),
+          this.taskService.getTask(args.id, actor.userId),
         ),
     );
 
@@ -233,7 +351,7 @@ export class McpToolsService {
       },
       (args) =>
         this.runTool(actor, "search_files", "READ", "read", args, () =>
-          this.fileService.getFiles(args),
+          this.fileService.getFiles(args, actor.userId),
         ),
     );
 
@@ -251,22 +369,22 @@ export class McpToolsService {
       },
       (args) =>
         this.runTool(actor, "get_folders", "READ", "read", args, () =>
-          this.fileService.getFolders(args),
+          this.fileService.getFolders(args, actor.userId),
         ),
     );
 
     server.registerTool(
       "get_languages",
       {
-        description: "List configured languages for a company.",
+        description: "List configured languages for the server company.",
         inputSchema: {
-          companyId: positiveInt.default(1),
+          companyId: positiveInt.optional(),
         },
         annotations: readAnnotations,
       },
       (args) =>
         this.runTool(actor, "get_languages", "READ", "read", args, () =>
-          this.languageService.getLanguages(args.companyId),
+          this.languageService.getLanguages(args.companyId, actor.userId),
         ),
     );
 
@@ -274,16 +392,20 @@ export class McpToolsService {
       "get_translations",
       {
         description:
-          "Get translation key/value dictionary for a company and language code (e.g. vi, en).",
+          "Get translation key/value dictionary for the server company and language code (e.g. vi, en).",
         inputSchema: {
-          companyId: positiveInt.default(1),
+          companyId: positiveInt.optional(),
           lang: z.string().trim().min(1).max(10),
         },
         annotations: readAnnotations,
       },
       (args) =>
         this.runTool(actor, "get_translations", "READ", "read", args, () =>
-          this.languageService.getTranslations(args.companyId, args.lang),
+          this.languageService.getTranslations(
+            args.companyId,
+            args.lang,
+            actor.userId,
+          ),
         ),
     );
 
@@ -291,7 +413,7 @@ export class McpToolsService {
       "search_users",
       {
         description:
-          "Search users by name or email to find user IDs (returns only id, name, email).",
+          "Search active users by name or email to find user IDs (returns only id, name, email).",
         inputSchema: {
           search: z.string().optional(),
           limit: z.number().int().min(1).max(50).default(10),
@@ -302,14 +424,17 @@ export class McpToolsService {
         this.runTool(actor, "search_users", "READ", "read", args, () => {
           const term = args.search?.trim();
           return this.prisma.user.findMany({
-            where: term
-              ? {
-                  OR: [
-                    { name: { contains: term } },
-                    { email: { contains: term } },
-                  ],
-                }
-              : undefined,
+            where: {
+              isActive: true,
+              ...(term
+                ? {
+                    OR: [
+                      { name: { contains: term } },
+                      { email: { contains: term } },
+                    ],
+                  }
+                : {}),
+            },
             take: args.limit,
             orderBy: { id: "asc" },
             select: {
@@ -365,18 +490,22 @@ export class McpToolsService {
       },
       (args) =>
         this.runTool(actor, "update_project", "WRITE", "write", args, async () => {
-          const existing = await this.projectService.getProject(args.id);
-          return this.projectService.updateProject(args.id, {
-            name: args.name ?? existing.name,
-            projectCode: args.projectCode ?? existing.projectCode,
-            location: args.location ?? existing.location,
-            status: args.status,
-            progress: args.progress,
-            budget: args.budget,
-            expectedPersonnel: args.expectedPersonnel,
-            imageUrl: args.imageUrl,
-            description: args.description,
-          });
+          const existing = await this.projectService.getProject(args.id, actor.userId);
+          return this.projectService.updateProject(
+            args.id,
+            {
+              name: args.name ?? existing.name,
+              projectCode: args.projectCode ?? existing.projectCode,
+              location: args.location ?? existing.location,
+              status: args.status,
+              progress: args.progress,
+              budget: args.budget,
+              expectedPersonnel: args.expectedPersonnel,
+              imageUrl: args.imageUrl,
+              description: args.description,
+            },
+            actor.userId,
+          );
         }),
     );
 
@@ -442,12 +571,16 @@ export class McpToolsService {
       (args) =>
         this.runTool(actor, "update_task", "WRITE", "write", args, () => {
           const { id, dueDate, ...rest } = args;
-          return this.taskService.updateTask(id, {
-            ...rest,
-            ...(dueDate !== undefined
-              ? { dueDate: normalizeDueDate(dueDate) }
-              : {}),
-          });
+          return this.taskService.updateTask(
+            id,
+            {
+              ...rest,
+              ...(dueDate !== undefined
+                ? { dueDate: normalizeDueDate(dueDate) }
+                : {}),
+            },
+            actor.userId,
+          );
         }),
     );
 
@@ -457,7 +590,15 @@ export class McpToolsService {
         description:
           "Create a document folder optionally linked to a project, task, or parent folder.",
         inputSchema: {
-          name: z.string().trim().min(1).max(191),
+          name: z
+            .string()
+            .trim()
+            .min(1)
+            .max(150)
+            .refine(isValidSegmentName, {
+              message:
+                "Invalid folder name: must be at most 180 UTF-8 bytes and cannot contain path separators, invalid/control characters, trailing dots or spaces, '.' or '..', or Windows reserved device names",
+            }),
           parentId: positiveInt.nullable().optional(),
           projectId: positiveInt.nullable().optional(),
           taskId: positiveInt.nullable().optional(),
@@ -474,9 +615,9 @@ export class McpToolsService {
       "set_translations",
       {
         description:
-          "Update UI translation key/value pairs for a company and language.",
+          "Update UI translation key/value pairs for the server company and language (ADMIN only).",
         inputSchema: {
-          companyId: positiveInt.default(1),
+          companyId: positiveInt.optional(),
           lang: z.string().trim().min(1).max(10),
           translations: z.record(z.string().trim().min(1).max(191), z.string()),
         },
@@ -489,7 +630,7 @@ export class McpToolsService {
               "translations must include at least one key",
             );
           }
-          return this.languageService.setTranslations(args);
+          return this.languageService.setTranslations(args, actor.userId);
         }),
     );
 
@@ -550,13 +691,16 @@ export class McpToolsService {
       };
     } catch (error) {
       const message = extractErrorMessage(error);
+      const isDenied =
+        error instanceof ForbiddenException ||
+        error instanceof UnauthorizedException;
       await this.writeAuditLog({
         userId: actor.userId,
         apiKeyId: actor.apiKeyId ?? null,
         toolName,
         riskLevel,
         argsJson,
-        status: "ERROR",
+        status: isDenied ? "DENIED" : "ERROR",
         errorMessage: message,
         durationMs: Date.now() - startedAt,
       });

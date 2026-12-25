@@ -3,8 +3,10 @@ import { UnauthorizedException } from "@nestjs/common";
 import { JwtService } from "@nestjs/jwt";
 import type { Request, Response } from "express";
 import type { PrismaService } from "../../shared/Database/prisma.service";
+import { OAuth2Client } from "google-auth-library";
 import { validateRequiredSecrets } from "../config/secrets";
 import { GuardMiddleware } from "../middlewares/guard.middleware";
+import { McpAuthService } from "./MCP/mcp-auth.service";
 import { authServices, hashRefreshToken } from "./auth.service";
 
 const TEST_ACCESS_SECRET =
@@ -25,7 +27,9 @@ interface StoredUser {
   name: string;
   email: string;
   password: string | null;
+  ssoId?: string | null;
   verificationToken: string | null;
+  setupTokenExpires?: number | bigint | null;
   isActive: boolean | null;
 }
 
@@ -79,12 +83,24 @@ function createAuthHarness() {
 
   const prisma = {
     user: {
-      findUnique: async ({ where }: { where: { id: number } }) =>
-        users.get(where.id) ?? null,
+      findUnique: async ({
+        where,
+      }: {
+        where: { id?: number; ssoId?: string };
+      }) => {
+        if (where.id !== undefined) return users.get(where.id) ?? null;
+        if (where.ssoId !== undefined) {
+          return (
+            Array.from(users.values()).find((u) => u.ssoId === where.ssoId) ??
+            null
+          );
+        }
+        return null;
+      },
       findFirst: async ({
         where,
       }: {
-        where: { id?: number; email?: string };
+        where: { id?: number; email?: string; verificationToken?: string };
       }) => {
         if (where.id !== undefined) return users.get(where.id) ?? null;
         if (where.email !== undefined) {
@@ -93,7 +109,31 @@ function createAuthHarness() {
             null
           );
         }
+        if (where.verificationToken !== undefined) {
+          return (
+            Array.from(users.values()).find(
+              (u) => u.verificationToken === where.verificationToken,
+            ) ?? null
+          );
+        }
         return null;
+      },
+      update: async ({
+        where,
+        data,
+      }: {
+        where: { id: number };
+        data: Partial<StoredUser>;
+      }) => {
+        const u = users.get(where.id)!;
+        Object.assign(u, data);
+        return u;
+      },
+      create: async ({ data }: { data: Omit<StoredUser, "id"> }) => {
+        const id = Math.max(...users.keys()) + 1;
+        const rec: StoredUser = { id, ...data };
+        users.set(id, rec);
+        return rec;
       },
     },
     session: {
@@ -387,9 +427,153 @@ async function checkRefreshRotationAndAuthHardening() {
   );
 }
 
+async function checkDeletedAndRetiredUserGaps() {
+  setValidSecrets();
+  process.env.GOOGLE_CLIENT_ID = "test-google-client-id";
+  const { prisma, users, sessions, jwtService, auth, guard } =
+    createAuthHarness();
+  const mcpAuth = new McpAuthService(prisma, jwtService);
+
+  const originalVerifyIdToken = OAuth2Client.prototype.verifyIdToken;
+  let mockPayload: Record<string, unknown> = {};
+  (OAuth2Client.prototype as any).verifyIdToken = async () => ({
+    getPayload: () => mockPayload,
+  });
+
+  try {
+    const fakeReq = { headers: { "user-agent": "test" }, ip: "127.0.0.1" } as Request;
+
+    // 1a. Google login rejects retired user matched by ssoId without reactivating
+    users.get(8)!.ssoId = "google-sub-disabled";
+    mockPayload = {
+      sub: "google-sub-disabled",
+      email: "disabled@ldn.vn",
+      email_verified: true,
+    };
+    await assert.rejects(
+      auth.loginWithGoogle("id-token", fakeReq, makeFakeRes().res),
+      UnauthorizedException,
+    );
+    assert.equal(users.get(8)!.isActive, false);
+
+    // 1b. Google login rejects retired user matched by email without reactivating or linking ssoId
+    users.get(8)!.ssoId = null;
+    await assert.rejects(
+      auth.loginWithGoogle("id-token", fakeReq, makeFakeRes().res),
+      UnauthorizedException,
+    );
+    assert.equal(users.get(8)!.isActive, false);
+    assert.equal(users.get(8)!.ssoId, null);
+
+    // 1c. Google login rejects deleted / unregistered user without auto-creating
+    const countBefore = users.size;
+    mockPayload = {
+      sub: "google-sub-deleted",
+      email: "deleted@ldn.vn",
+      email_verified: true,
+    };
+    await assert.rejects(
+      auth.loginWithGoogle("id-token", fakeReq, makeFakeRes().res),
+      UnauthorizedException,
+    );
+    assert.equal(users.size, countBefore);
+
+    // 1d. Google login links ssoId for active user matched by email and succeeds
+    mockPayload = {
+      sub: "google-sub-active",
+      email: "bao@ldn.vn",
+      email_verified: true,
+    };
+    const googleRes = makeFakeRes();
+    await auth.loginWithGoogle("id-token", fakeReq, googleRes.res);
+    assert.equal(googleRes.getStatus(), 200);
+    assert.equal(users.get(7)!.ssoId, "google-sub-active");
+    assert.ok(googleRes.getBody().accessToken);
+  } finally {
+    OAuth2Client.prototype.verifyIdToken = originalVerifyIdToken;
+  }
+
+  // 2a. forgetPassword rejects retired and deleted users without issuing a token
+  await assert.rejects(
+    auth.forgetPassword("disabled@ldn.vn", makeFakeRes().res),
+    UnauthorizedException,
+  );
+  assert.equal(users.get(8)!.verificationToken, null);
+  await assert.rejects(
+    auth.forgetPassword("nonexistent@ldn.vn", makeFakeRes().res),
+    UnauthorizedException,
+  );
+
+  // 2b. setupPassword refuses to reactivate a retired user who already has a password
+  users.get(8)!.verificationToken = "stale-reset-token";
+  users.get(8)!.setupTokenExpires = Date.now() + 60_000;
+  await assert.rejects(
+    auth.setupPassword("stale-reset-token", "NewPass123!", makeFakeRes().res),
+    UnauthorizedException,
+  );
+  assert.equal(users.get(8)!.isActive, false);
+
+  // 2c. setupPassword still allows initial setup for pending brand-new user (password === null)
+  users.set(10, {
+    id: 10,
+    name: "New User",
+    email: "new@ldn.vn",
+    password: null,
+    verificationToken: "initial-setup-token",
+    setupTokenExpires: Date.now() + 60_000,
+    isActive: false,
+  });
+  const setupRes = makeFakeRes();
+  await auth.setupPassword("initial-setup-token", "FirstPass123!", setupRes.res);
+  assert.equal(setupRes.getStatus(), 200);
+  assert.equal(users.get(10)!.isActive, true);
+  assert.equal(users.get(10)!.verificationToken, null);
+
+  // 3. getCurrentUserLogin returns 401 (not 404) for deleted user with access token lacking sid
+  const orphanNoSidAccess = jwtService.sign(
+    { sub: 9999, email: "gone@ldn.vn", typ: "access" },
+    { secret: TEST_ACCESS_SECRET, expiresIn: "15m" },
+  );
+  await assert.rejects(
+    auth.getCurrentUserLogin(orphanNoSidAccess, makeFakeRes().res),
+    UnauthorizedException,
+  );
+
+  // 4. GuardMiddleware and McpAuthService return 401 / null instead of 500 on orphan session lookup error
+  const orphanSid = "orphan-session-id";
+  sessions.set(orphanSid, {
+    id: orphanSid,
+    userId: 7,
+    refreshToken: "hash",
+    expiredAt: new Date(Date.now() + 86400000),
+  });
+  const sidToken = jwtService.sign(
+    { sub: 7, email: "bao@ldn.vn", typ: "access", sid: orphanSid },
+    { secret: TEST_ACCESS_SECRET, expiresIn: "15m" },
+  );
+  const originalFindUnique = prisma.session.findUnique;
+  prisma.session.findUnique = (async () => {
+    throw new Error("Inconsistent query result: Field user is required to return data, got null instead.");
+  }) as any;
+  try {
+    await assert.rejects(
+      guard.canActivate({
+        switchToHttp: () => ({
+          getRequest: () => ({ headers: { authorization: `Bearer ${sidToken}` } }),
+        }),
+      } as any),
+      UnauthorizedException,
+    );
+    assert.equal(await mcpAuth.verifyBearerToken(sidToken), null);
+  } finally {
+    prisma.session.findUnique = originalFindUnique;
+  }
+}
+
 void (async () => {
   checkFailFastSecrets();
   await checkRefreshRotationAndAuthHardening();
+  await checkDeletedAndRetiredUserGaps();
   console.log("All Auth & Guard H-01 verification checks passed.");
 })().catch((err) => {
   console.error(err);

@@ -86,22 +86,22 @@ export interface FolderListQuery {
 }
 
 export interface IFileService {
-  getFiles(query?: FileListQuery): Promise<FileListData>;
-  getFile(id: number): Promise<FileData>;
+  getFiles(query?: FileListQuery, actorUserId?: number): Promise<FileListData>;
+  getFile(id: number, actorUserId?: number): Promise<FileData>;
   createFile(
     data: CreateFileData,
     accessToken?: string,
     file?: UploadedFileData,
     actorUserId?: number,
   ): Promise<FileData>;
-  updateFile(id: number, data: UpdateFileData): Promise<FileData>;
-  deleteFile(id: number): Promise<void>;
+  updateFile(id: number, data: UpdateFileData, actorUserId?: number): Promise<FileData>;
+  deleteFile(id: number, actorUserId?: number): Promise<void>;
   createFolder(
     data: CreateFolderData,
     accessToken?: string,
     actorUserId?: number,
   ): Promise<FolderData>;
-  getFolders(query?: FolderListQuery): Promise<FolderData[]>;
-  updateFolder(id: number, newName: string): Promise<FolderData>;
-  deleteFolder(id: number): Promise<void>;
+  getFolders(query?: FolderListQuery, actorUserId?: number): Promise<FolderData[]>;
+  updateFolder(id: number | string, newName: string, actorUserId?: number): Promise<FolderData>;
+  deleteFolder(id: number | string, actorUserId?: number): Promise<void>;
 }

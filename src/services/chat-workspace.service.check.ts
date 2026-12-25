@@ -335,6 +335,26 @@ function createInMemoryPrisma() {
     },
     user: {
       findMany: async () => [{ id: 7, name: "Bao", email: "bao@ldn.vn" }],
+      findUnique: async ({ where }: any) =>
+        where.id === 7
+          ? { id: 7, name: "Bao", email: "bao@ldn.vn", isActive: true, role: "ADMIN" }
+          : where.id === 999
+            ? { id: 999, name: "Outsider", email: "out@ldn.vn", isActive: true, role: "USER" }
+            : null,
+    },
+    project: {
+      findUnique: async ({ where }: any) =>
+        where.id === 1
+          ? { id: 1, createdBy: 7, managerIds: [], participantIds: [], isDelete: false }
+          : null,
+    },
+    task: {
+      findFirst: async ({ where }: any) =>
+        where.id === 1 ? { id: 1, projectId: 1 } : null,
+    },
+    folder: {
+      findFirst: async ({ where }: any) =>
+        where.id === 1 ? { id: 1, projectId: 1, taskId: null, createdBy: 7, isDeleted: false } : null,
     },
   } as unknown as PrismaService;
 
@@ -609,12 +629,19 @@ async function checkMcpBridgeModesAndAudit() {
       assert.equal(approveSession.isWriteTool(wt.name), true);
     }
 
-    // Execute a read tool through real InMemoryTransport MCP Client.
+    // Execute a read tool through real InMemoryTransport MCP Client (wrapped in untrusted_data framing).
     const readRes = await (approveSession.tools.search_projects as any).execute(
       { search: "Landmark" },
       { toolCallId: "tc-read-1" },
     );
-    assert.equal(readRes.data[0].projectCode, "LT-01");
+    assert.equal(typeof readRes, "string");
+    assert.match(readRes, /^<untrusted_data_[a-f0-9]{12} source="mcp:search_projects">/);
+    const jsonBody = readRes
+      .replace(/^<untrusted_data_[a-f0-9]{12} source="mcp:search_projects">\n/, "")
+      .replace(/\n<\/untrusted_data_[a-f0-9]{12}>$/, "");
+    const envelope = JSON.parse(jsonBody);
+    assert.equal(envelope._trust, "untrusted_external_data");
+    assert.equal(envelope.data.data[0].projectCode, "LT-01");
     assert.equal(approveEvents.length, 2);
     assert.equal(approveEvents[0].status, "running");
     assert.equal(approveEvents[1].status, "done");

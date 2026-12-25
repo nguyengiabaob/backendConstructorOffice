@@ -18,6 +18,12 @@ import {
   McpAuthGuard,
 } from "../middlewares/mcp-auth.guard";
 import { McpToolsService } from "../services/MCP/mcp-tools.service";
+import {
+  applyRateLimitHeaders,
+  getRateLimitConfig,
+  RateLimitService,
+  sendMcpRateLimitError,
+} from "../services/RateLimit/rate-limit.service";
 
 const METHOD_NOT_ALLOWED_ERROR = {
   jsonrpc: "2.0",
@@ -31,7 +37,14 @@ const METHOD_NOT_ALLOWED_ERROR = {
 @Controller("mcp")
 @UseGuards(McpAuthGuard)
 export class McpController {
-  constructor(private readonly mcpToolsService: McpToolsService) {}
+  private readonly rateLimit: RateLimitService;
+
+  constructor(
+    private readonly mcpToolsService: McpToolsService,
+    rateLimit?: RateLimitService,
+  ) {
+    this.rateLimit = rateLimit ?? new RateLimitService();
+  }
 
   @Post()
   async handlePost(
@@ -43,6 +56,36 @@ export class McpController {
       throw new UnauthorizedException("Missing authenticated MCP actor");
     }
 
+    const cfg = getRateLimitConfig();
+    const limitKey =
+      actor.authType === "api_key" && actor.apiKeyId
+        ? `mcp:apiKey:${actor.apiKeyId}`
+        : `mcp:user:${actor.userId}`;
+    const rl = this.rateLimit.checkAndIncrement(
+      limitKey,
+      cfg.mcpRateLimit,
+      cfg.windowMs,
+    );
+    if (!rl.allowed) {
+      sendMcpRateLimitError(
+        res,
+        rl,
+        "MCP rate limit exceeded. Please retry shortly.",
+      );
+      return;
+    }
+    applyRateLimitHeaders(res, rl);
+
+    const release = this.rateLimit.acquire(limitKey, cfg.mcpMaxConcurrency);
+    if (!release) {
+      sendMcpRateLimitError(
+        res,
+        { ...rl, allowed: false, remaining: 0, retryAfterSec: 1 },
+        "Too many concurrent MCP requests.",
+      );
+      return;
+    }
+
     const server = this.mcpToolsService.createServerForActor(actor);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
@@ -50,6 +93,7 @@ export class McpController {
 
     let closed = false;
     const cleanup = () => {
+      release();
       if (closed) return;
       closed = true;
       void transport.close().catch(() => undefined);
@@ -74,6 +118,9 @@ export class McpController {
           id: null,
         });
       }
+    } finally {
+      res.off("close", cleanup);
+      cleanup();
     }
   }
 

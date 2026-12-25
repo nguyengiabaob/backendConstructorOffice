@@ -58,22 +58,26 @@ export class FileController {
     @Query("page", new DefaultValuePipe(1), ParseIntPipe) page: number = 1,
     @Query("pageSize", new DefaultValuePipe(10), ParseIntPipe)
     pageSize: number = 10,
+    @Req() req?: Request,
   ) {
-    return this.fileService.getFiles({
-      projectId,
-      taskId,
-      folderId,
-      search,
-      mimeType,
-      uploadedBy,
-      page,
-      pageSize,
-    });
+    return this.fileService.getFiles(
+      {
+        projectId,
+        taskId,
+        folderId,
+        search,
+        mimeType,
+        uploadedBy,
+        page,
+        pageSize,
+      },
+      Number((req as any)?.user?.sub),
+    );
   }
 
   @Get("getFile/:id")
-  async getFile(@Param("id", ParseIntPipe) id: number) {
-    return this.fileService.getFile(id);
+  async getFile(@Param("id", ParseIntPipe) id: number, @Req() req?: Request) {
+    return this.fileService.getFile(id, Number((req as any)?.user?.sub));
   }
 
   @Post("createFile")
@@ -108,8 +112,13 @@ export class FileController {
   async updateFile(
     @Param("id", ParseIntPipe) id: number,
     @Body() data: UpdateFileData,
+    @Req() req?: Request,
   ) {
-    return this.fileService.updateFile(id, data);
+    return this.fileService.updateFile(
+      id,
+      data,
+      Number((req as any)?.user?.sub),
+    );
   }
 
   @Get("getFolders")
@@ -120,8 +129,12 @@ export class FileController {
     taskId?: number,
     @Query("parentId", new ParseIntPipe({ optional: true }))
     parentId?: number,
+    @Req() req?: Request,
   ) {
-    return this.fileService.getFolders({ projectId, taskId, parentId });
+    return this.fileService.getFolders(
+      { projectId, taskId, parentId },
+      Number((req as any)?.user?.sub),
+    );
   }
 
   @Post("createFolder")
@@ -150,24 +163,41 @@ export class FileController {
   @Post("updateFolder")
   async updateFolder(
     @Body() body: { id?: number; oldName?: string; newName: string },
+    @Req() req?: Request,
   ) {
     const target = body.id ?? body.oldName;
-    return this.fileService.updateFolder(target as any, body.newName);
+    return this.fileService.updateFolder(
+      target as any,
+      body.newName,
+      Number((req as any)?.user?.sub),
+    );
   }
 
   @Post("deleteFolder")
-  async deleteFolder(@Body() body: { id?: number; name?: string }) {
+  async deleteFolder(
+    @Body() body: { id?: number; name?: string },
+    @Req() req?: Request,
+  ) {
     const target = body.id ?? body.name;
-    return this.fileService.deleteFolder(target as any);
+    return this.fileService.deleteFolder(
+      target as any,
+      Number((req as any)?.user?.sub),
+    );
   }
 
   @Post("deleteFolder/:id")
-  async deleteFolderById(@Param("id", ParseIntPipe) id: number) {
-    return this.fileService.deleteFolder(id);
+  async deleteFolderById(
+    @Param("id", ParseIntPipe) id: number,
+    @Req() req?: Request,
+  ) {
+    return this.fileService.deleteFolder(id, Number((req as any)?.user?.sub));
   }
 
   @Post("deleteFile/:id")
-  async deleteFile(@Param("id", ParseIntPipe) id: number) {
-    return this.fileService.deleteFile(id);
+  async deleteFile(
+    @Param("id", ParseIntPipe) id: number,
+    @Req() req?: Request,
+  ) {
+    return this.fileService.deleteFile(id, Number((req as any)?.user?.sub));
   }
 }

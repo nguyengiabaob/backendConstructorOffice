@@ -9,8 +9,10 @@ import {
   ParseIntPipe,
   Post,
   Query,
+  Req,
   UseGuards,
 } from "@nestjs/common";
+import type { Request } from "express";
 import {
   CreateLanguageData,
   ILanguageService,
@@ -28,30 +30,59 @@ export class LanguageController {
   ) {}
 
   @Get()
-  async getLanguages(@Query("companyId", ParseIntPipe) companyId: number) {
-    return this.languageService.getLanguages(companyId);
+  async getLanguages(
+    @Query("companyId", new ParseIntPipe({ optional: true })) companyId?: number,
+    @Req() req?: Request,
+  ) {
+    return this.languageService.getLanguages(
+      companyId,
+      Number((req as any)?.user?.sub),
+    );
   }
 
   @Post()
-  async createLanguage(@Body() data: CreateLanguageData) {
-    return this.languageService.createLanguage(data);
+  async createLanguage(
+    @Body() data: CreateLanguageData,
+    @Req() req?: Request,
+  ) {
+    return this.languageService.createLanguage(
+      data,
+      Number((req as any)?.user?.sub),
+    );
   }
 
   @Delete(":id")
-  async deleteLanguage(@Param("id", ParseIntPipe) id: number) {
-    return this.languageService.deleteLanguage(id);
+  async deleteLanguage(
+    @Param("id", ParseIntPipe) id: number,
+    @Req() req?: Request,
+  ) {
+    return this.languageService.deleteLanguage(
+      id,
+      Number((req as any)?.user?.sub),
+    );
   }
 
   @Get("translations")
   async getTranslations(
-    @Query("companyId", ParseIntPipe) companyId: number,
+    @Query("companyId", new ParseIntPipe({ optional: true })) companyId: number | undefined,
     @Query("lang") lang: string,
+    @Req() req?: Request,
   ) {
-    return this.languageService.getTranslations(companyId, lang);
+    return this.languageService.getTranslations(
+      companyId,
+      lang,
+      Number((req as any)?.user?.sub),
+    );
   }
 
   @Post("translations")
-  async setTranslations(@Body() data: SetTranslationsData) {
-    return this.languageService.setTranslations(data);
+  async setTranslations(
+    @Body() data: SetTranslationsData,
+    @Req() req?: Request,
+  ) {
+    return this.languageService.setTranslations(
+      data,
+      Number((req as any)?.user?.sub),
+    );
   }
 }

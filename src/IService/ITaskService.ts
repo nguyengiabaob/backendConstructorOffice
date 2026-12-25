@@ -59,9 +59,9 @@ export interface TaskListData {
 }
 
 export interface ITaskService {
-  getTasks(query?: TaskListQuery): Promise<TaskListData>;
-  getTask(id: number): Promise<TaskData>;
+  getTasks(query?: TaskListQuery, actorUserId?: number): Promise<TaskListData>;
+  getTask(id: number, actorUserId?: number): Promise<TaskData>;
   createTask(data: CreateTaskData, accessToken?: string, actorUserId?: number): Promise<TaskData>;
-  updateTask(id: number, data: UpdateTaskData): Promise<TaskData>;
-  deleteTask(id: number): Promise<void>;
+  updateTask(id: number, data: UpdateTaskData, actorUserId?: number): Promise<TaskData>;
+  deleteTask(id: number, actorUserId?: number): Promise<void>;
 }

@@ -3,20 +3,29 @@ import {
   Controller,
   Delete,
   Get,
+  HttpException,
+  HttpStatus,
   Param,
   ParseIntPipe,
   Post,
   Query,
   Req,
+  Res,
   UnauthorizedException,
   UseGuards,
 } from "@nestjs/common";
-import type { Request } from "express";
+import type { Request, Response } from "express";
 import { GuardMiddleware } from "../middlewares/guard.middleware";
 import {
   CreateMcpApiKeyInput,
   McpAuthService,
 } from "../services/MCP/mcp-auth.service";
+import {
+  applyRateLimitHeaders,
+  createRestRateLimitException,
+  getRateLimitConfig,
+  RateLimitService,
+} from "../services/RateLimit/rate-limit.service";
 
 function extractActorUserId(req: Request): number {
   const userId = Number((req as any).user?.sub);
@@ -29,16 +38,70 @@ function extractActorUserId(req: Request): number {
 @Controller("mcp")
 @UseGuards(GuardMiddleware)
 export class McpKeysController {
-  constructor(private readonly mcpAuthService: McpAuthService) {}
+  private readonly rateLimit: RateLimitService;
+
+  constructor(
+    private readonly mcpAuthService: McpAuthService,
+    rateLimit?: RateLimitService,
+  ) {
+    this.rateLimit = rateLimit ?? new RateLimitService();
+  }
+
+  private enforceRateLimit(
+    res: Response | undefined,
+    key: string,
+    limit: number,
+  ): void {
+    const cfg = getRateLimitConfig();
+    const rl = this.rateLimit.checkAndIncrement(key, limit, cfg.windowMs);
+    if (!rl.allowed) {
+      if (res) {
+        throw createRestRateLimitException(
+          res,
+          rl,
+          "RATE_LIMITED",
+          "Too many requests. Please retry shortly.",
+        );
+      }
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.TOO_MANY_REQUESTS,
+          code: "RATE_LIMITED",
+          message: "Too many requests. Please retry shortly.",
+          retryAfterSec: Math.max(1, rl.retryAfterSec),
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    if (res) {
+      applyRateLimitHeaders(res, rl);
+    }
+  }
 
   @Get("keys")
-  listKeys(@Req() req: Request) {
-    return this.mcpAuthService.listKeys(extractActorUserId(req));
+  listKeys(@Req() req: Request, @Res({ passthrough: true }) res?: Response) {
+    const userId = extractActorUserId(req);
+    this.enforceRateLimit(
+      res,
+      `mcp-mgmt:user:${userId}`,
+      getRateLimitConfig().mcpMgmtRateLimit,
+    );
+    return this.mcpAuthService.listKeys(userId);
   }
 
   @Post("keys")
-  createKey(@Req() req: Request, @Body() body: CreateMcpApiKeyInput) {
-    return this.mcpAuthService.createKey(extractActorUserId(req), body ?? {});
+  createKey(
+    @Req() req: Request,
+    @Body() body: CreateMcpApiKeyInput,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    const userId = extractActorUserId(req);
+    this.enforceRateLimit(
+      res,
+      `mcp-keys-create:user:${userId}`,
+      getRateLimitConfig().mcpKeysCreateRateLimit,
+    );
+    return this.mcpAuthService.createKey(userId, body ?? {});
   }
 
   @Delete("keys/:id")
@@ -47,7 +110,17 @@ export class McpKeysController {
   }
 
   @Get("audit")
-  listAudit(@Req() req: Request, @Query("limit") limit?: string) {
-    return this.mcpAuthService.listAuditLogs(extractActorUserId(req), limit);
+  listAudit(
+    @Req() req: Request,
+    @Query("limit") limit?: string,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    const userId = extractActorUserId(req);
+    this.enforceRateLimit(
+      res,
+      `mcp-mgmt:user:${userId}`,
+      getRateLimitConfig().mcpMgmtRateLimit,
+    );
+    return this.mcpAuthService.listAuditLogs(userId, limit);
   }
 }

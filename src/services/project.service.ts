@@ -14,20 +14,89 @@ import {
   IprojectService,
   ProjectData,
   ProjectListData,
+  ProjectUserOption,
+  UpdateProjectPermissionsData,
 } from "../IService/IProjectService";
+import { ResourceAuthzService } from "./Auth/resource-authz.service";
 
 @Injectable()
 export class ProjectServices implements IprojectService {
+  private readonly authz: ResourceAuthzService;
+
   constructor(
     private prisma: PrismaService,
     private jwt: JwtService,
-  ) {}
+    authz?: ResourceAuthzService,
+  ) {
+    this.authz = authz ?? new ResourceAuthzService(prisma);
+  }
+
+  private async validateMemberIds(
+    ids: number[] | undefined,
+    label: string,
+  ): Promise<number[] | undefined> {
+    if (ids === undefined) return undefined;
+    if (!Array.isArray(ids)) {
+      throw new BadRequestException(`${label} must be an array of user IDs`);
+    }
+    const unique = Array.from(new Set(ids));
+    for (const id of unique) {
+      if (!Number.isSafeInteger(id) || id < 1 || id > 2147483647) {
+        throw new BadRequestException(`${label} must contain positive integer user IDs`);
+      }
+    }
+    if (unique.length > 0) {
+      const existing = await this.prisma.user.findMany({
+        where: { id: { in: unique } },
+        select: { id: true },
+      });
+      if (existing.length !== unique.length) {
+        throw new BadRequestException(`One or more ${label} do not exist`);
+      }
+    }
+    return unique;
+  }
+
+  public async listActiveUsers(
+    search = "",
+    actorUserId?: number,
+  ): Promise<{ data: ProjectUserOption[] }> {
+    await this.authz.loadActor(actorUserId);
+    if (typeof search !== "string") {
+      throw new BadRequestException("Search must be a string");
+    }
+    const term = search.trim();
+    const users = await this.prisma.user.findMany({
+      where: {
+        isActive: true,
+        ...(term
+          ? {
+              OR: [
+                { name: { contains: term } },
+                { email: { contains: term } },
+              ],
+            }
+          : {}),
+      },
+      take: 50,
+      orderBy: { id: "asc" },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+      },
+    });
+    return { data: users };
+  }
 
   public async getProjects(
     search = "",
     page = 1,
     pageSize = 10,
+    actorUserId?: number,
   ): Promise<ProjectListData> {
+    const actor = await this.authz.loadActor(actorUserId);
     if (typeof search !== "string") {
       throw new BadRequestException("Search must be a string");
     }
@@ -44,9 +113,10 @@ export class ProjectServices implements IprojectService {
       );
     }
 
+    const accessFilter = await this.authz.getProjectAccessFilter(actor);
     const term = search.trim();
     const where: Prisma.ProjectWhereInput = {
-      isDelete: false,
+      ...accessFilter,
       ...(term
         ? {
             OR: [
@@ -74,6 +144,8 @@ export class ProjectServices implements IprojectService {
           expectedPersonnel: true,
           imageUrl: true,
           description: true,
+          createdBy: true,
+          modifiedBy: true,
           managerIds: true,
           participantIds: true,
         },
@@ -94,10 +166,16 @@ export class ProjectServices implements IprojectService {
     };
   }
 
-  public async getProject(id: number): Promise<ProjectData> {
+  public async getProject(
+    id: number,
+    actorUserId?: number,
+  ): Promise<ProjectData> {
+    const actor = await this.authz.loadActor(actorUserId);
     if (!Number.isSafeInteger(id) || id < 1) {
       throw new BadRequestException("Project ID must be a positive integer");
     }
+
+    await this.authz.assertProjectAccess(actor, id, "read");
 
     const project = await this.prisma.project.findUnique({
       where: { id, isDelete: false },
@@ -112,6 +190,8 @@ export class ProjectServices implements IprojectService {
         expectedPersonnel: true,
         imageUrl: true,
         description: true,
+        createdBy: true,
+        modifiedBy: true,
         managerIds: true,
         participantIds: true,
       },
@@ -228,11 +308,17 @@ export class ProjectServices implements IprojectService {
       }
     }
 
+    const actor = await this.authz.loadActor(createdBy);
+    const managerIds = await this.validateMemberIds(data.managerIds, "managerIds");
+    const participantIds = await this.validateMemberIds(data.participantIds, "participantIds");
+
     try {
       return await this.prisma.project.create({
         data: {
           ...projectData,
-          createdBy,
+          ...(managerIds !== undefined ? { managerIds } : {}),
+          ...(participantIds !== undefined ? { participantIds } : {}),
+          createdBy: actor.userId,
         },
       });
     } catch (error) {
@@ -246,11 +332,19 @@ export class ProjectServices implements IprojectService {
     }
   }
 
-  public async updateProject(id: number, data: CreateProjectData) {
+  public async updateProject(
+    id: number,
+    data: CreateProjectData,
+    actorUserId?: number,
+  ) {
+    const actor = await this.authz.loadActor(actorUserId);
     if (!Number.isSafeInteger(id) || id < 1) {
       throw new BadRequestException("Project ID must be a positive integer");
     }
     const projectData = this.normalizeProjectData(data);
+    await this.authz.assertProjectAccess(actor, id, "manage");
+    const managerIds = await this.validateMemberIds(data.managerIds, "managerIds");
+    const participantIds = await this.validateMemberIds(data.participantIds, "participantIds");
 
     try {
       return await this.prisma.project.update({
@@ -262,6 +356,9 @@ export class ProjectServices implements IprojectService {
           budget: data.budget === undefined ? undefined : projectData.budget,
           expectedPersonnel: data.expectedPersonnel === undefined ? undefined : projectData.expectedPersonnel,
           imageUrl: data.imageUrl === undefined ? undefined : projectData.imageUrl,
+          ...(managerIds !== undefined ? { managerIds } : {}),
+          ...(participantIds !== undefined ? { participantIds } : {}),
+          modifiedBy: actor.userId,
         },
       });
     } catch (error) {
@@ -277,12 +374,83 @@ export class ProjectServices implements IprojectService {
     }
   }
 
-  public async deleteProject(id: string): Promise<void> {
+  public async updateProjectPermissions(
+    id: number,
+    data: UpdateProjectPermissionsData,
+    actorUserId?: number,
+  ): Promise<ProjectData> {
+    const actor = await this.authz.loadActor(actorUserId);
+    if (!Number.isSafeInteger(id) || id < 1) {
+      throw new BadRequestException("Project ID must be a positive integer");
+    }
+    if (
+      !data ||
+      typeof data !== "object" ||
+      (data.managerIds === undefined && data.participantIds === undefined)
+    ) {
+      throw new BadRequestException(
+        "At least one of managerIds or participantIds is required",
+      );
+    }
+    await this.authz.assertProjectAccess(actor, id, "manage");
+    const managerIds = await this.validateMemberIds(
+      data.managerIds,
+      "managerIds",
+    );
+    const participantIds = await this.validateMemberIds(
+      data.participantIds,
+      "participantIds",
+    );
+
+    try {
+      const updated = await this.prisma.project.update({
+        where: { id, isDelete: false },
+        data: {
+          ...(managerIds !== undefined ? { managerIds } : {}),
+          ...(participantIds !== undefined ? { participantIds } : {}),
+          modifiedBy: actor.userId,
+        },
+        select: {
+          id: true,
+          name: true,
+          projectCode: true,
+          location: true,
+          status: true,
+          progress: true,
+          budget: true,
+          expectedPersonnel: true,
+          imageUrl: true,
+          description: true,
+          createdBy: true,
+          modifiedBy: true,
+          managerIds: true,
+          participantIds: true,
+        },
+      });
+      return {
+        ...updated,
+        budget: updated.budget.toNumber(),
+        imageUrl: updated.imageUrl ?? undefined,
+      };
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === "P2025"
+      ) {
+        throw new NotFoundException("Project not found");
+      }
+      throw error;
+    }
+  }
+
+  public async deleteProject(id: string, actorUserId?: number): Promise<void> {
+    const actor = await this.authz.loadActor(actorUserId);
     const projectId = Number(id);
     if (typeof id !== "string" || !/^\d+$/.test(id) ||
         !Number.isSafeInteger(projectId) || projectId < 1) {
       throw new BadRequestException("Project ID must be a positive integer");
     }
+    await this.authz.assertProjectAccess(actor, projectId, "manage");
 
     try {
       await this.prisma.project.update({

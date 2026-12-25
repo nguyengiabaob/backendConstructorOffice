@@ -73,14 +73,23 @@ export class GuardMiddleware implements CanActivate, NestMiddleware {
     }
 
     if (typeof decoded.sid === "string" && decoded.sid.length > 0) {
-      const session = await this.prisma.session.findUnique({
-        where: { id: decoded.sid },
-        select: {
-          userId: true,
-          expiredAt: true,
-          user: { select: { isActive: true } },
-        },
-      });
+      let session: {
+        userId: number;
+        expiredAt: Date;
+        user: { isActive: boolean | null } | null;
+      } | null;
+      try {
+        session = await this.prisma.session.findUnique({
+          where: { id: decoded.sid },
+          select: {
+            userId: true,
+            expiredAt: true,
+            user: { select: { isActive: true } },
+          },
+        });
+      } catch {
+        throw new UnauthorizedException("Invalid or expired access token");
+      }
       if (
         !session ||
         session.userId !== userId ||

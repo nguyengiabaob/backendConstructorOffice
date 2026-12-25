@@ -167,14 +167,23 @@ export class McpAuthService {
         ? payload.sid
         : null;
     if (sid) {
-      const session = await this.prisma.session.findUnique({
-        where: { id: sid },
-        select: {
-          userId: true,
-          expiredAt: true,
-          user: { select: { isActive: true } },
-        },
-      });
+      let session: {
+        userId: number;
+        expiredAt: Date;
+        user: { isActive: boolean | null } | null;
+      } | null;
+      try {
+        session = await this.prisma.session.findUnique({
+          where: { id: sid },
+          select: {
+            userId: true,
+            expiredAt: true,
+            user: { select: { isActive: true } },
+          },
+        });
+      } catch {
+        return null;
+      }
       if (
         !session ||
         session.userId !== userId ||

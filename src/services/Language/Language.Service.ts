@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from "@nestjs/common";
@@ -10,10 +11,18 @@ import {
   LanguageData,
   SetTranslationsData,
 } from "../../IService/ILanguageService";
+import { ResourceAuthzService } from "../Auth/resource-authz.service";
 
 @Injectable()
 export class LanguageService implements ILanguageService {
-  constructor(private prisma: PrismaService) {}
+  private readonly authz: ResourceAuthzService;
+
+  constructor(
+    private prisma: PrismaService,
+    authz?: ResourceAuthzService,
+  ) {
+    this.authz = authz ?? new ResourceAuthzService(prisma);
+  }
 
   private id(value: number): number {
     if (!Number.isSafeInteger(value) || value < 1) {
@@ -34,16 +43,30 @@ export class LanguageService implements ILanguageService {
     };
   }
 
-  async getLanguages(companyId: number): Promise<LanguageData[]> {
+  async getLanguages(
+    companyId?: number,
+    actorUserId?: number,
+  ): Promise<LanguageData[]> {
+    await this.authz.loadActor(actorUserId);
+    const resolvedCompanyId = this.authz.resolveCompanyId(
+      companyId !== undefined ? this.id(companyId) : undefined,
+    );
     const list = await (this.prisma as any).language.findMany({
-      where: { companyId: this.id(companyId) },
+      where: { companyId: resolvedCompanyId },
       orderBy: [{ isDefault: "desc" }, { id: "asc" }],
     });
     return list.map((item: any) => this.toLanguageData(item));
   }
 
-  async createLanguage(data: CreateLanguageData): Promise<LanguageData> {
-    const companyId = this.id(data?.companyId);
+  async createLanguage(
+    data: CreateLanguageData,
+    actorUserId?: number,
+  ): Promise<LanguageData> {
+    const actor = await this.authz.loadActor(actorUserId);
+    this.authz.assertAdmin(actor);
+    const companyId = this.authz.resolveCompanyId(
+      data?.companyId !== undefined ? this.id(data.companyId) : undefined,
+    );
     const code = data?.code?.trim().toLowerCase();
     const name = data?.name?.trim();
     if (!code || code.length > 10) throw new BadRequestException("Code must contain 1 to 10 characters");
@@ -62,17 +85,31 @@ export class LanguageService implements ILanguageService {
     });
   }
 
-  async deleteLanguage(id: number): Promise<void> {
+  async deleteLanguage(id: number, actorUserId?: number): Promise<void> {
+    const actor = await this.authz.loadActor(actorUserId);
+    this.authz.assertAdmin(actor);
+    const serverCompanyId = this.authz.resolveCompanyId();
     const target = await (this.prisma as any).language.findUnique({ where: { id: this.id(id) } });
     if (!target) throw new NotFoundException("Language not found");
+    if (target.companyId !== serverCompanyId) {
+      throw new ForbiddenException("Access to this company is forbidden");
+    }
     await (this.prisma as any).language.delete({ where: { id: target.id } });
   }
 
-  async getTranslations(companyId: number, lang: string): Promise<Record<string, string>> {
+  async getTranslations(
+    companyId: number | undefined,
+    lang: string,
+    actorUserId?: number,
+  ): Promise<Record<string, string>> {
+    await this.authz.loadActor(actorUserId);
+    const resolvedCompanyId = this.authz.resolveCompanyId(
+      companyId !== undefined ? this.id(companyId) : undefined,
+    );
     const code = lang?.trim().toLowerCase();
     if (!code) throw new BadRequestException("Language code is required");
     const list = await (this.prisma as any).translation.findMany({
-      where: { companyId: this.id(companyId), lang: code },
+      where: { companyId: resolvedCompanyId, lang: code },
     });
     return list.reduce((acc: Record<string, string>, item: any) => {
       acc[item.key] = item.value;
@@ -80,8 +117,15 @@ export class LanguageService implements ILanguageService {
     }, {});
   }
 
-  async setTranslations(data: SetTranslationsData): Promise<{ count: number }> {
-    const companyId = this.id(data?.companyId);
+  async setTranslations(
+    data: SetTranslationsData,
+    actorUserId?: number,
+  ): Promise<{ count: number }> {
+    const actor = await this.authz.loadActor(actorUserId);
+    this.authz.assertAdmin(actor);
+    const companyId = this.authz.resolveCompanyId(
+      data?.companyId !== undefined ? this.id(data.companyId) : undefined,
+    );
     const lang = data?.lang?.trim().toLowerCase();
     if (!lang) throw new BadRequestException("Language code is required");
     if (!data?.translations || typeof data.translations !== "object") {

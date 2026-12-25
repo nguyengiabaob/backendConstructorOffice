@@ -8,15 +8,7 @@ import { JwtService } from "@nestjs/jwt";
 import { File, Prisma } from "@prisma/client";
 import { randomUUID } from "node:crypto";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  join,
-  normalize as normalizePath,
-  relative,
-  sep,
-} from "node:path";
+import { resolve } from "node:path";
 import { PrismaService } from "../../../shared/Database/prisma.service";
 import { getAccessTokenSecret } from "../../config/secrets";
 import {
@@ -31,15 +23,29 @@ import {
   UpdateFileData,
   UploadedFileData,
 } from "../../IService/IFileService";
+import { ResourceAuthzService } from "../Auth/resource-authz.service";
+import {
+  assertValidSegmentName,
+  buildSafeStoredFileName,
+  parseRelativeFolderInput,
+  parseUploadRelativePath,
+  resolveSafeInsideUploads,
+  resolveStoredUploadPath,
+} from "./upload-path.util";
 
-const UPLOAD_DIR = join(process.cwd(), "uploads");
+const UPLOAD_DIR = resolve(process.cwd(), "uploads");
 
 @Injectable()
 export class FileService implements IFileService {
+  private readonly authz: ResourceAuthzService;
+
   constructor(
     private prisma: PrismaService,
     private jwt: JwtService,
-  ) {}
+    authz?: ResourceAuthzService,
+  ) {
+    this.authz = authz ?? new ResourceAuthzService(prisma);
+  }
 
   private id(value: number): number {
     if (!Number.isSafeInteger(value) || value < 1 || value > 2147483647) {
@@ -158,33 +164,16 @@ export class FileService implements IFileService {
     };
   }
 
-  private folderDir(folder?: string, required = false): string {
-    const name = folder?.trim();
-    if (!name) {
-      if (required) throw new BadRequestException("Folder name is required");
-      return UPLOAD_DIR;
+  private folderSegments(folder?: string, required = false): string[] {
+    const segments = parseRelativeFolderInput(folder);
+    if (segments.length === 0 && required) {
+      throw new BadRequestException("Folder name is required");
     }
-    const normalized = normalizePath(name).replace(/\\/g, "/");
-    if (
-      normalized === "." ||
-      normalized === ".." ||
-      normalized.startsWith("../") ||
-      isAbsolute(normalized) ||
-      normalized
-        .split("/")
-        .some((s) => !s || s === "." || s === ".." || /[<>:"|?*\0]/.test(s))
-    ) {
-      throw new BadRequestException("Invalid folder path");
-    }
-    const dir = join(UPLOAD_DIR, normalized);
-    if (!dir.startsWith(UPLOAD_DIR + sep))
-      throw new BadRequestException("Invalid folder path");
-    return dir;
+    return segments;
   }
 
-  private folderPublicPath(dir: string): string {
-    const rel = relative(UPLOAD_DIR, dir).split(sep).filter(Boolean).join("/");
-    return rel ? `/uploads/${rel}` : "/uploads";
+  private folderPublicPath(segments: string[]): string {
+    return segments.length > 0 ? `/uploads/${segments.join("/")}` : "/uploads";
   }
 
   private async findFolder(idOrName: number | string, db: any = this.prisma) {
@@ -200,7 +189,11 @@ export class FileService implements IFileService {
     return folder;
   }
 
-  async getFiles(query: FileListQuery = {}): Promise<FileListData> {
+  async getFiles(
+    query: FileListQuery = {},
+    actorUserId?: number,
+  ): Promise<FileListData> {
+    const actor = await this.authz.loadActor(actorUserId);
     const { page = 1, pageSize = 10 } = query;
     if (
       !Number.isSafeInteger(page) ||
@@ -212,14 +205,56 @@ export class FileService implements IFileService {
     ) {
       throw new BadRequestException("Invalid pagination");
     }
-    if (query.projectId != null) this.id(query.projectId);
-    if (query.taskId != null) this.id(query.taskId);
-    if (query.folderId != null) this.id(query.folderId);
+    if (query.projectId != null) {
+      await this.authz.assertProjectAccess(actor, this.id(query.projectId), "read");
+    }
+    if (query.taskId != null) {
+      await this.authz.assertTaskAccess(actor, this.id(query.taskId), "read");
+    }
+    if (query.folderId != null) {
+      await this.authz.assertFolderAccess(actor, this.id(query.folderId), "read");
+    }
     if (query.uploadedBy != null) this.id(query.uploadedBy);
     if (query.search !== undefined && typeof query.search !== "string") {
       throw new BadRequestException("Search must be a string");
     }
+
+    const andFilters: Prisma.FileWhereInput[] = [];
+    if (
+      actor.role !== "ADMIN" &&
+      query.projectId == null &&
+      query.taskId == null &&
+      query.folderId == null
+    ) {
+      const allowed = await this.authz.getAccessibleProjectIds(actor);
+      if (allowed !== "ALL") {
+        andFilters.push({
+          OR: [
+            ...(allowed.length > 0
+              ? [
+                  { projectId: { in: allowed } },
+                  {
+                    projectId: null,
+                    task: { projectId: { in: allowed }, project: { isDelete: false } },
+                  },
+                ]
+              : []),
+            { projectId: null, taskId: null, uploadedBy: actor.userId },
+          ],
+        });
+      }
+    }
+
     const search = query.search?.trim() ?? "";
+    if (search) {
+      andFilters.push({
+        OR: [
+          { fileName: { contains: search } },
+          { originalName: { contains: search } },
+        ],
+      });
+    }
+
     const where: Prisma.FileWhereInput = {
       ...(query.projectId != null
         ? { projectId: query.projectId, project: { isDelete: false } }
@@ -228,14 +263,7 @@ export class FileService implements IFileService {
       ...(query.folderId != null ? { folderId: query.folderId } : {}),
       ...(query.uploadedBy != null ? { uploadedBy: query.uploadedBy } : {}),
       ...(query.mimeType ? { mimeType: query.mimeType } : {}),
-      ...(search
-        ? {
-            OR: [
-              { fileName: { contains: search } },
-              { originalName: { contains: search } },
-            ],
-          }
-        : {}),
+      ...(andFilters.length > 0 ? { AND: andFilters } : {}),
     };
     const [files, total] = await Promise.all([
       this.prisma.file.findMany({
@@ -255,9 +283,12 @@ export class FileService implements IFileService {
     };
   }
 
-  async getFile(id: number): Promise<FileData> {
+  async getFile(id: number, actorUserId?: number): Promise<FileData> {
+    const actor = await this.authz.loadActor(actorUserId);
+    const fileId = this.id(id);
+    await this.authz.assertFileAccess(actor, fileId, "read");
     const file = await this.prisma.file.findFirst({
-      where: { id: this.id(id) },
+      where: { id: fileId },
     });
     if (!file) throw new NotFoundException("File not found");
     return this.toData(file);
@@ -270,15 +301,20 @@ export class FileService implements IFileService {
   ): Promise<FolderData> {
     const data: CreateFolderData =
       typeof input === "string" ? { name: input } : input;
-    if (!data?.name?.trim() || data.name.trim().length > 191) {
-      throw new BadRequestException(
-        "Folder name must contain 1 to 191 characters",
-      );
-    }
-    const folderName = data.name.trim().replace(/[<>:"|?*\0/\\]/g, "_");
+    const folderName = assertValidSegmentName(data?.name, "Folder name");
     const createdBy = this.resolveActorUserId(accessToken, actorUserId);
+    const actor = await this.authz.loadActor(createdBy);
 
     return (this.prisma as any).$transaction(async (db: any) => {
+      if (data.parentId != null) {
+        await this.authz.assertFolderAccess(
+          actor,
+          this.id(data.parentId),
+          "write",
+          db,
+        );
+      }
+
       const parent =
         data.parentId != null
           ? await db.folder.findFirst({
@@ -288,70 +324,104 @@ export class FileService implements IFileService {
       if (data.parentId != null && !parent)
         throw new NotFoundException("Parent folder not found");
 
-      let projectId =
+      let parentSegments: string[] | null = null;
+      if (parent) {
+        parentSegments = parseUploadRelativePath(
+          parent.path,
+          "Parent folder path",
+        );
+        resolveSafeInsideUploads(UPLOAD_DIR, parentSegments, {
+          allowRoot: false,
+        });
+      }
+
+      const projectId =
         data.projectId != null
           ? this.id(data.projectId)
           : (parent?.projectId ?? null);
-      let taskId =
+      const taskId =
         data.taskId != null ? this.id(data.taskId) : (parent?.taskId ?? null);
 
       if (projectId != null) {
-        projectId =
-          (
-            await db.project.findUnique({
-              where: { id: projectId, isDelete: false },
-              select: { id: true },
-            })
-          )?.id ?? null;
+        await this.authz.assertProjectAccess(actor, projectId, "write", db);
       }
       if (taskId != null) {
-        taskId =
-          (
-            await db.task.findUnique({
-              where: { id: taskId },
-              select: { id: true },
-            })
-          )?.id ?? null;
+        await this.authz.assertTaskAccess(actor, taskId, "write", db);
       }
 
-      const relPath = parent
-        ? join(parent.path.replace(/^\/uploads\/?/, ""), folderName).replace(
-            /\\/g,
-            "/",
-          )
+      const segments = parentSegments
+        ? [...parentSegments, folderName]
         : taskId != null
-          ? join("tasks", String(taskId), folderName).replace(/\\/g, "/")
+          ? ["tasks", String(taskId), folderName]
           : projectId != null
-            ? join("projects", String(projectId), folderName).replace(
-                /\\/g,
-                "/",
-              )
-            : folderName;
+            ? ["projects", String(projectId), folderName]
+            : [folderName];
 
-      const fullDir = join(UPLOAD_DIR, relPath);
+      const fullDir = resolveSafeInsideUploads(UPLOAD_DIR, segments, {
+        allowRoot: false,
+      });
+      const publicPath = this.folderPublicPath(segments);
       await mkdir(fullDir, { recursive: true });
 
       const created = await db.folder.create({
         data: {
           name: folderName,
-          path: `/uploads/${relPath}`,
+          path: publicPath,
           parentId: parent?.id ?? null,
           projectId,
           taskId,
-          createdBy,
+          createdBy: actor.userId,
         },
       });
       return this.toFolderData(created);
     });
   }
 
-  async getFolders(query: FolderListQuery = {}): Promise<FolderData[]> {
+  async getFolders(
+    query: FolderListQuery = {},
+    actorUserId?: number,
+  ): Promise<FolderData[]> {
+    const actor = await this.authz.loadActor(actorUserId);
+    if (query.projectId != null) {
+      await this.authz.assertProjectAccess(actor, this.id(query.projectId), "read");
+    }
+    if (query.taskId != null) {
+      await this.authz.assertTaskAccess(actor, this.id(query.taskId), "read");
+    }
+    if (query.parentId != null) {
+      await this.authz.assertFolderAccess(actor, this.id(query.parentId), "read");
+    }
+
     const where: any = {
       isDeleted: false,
       ...(query.projectId != null ? { projectId: query.projectId } : {}),
       ...(query.taskId != null ? { taskId: query.taskId } : {}),
       ...(query.parentId !== undefined ? { parentId: query.parentId } : {}),
     };
+
+    if (
+      actor.role !== "ADMIN" &&
+      query.projectId == null &&
+      query.taskId == null &&
+      query.parentId == null
+    ) {
+      const allowed = await this.authz.getAccessibleProjectIds(actor);
+      if (allowed !== "ALL") {
+        where.OR = [
+          ...(allowed.length > 0
+            ? [
+                { projectId: { in: allowed } },
+                {
+                  projectId: null,
+                  task: { projectId: { in: allowed }, project: { isDelete: false } },
+                },
+              ]
+            : []),
+          { projectId: null, taskId: null, createdBy: actor.userId },
+        ];
+      }
+    }
+
     const folders = await (this.prisma as any).folder.findMany({
       where,
       orderBy: { id: "desc" },
@@ -362,35 +432,40 @@ export class FileService implements IFileService {
   async updateFolder(
     idOrOldName: number | string,
     newName: string,
+    actorUserId?: number,
   ): Promise<FolderData> {
-    const name = newName?.trim();
-    if (!name || name.length > 191)
-      throw new BadRequestException(
-        "Folder name must contain 1 to 191 characters",
-      );
-    const sanitized = name.replace(/[<>:"|?*\0/\\]/g, "_");
+    const actor = await this.authz.loadActor(actorUserId);
+    const sanitized = assertValidSegmentName(newName, "Folder name");
 
     const folder = await this.findFolder(idOrOldName);
-    const oldRel = folder.path.replace(/^\/uploads\/?/, "");
-    const parentRel = dirname(oldRel);
-    const newRel =
-      parentRel && parentRel !== "."
-        ? join(parentRel, sanitized).replace(/\\/g, "/")
-        : sanitized;
+    await this.authz.assertFolderAccess(actor, folder.id, "write");
+    const oldSegments = parseUploadRelativePath(folder.path, "Folder path");
+    const oldDir = resolveSafeInsideUploads(UPLOAD_DIR, oldSegments, {
+      allowRoot: false,
+    });
 
-    const oldDir = join(UPLOAD_DIR, oldRel);
-    const newDir = join(UPLOAD_DIR, newRel);
+    const newSegments = [...oldSegments.slice(0, -1), sanitized];
+    const newDir = resolveSafeInsideUploads(UPLOAD_DIR, newSegments, {
+      allowRoot: false,
+    });
+    const newPublicPath = this.folderPublicPath(newSegments);
     if (oldDir !== newDir) await rename(oldDir, newDir).catch(() => {});
 
     const updated = await (this.prisma as any).folder.update({
       where: { id: folder.id },
-      data: { name: sanitized, path: `/uploads/${newRel}` },
+      data: { name: sanitized, path: newPublicPath },
     });
     return this.toFolderData(updated);
   }
 
-  async deleteFolder(input: number | string): Promise<void> {
+  async deleteFolder(
+    input: number | string,
+    actorUserId?: number,
+  ): Promise<void> {
+    const actor = await this.authz.loadActor(actorUserId);
     const folder = await this.findFolder(input);
+    await this.authz.assertFolderAccess(actor, folder.id, "write");
+    resolveStoredUploadPath(UPLOAD_DIR, folder.path, "Folder path");
     await (this.prisma as any).folder.update({
       where: { id: folder.id },
       data: { isDeleted: true },
@@ -410,63 +485,62 @@ export class FileService implements IFileService {
       values.fileName ?? file?.originalname?.trim().slice(0, 191);
     if (!fileName) throw new BadRequestException("File name is required");
     const uploadedBy = this.resolveActorUserId(accessToken, actorUserId);
+    const actor = await this.authz.loadActor(uploadedBy);
     const projectId = data.projectId != null ? this.id(data.projectId) : null;
-    const baseDir = this.folderDir(data.folder);
+    let targetSegments = this.folderSegments(data.folder);
+    resolveSafeInsideUploads(UPLOAD_DIR, targetSegments, { allowRoot: true });
     const storedName = file
-      ? `${randomUUID()}-${
-          basename(file.originalname || "file")
-            .replace(/[^a-zA-Z0-9._-]/g, "_")
-            .slice(0, 100) || "file"
-        }`
+      ? buildSafeStoredFileName(file.originalname)
       : undefined;
 
-    let targetDir = baseDir;
+    let writtenFilePath: string | undefined;
 
     try {
       return await (this.prisma as any).$transaction(async (db: any) => {
-        if (!(await db.user.findUnique({ where: { id: uploadedBy } }))) {
-          throw new UnauthorizedException("Uploader not found");
-        }
-
-        let savedProjectId =
-          projectId != null
-            ? ((
-                await db.project.findUnique({
-                  where: { id: projectId, isDelete: false },
-                  select: { id: true },
-                })
-              )?.id ?? null)
-            : null;
-        let savedTaskId =
-          values.taskId != null
-            ? ((
-                await db.task.findUnique({
-                  where: { id: values.taskId },
-                  select: { id: true },
-                })
-              )?.id ?? null)
-            : null;
+        let savedProjectId: number | null = projectId;
+        let savedTaskId: number | null = values.taskId ?? null;
         let savedFolderId: number | null = null;
 
+        if (savedProjectId != null) {
+          await this.authz.assertProjectAccess(actor, savedProjectId, "write", db);
+        }
+        if (savedTaskId != null) {
+          await this.authz.assertTaskAccess(actor, savedTaskId, "write", db);
+        }
+
         if (values.folderId != null) {
+          await this.authz.assertFolderAccess(actor, values.folderId, "write", db);
           const folder = await db.folder.findFirst({
             where: { id: values.folderId, isDeleted: false },
           });
-          if (folder) {
-            savedFolderId = folder.id;
-            if (!data.folder)
-              targetDir = join(
-                UPLOAD_DIR,
-                folder.path.replace(/^\/uploads\/?/, ""),
-              );
-            savedProjectId ??= folder.projectId;
-            savedTaskId ??= folder.taskId;
-          }
+          if (!folder) throw new NotFoundException("Folder not found");
+          const folderSegments = parseUploadRelativePath(
+            folder.path,
+            "Folder path",
+          );
+          resolveSafeInsideUploads(UPLOAD_DIR, folderSegments, {
+            allowRoot: false,
+          });
+          savedFolderId = folder.id;
+          if (!data.folder) targetSegments = folderSegments;
+          savedProjectId ??= folder.projectId;
+          savedTaskId ??= folder.taskId;
         }
 
         if (file && storedName) {
+          const targetDir = resolveSafeInsideUploads(
+            UPLOAD_DIR,
+            targetSegments,
+            { allowRoot: true },
+          );
+          const filePath = resolveSafeInsideUploads(
+            UPLOAD_DIR,
+            [...targetSegments, storedName],
+            { allowRoot: false },
+          );
           await mkdir(targetDir, { recursive: true });
-          await writeFile(join(targetDir, storedName), file.buffer);
+          await writeFile(filePath, file.buffer);
+          writtenFilePath = filePath;
         }
 
         return this.toData(
@@ -479,42 +553,63 @@ export class FileService implements IFileService {
               mimeType: values.mimeType ?? file?.mimetype,
               size: values.size ?? file?.size,
               url: storedName
-                ? `${this.folderPublicPath(targetDir)}/${storedName}`
+                ? `${this.folderPublicPath(targetSegments)}/${storedName}`
                 : values.url,
               key: randomUUID(),
               projectId: savedProjectId,
               taskId: savedTaskId,
               folderId: savedFolderId,
-              uploadedBy,
+              uploadedBy: actor.userId,
             },
           }),
         );
       });
     } catch (error) {
-      if (storedName) await unlink(join(targetDir, storedName)).catch(() => {});
+      if (writtenFilePath) await unlink(writtenFilePath).catch(() => {});
       throw error;
     }
   }
 
-  async updateFile(id: number, data: UpdateFileData): Promise<FileData> {
-    this.id(id);
+  async updateFile(
+    id: number,
+    data: UpdateFileData,
+    actorUserId?: number,
+  ): Promise<FileData> {
+    const actor = await this.authz.loadActor(actorUserId);
+    const fileId = this.id(id);
     const values = this.normalize(data);
     return this.prisma.$transaction(async (db) => {
-      const file = await db.file.findFirst({ where: { id } });
+      await this.authz.assertFileAccess(actor, fileId, "write", db);
+      const file = await db.file.findFirst({ where: { id: fileId } });
       if (!file) throw new NotFoundException("File not found");
-      if (values.taskId != null && file.projectId != null) {
-        const task = await db.task.findUnique({ where: { id: values.taskId } });
-        if (!task || task.projectId !== file.projectId) {
-          throw new BadRequestException("Task must belong to same project");
+      if (values.taskId != null) {
+        await this.authz.assertTaskAccess(actor, values.taskId, "write", db);
+        if (file.projectId != null) {
+          const task = await db.task.findUnique({ where: { id: values.taskId } });
+          if (!task || task.projectId !== file.projectId) {
+            throw new BadRequestException("Task must belong to same project");
+          }
         }
       }
-      return this.toData(await db.file.update({ where: { id }, data: values }));
+      if (values.folderId != null) {
+        await this.authz.assertFolderAccess(actor, values.folderId, "write", db);
+      }
+      return this.toData(
+        await db.file.update({ where: { id: fileId }, data: values }),
+      );
     });
   }
 
-  async deleteFile(id: number): Promise<void> {
-    await this.getFile(id);
-    await this.prisma.file.delete({ where: { id } }).catch((error) => {
+  async deleteFile(id: number, actorUserId?: number): Promise<void> {
+    const actor = await this.authz.loadActor(actorUserId);
+    const fileId = this.id(id);
+    await this.authz.assertFileAccess(actor, fileId, "write");
+    const file = await this.prisma.file.findFirst({ where: { id: fileId } });
+    if (!file) throw new NotFoundException("File not found");
+    if (file.url && !/^https?:\/\//i.test(file.url)) {
+      resolveStoredUploadPath(UPLOAD_DIR, file.url, "File path");
+    }
+    await this.prisma.file.delete({ where: { id: fileId } }).catch((error) => {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
         error.code === "P2025"

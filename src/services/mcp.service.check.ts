@@ -196,9 +196,16 @@ function createInMemoryPrisma() {
           .slice(0, take),
     },
     user: {
-      findMany: async (args: { select?: Record<string, unknown> }) => {
+      findMany: async (args: {
+        where?: { isActive?: boolean };
+        select?: Record<string, unknown>;
+      }) => {
         lastUserSelect = args.select;
-        return Array.from(users.values());
+        return Array.from(users.values()).filter((u) =>
+          args.where?.isActive !== undefined
+            ? u.isActive === args.where.isActive
+            : true,
+        );
       },
       findUnique: async ({ where }: { where: { id: number } }) =>
         users.get(where.id) ?? null,
@@ -532,13 +539,25 @@ async function checkLiveStreamableHttpAndScopeEnforcement() {
   } as unknown as IFileService;
 
   const languageService = {
-    getLanguages: async () => [{ id: 1, code: "vi", name: "Vietnamese" }],
+    getLanguages: async (companyId?: number, actorUserId?: number) => {
+      serviceCalls.push({ name: "getLanguages", args: [companyId, actorUserId] });
+      if (companyId !== undefined && companyId !== 1) {
+        throw new ForbiddenException("Access to this company is forbidden");
+      }
+      return [{ id: 1, code: "vi", name: "Vietnamese" }];
+    },
     createLanguage: async () => ({}) as any,
     deleteLanguage: async () => undefined,
-    getTranslations: async () => ({ hello: "Xin chao" }),
-    setTranslations: async (...args: unknown[]) => {
-      serviceCalls.push({ name: "setTranslations", args });
-      return { count: 1 };
+    getTranslations: async (companyId?: number, lang?: string, actorUserId?: number) => {
+      serviceCalls.push({ name: "getTranslations", args: [companyId, lang, actorUserId] });
+      if (companyId !== undefined && companyId !== 1) {
+        throw new ForbiddenException("Access to this company is forbidden");
+      }
+      return { hello: "Xin chao" };
+    },
+    setTranslations: async (data: any, actorUserId?: number) => {
+      serviceCalls.push({ name: "setTranslations", args: [data, actorUserId] });
+      throw new ForbiddenException("Admin role required");
     },
   } as unknown as ILanguageService;
 
@@ -809,20 +828,77 @@ async function checkLiveStreamableHttpAndScopeEnforcement() {
     assert.equal(auditLogs[auditLogs.length - 1]?.status, "SUCCESS");
     assert.equal(auditLogs[auditLogs.length - 1]?.apiKeyId, writeKey.key.id);
 
-    // 8. search_users selects only safe fields (id, name, email)
+    // 8. search_users selects only safe fields (id, name, email) and excludes inactive/pending users
     const usersResp = await mcpPost(readKey.rawToken, {
       jsonrpc: "2.0",
       id: 6,
       method: "tools/call",
-      params: { name: "search_users", arguments: { limit: 5 } },
+      params: { name: "search_users", arguments: { limit: 10 } },
     });
     assert.equal(usersResp.status, 200);
     assert.deepEqual(getLastUserSelect(), { id: true, name: true, email: true });
+    const returnedUsers = JSON.parse(usersResp.json.result.content[0].text);
+    assert.deepEqual(
+      returnedUsers.map((u: any) => u.id),
+      [7, 9],
+    );
 
-    // 9. Audit list endpoint logic respects limit clamping
+    // 8b. [H-03] ForbiddenException from service logs status DENIED in audit logs
+    const deniedLangResp = await mcpPost(writeKey.rawToken, {
+      jsonrpc: "2.0",
+      id: 61,
+      method: "tools/call",
+      params: { name: "get_languages", arguments: { companyId: 2 } },
+    });
+    assert.equal(deniedLangResp.status, 200);
+    assert.equal(deniedLangResp.json?.result?.isError, true);
+    assert.equal(auditLogs[auditLogs.length - 1]?.status, "DENIED");
+
+    const deniedTransResp = await mcpPost(writeKey.rawToken, {
+      jsonrpc: "2.0",
+      id: 62,
+      method: "tools/call",
+      params: {
+        name: "set_translations",
+        arguments: { lang: "vi", translations: { a: "b" } },
+      },
+    });
+    assert.equal(deniedTransResp.status, 200);
+    assert.equal(deniedTransResp.json?.result?.isError, true);
+    assert.equal(auditLogs[auditLogs.length - 1]?.status, "DENIED");
+
+    // 9. create_folder rejects traversal, reserved, and >180 UTF-8 byte names at MCP boundary and accepts Vietnamese names
+    const callsBeforeBadFolder = serviceCalls.length;
+    for (const badName of ["..", ".", ".. ", "foo.", "CON", "NUL.txt", "a/b", "ề".repeat(70)]) {
+      const badFolderResp = await mcpPost(writeKey.rawToken, {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "create_folder", arguments: { name: badName } },
+      });
+      assert.equal(badFolderResp.status, 200);
+      assert.equal(
+        badFolderResp.json?.result?.isError || Boolean(badFolderResp.json?.error),
+        true,
+        `MCP create_folder should reject ${JSON.stringify(badName)}`,
+      );
+    }
+    assert.equal(serviceCalls.length, callsBeforeBadFolder);
+
+    const okFolderResp = await mcpPost(writeKey.rawToken, {
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: { name: "create_folder", arguments: { name: "Hồ sơ nghiệm thu 2026" } },
+    });
+    assert.equal(okFolderResp.status, 200);
+    assert.equal(Boolean(okFolderResp.json?.result?.isError), false);
+    assert.equal(serviceCalls[serviceCalls.length - 1]?.name, "createFolder");
+
+    // 10. Audit list endpoint logic respects limit clamping
     const auditResult = await authService.listAuditLogs(7, 2);
     assert.equal(auditResult.items.length, 2);
-    assert.equal(auditResult.items[0].toolName, "search_users");
+    assert.equal(auditResult.items[0].toolName, "create_folder");
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

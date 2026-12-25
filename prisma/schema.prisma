@@ -17,6 +17,7 @@ model User {
   createdAt         DateTime  @default(now())
   verificationToken String?
   isActive          Boolean?
+  role              String    @default("USER") @db.VarChar(20)
   setupTokenExpires BigInt?
   sessions          Session[]
   createdProjects   Project[] @relation("ProjectCreatedBy")
@@ -40,7 +41,7 @@ model Session {
   ip           String?
   createdAt    DateTime @default(now())
   expiredAt    DateTime
-  user         User     @relation(fields: [userId], references: [id])
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 model Project {

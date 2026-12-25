@@ -17,6 +17,7 @@ const startServer = async () => {
     app.use(express.urlencoded({ limit: "15mb", extended: true }));
     app.useStaticAssets(join(process.cwd(), "uploads"), { prefix: "/uploads/" });
     // Start the server
+    app.getHttpAdapter().getInstance().set("trust proxy", 1);
     app.setGlobalPrefix("api");
 
     app.enableCors({
@@ -31,7 +32,13 @@ const startServer = async () => {
         "Origin",
         "X-Requested-With",
       ],
-      exposedHeaders: ["Mcp-Session-Id"],
+      exposedHeaders: [
+        "Mcp-Session-Id",
+        "Retry-After",
+        "X-RateLimit-Limit",
+        "X-RateLimit-Remaining",
+        "X-RateLimit-Reset",
+      ],
       credentials: true,
     });
     const config = new DocumentBuilder()
