@@ -25,7 +25,7 @@ export interface ProjectUserOption {
   id: number;
   name: string;
   email: string;
-  role: string;
+  role?: string;
 }
 
 export interface UpdateProjectPermissionsData {

@@ -15,6 +15,7 @@ import {
   CreateFileData,
   CreateFolderData,
   FileData,
+  FileDownloadTarget,
   FileListData,
   FileListQuery,
   FolderData,
@@ -24,6 +25,16 @@ import {
   UploadedFileData,
 } from "../../IService/IFileService";
 import { ResourceAuthzService } from "../Auth/resource-authz.service";
+import {
+  hasControlChars,
+  parseExternalHttpUrl,
+  resolveFileDownloadTarget,
+} from "./file-delivery.util";
+import {
+  CadPreviewService,
+  getCadExtension,
+  isCadExtension,
+} from "./cad-preview.service";
 import {
   assertValidSegmentName,
   buildSafeStoredFileName,
@@ -38,13 +49,16 @@ const UPLOAD_DIR = resolve(process.cwd(), "uploads");
 @Injectable()
 export class FileService implements IFileService {
   private readonly authz: ResourceAuthzService;
+  private readonly cadPreview: CadPreviewService;
 
   constructor(
     private prisma: PrismaService,
     private jwt: JwtService,
     authz?: ResourceAuthzService,
+    cadPreview?: CadPreviewService,
   ) {
     this.authz = authz ?? new ResourceAuthzService(prisma);
+    this.cadPreview = cadPreview ?? new CadPreviewService();
   }
 
   private id(value: number): number {
@@ -80,10 +94,24 @@ export class FileService implements IFileService {
     return this.authUserId(accessToken);
   }
 
-  private toData(file: File & { folderId?: number | null }): FileData {
+  private toData(
+    file: File & {
+      folderId?: number | null;
+      previewUrl?: string | null;
+      previewMimeType?: string | null;
+      previewMetaJson?: unknown;
+      conversionStatus?: string;
+      conversionError?: string | null;
+    },
+  ): FileData {
     return {
       ...file,
       folderId: file.folderId ?? null,
+      previewUrl: file.previewUrl ?? null,
+      previewMimeType: file.previewMimeType ?? null,
+      previewMetaJson: file.previewMetaJson ?? null,
+      conversionStatus: file.conversionStatus ?? "NONE",
+      conversionError: file.conversionError ?? null,
       createdAt: file.createdAt.toISOString(),
       updatedAt: file.updatedAt.toISOString(),
     };
@@ -127,8 +155,13 @@ export class FileService implements IFileService {
     if (data.originalName != null && typeof data.originalName !== "string") {
       throw new BadRequestException("Original name must be a string");
     }
-    if (data.mimeType != null && typeof data.mimeType !== "string") {
-      throw new BadRequestException("Mime type must be a string");
+    if (data.mimeType != null) {
+      if (typeof data.mimeType !== "string") {
+        throw new BadRequestException("Mime type must be a string");
+      }
+      if (hasControlChars(data.mimeType)) {
+        throw new BadRequestException("Mime type contains invalid characters");
+      }
     }
     if (
       data.size != null &&
@@ -138,14 +171,38 @@ export class FileService implements IFileService {
     ) {
       throw new BadRequestException("Size must be a non-negative number");
     }
-    if (
-      data.url != null &&
-      !data.url.startsWith("/uploads/") &&
-      !/^https?:\/\//i.test(data.url)
-    ) {
-      throw new BadRequestException(
-        "URL must be a valid http(s) URL or an /uploads/ path",
-      );
+    let normalizedUrl: string | null | undefined = data.url;
+    if (data.url != null) {
+      if (typeof data.url !== "string") {
+        throw new BadRequestException("URL must be a string");
+      }
+      const rawUrl = data.url.trim();
+      if (!rawUrl) {
+        throw new BadRequestException(
+          "URL must be a valid http(s) URL or an /uploads/ path",
+        );
+      }
+      if (/^[a-z][a-z0-9+.-]*:/i.test(rawUrl)) {
+        try {
+          normalizedUrl = parseExternalHttpUrl(rawUrl);
+        } catch {
+          throw new BadRequestException(
+            "URL must be a valid http(s) URL or an /uploads/ path",
+          );
+        }
+      } else {
+        if (rawUrl.includes("\\") || rawUrl.includes("\0")) {
+          throw new BadRequestException(
+            "URL must be a valid http(s) URL or an /uploads/ path",
+          );
+        }
+        const localPath = rawUrl.startsWith("uploads/")
+          ? `/${rawUrl}`
+          : rawUrl;
+        const segments = parseUploadRelativePath(localPath, "URL");
+        resolveSafeInsideUploads(UPLOAD_DIR, segments, { allowRoot: false });
+        normalizedUrl = this.folderPublicPath(segments);
+      }
     }
     if (data.description != null && typeof data.description !== "string") {
       throw new BadRequestException("Description must be a string");
@@ -157,7 +214,7 @@ export class FileService implements IFileService {
       originalName: data.originalName,
       mimeType: data.mimeType,
       size: data.size,
-      url: data.url,
+      url: normalizedUrl,
       description: data.description,
       taskId: data.taskId,
       folderId: data.folderId,
@@ -220,12 +277,7 @@ export class FileService implements IFileService {
     }
 
     const andFilters: Prisma.FileWhereInput[] = [];
-    if (
-      actor.role !== "ADMIN" &&
-      query.projectId == null &&
-      query.taskId == null &&
-      query.folderId == null
-    ) {
+    if (actor.role !== "ADMIN") {
       const allowed = await this.authz.getAccessibleProjectIds(actor);
       if (allowed !== "ALL") {
         andFilters.push({
@@ -335,18 +387,50 @@ export class FileService implements IFileService {
         });
       }
 
+      const explicitProjectId =
+        data.projectId != null ? this.id(data.projectId) : null;
+      const explicitTaskId =
+        data.taskId != null ? this.id(data.taskId) : null;
+
+      let task: { id: number; projectId: number } | null = null;
+      if (explicitTaskId != null) {
+        await this.authz.assertTaskAccess(actor, explicitTaskId, "write", db);
+        task = await db.task.findUnique({
+          where: { id: explicitTaskId },
+          select: { id: true, projectId: true },
+        });
+        if (!task) throw new NotFoundException("Task not found");
+      }
+
+      if (parent && explicitProjectId != null && parent.projectId !== explicitProjectId) {
+        throw new BadRequestException(
+          "Project ID does not match parent folder's project",
+        );
+      }
+      if (task && explicitProjectId != null && task.projectId !== explicitProjectId) {
+        throw new BadRequestException(
+          "Project ID does not match task's project",
+        );
+      }
+      if (parent && task) {
+        if (parent.projectId !== task.projectId) {
+          throw new BadRequestException(
+            "Task and parent folder must belong to the same project",
+          );
+        }
+        if (parent.taskId != null && parent.taskId !== task.id) {
+          throw new BadRequestException(
+            "Task does not match parent folder's task",
+          );
+        }
+      }
+
       const projectId =
-        data.projectId != null
-          ? this.id(data.projectId)
-          : (parent?.projectId ?? null);
-      const taskId =
-        data.taskId != null ? this.id(data.taskId) : (parent?.taskId ?? null);
+        explicitProjectId ?? parent?.projectId ?? task?.projectId ?? null;
+      const taskId = explicitTaskId ?? parent?.taskId ?? null;
 
       if (projectId != null) {
         await this.authz.assertProjectAccess(actor, projectId, "write", db);
-      }
-      if (taskId != null) {
-        await this.authz.assertTaskAccess(actor, taskId, "write", db);
       }
 
       const segments = parentSegments
@@ -399,25 +483,24 @@ export class FileService implements IFileService {
       ...(query.parentId !== undefined ? { parentId: query.parentId } : {}),
     };
 
-    if (
-      actor.role !== "ADMIN" &&
-      query.projectId == null &&
-      query.taskId == null &&
-      query.parentId == null
-    ) {
+    if (actor.role !== "ADMIN") {
       const allowed = await this.authz.getAccessibleProjectIds(actor);
       if (allowed !== "ALL") {
-        where.OR = [
-          ...(allowed.length > 0
-            ? [
-                { projectId: { in: allowed } },
-                {
-                  projectId: null,
-                  task: { projectId: { in: allowed }, project: { isDelete: false } },
-                },
-              ]
-            : []),
-          { projectId: null, taskId: null, createdBy: actor.userId },
+        where.AND = [
+          {
+            OR: [
+              ...(allowed.length > 0
+                ? [
+                    { projectId: { in: allowed } },
+                    {
+                      projectId: null,
+                      task: { projectId: { in: allowed }, project: { isDelete: false } },
+                    },
+                  ]
+                : []),
+              { projectId: null, taskId: null, createdBy: actor.userId },
+            ],
+          },
         ];
       }
     }
@@ -495,22 +578,29 @@ export class FileService implements IFileService {
 
     let writtenFilePath: string | undefined;
 
+    let saved: FileData;
     try {
-      return await (this.prisma as any).$transaction(async (db: any) => {
-        let savedProjectId: number | null = projectId;
-        let savedTaskId: number | null = values.taskId ?? null;
-        let savedFolderId: number | null = null;
+      saved = await (this.prisma as any).$transaction(async (db: any) => {
+        const explicitProjectId = projectId;
+        const explicitTaskId = values.taskId ?? null;
+        let folder: any = null;
+        let task: { id: number; projectId: number } | null = null;
 
-        if (savedProjectId != null) {
-          await this.authz.assertProjectAccess(actor, savedProjectId, "write", db);
+        if (explicitProjectId != null) {
+          await this.authz.assertProjectAccess(actor, explicitProjectId, "write", db);
         }
-        if (savedTaskId != null) {
-          await this.authz.assertTaskAccess(actor, savedTaskId, "write", db);
+        if (explicitTaskId != null) {
+          await this.authz.assertTaskAccess(actor, explicitTaskId, "write", db);
+          task = await db.task.findUnique({
+            where: { id: explicitTaskId },
+            select: { id: true, projectId: true },
+          });
+          if (!task) throw new NotFoundException("Task not found");
         }
 
         if (values.folderId != null) {
           await this.authz.assertFolderAccess(actor, values.folderId, "write", db);
-          const folder = await db.folder.findFirst({
+          folder = await db.folder.findFirst({
             where: { id: values.folderId, isDeleted: false },
           });
           if (!folder) throw new NotFoundException("Folder not found");
@@ -521,11 +611,37 @@ export class FileService implements IFileService {
           resolveSafeInsideUploads(UPLOAD_DIR, folderSegments, {
             allowRoot: false,
           });
-          savedFolderId = folder.id;
           if (!data.folder) targetSegments = folderSegments;
-          savedProjectId ??= folder.projectId;
-          savedTaskId ??= folder.taskId;
         }
+
+        if (folder && explicitProjectId != null && folder.projectId !== explicitProjectId) {
+          throw new BadRequestException(
+            "Project ID does not match folder's project",
+          );
+        }
+        if (task && explicitProjectId != null && task.projectId !== explicitProjectId) {
+          throw new BadRequestException(
+            "Project ID does not match task's project",
+          );
+        }
+        if (folder && task) {
+          if (folder.projectId !== task.projectId) {
+            throw new BadRequestException(
+              "Task and folder must belong to the same project",
+            );
+          }
+          if (folder.taskId != null && folder.taskId !== task.id) {
+            throw new BadRequestException(
+              "Task does not match folder's task",
+            );
+          }
+        }
+
+        const savedFolderId: number | null = folder?.id ?? null;
+        const savedProjectId: number | null =
+          explicitProjectId ?? folder?.projectId ?? task?.projectId ?? null;
+        const savedTaskId: number | null =
+          explicitTaskId ?? folder?.taskId ?? null;
 
         if (file && storedName) {
           const targetDir = resolveSafeInsideUploads(
@@ -568,6 +684,29 @@ export class FileService implements IFileService {
       if (writtenFilePath) await unlink(writtenFilePath).catch(() => {});
       throw error;
     }
+
+    if (file && isCadExtension(getCadExtension(saved))) {
+      try {
+        const preview = await this.cadPreview.processFile(saved, {
+          buffer: file.buffer,
+        });
+        const updated = await (this.prisma as any).file.update({
+          where: { id: saved.id },
+          data: {
+            previewUrl: preview.previewUrl,
+            previewMimeType: preview.previewMimeType,
+            previewMetaJson: preview.previewMetaJson,
+            conversionStatus: preview.conversionStatus,
+            conversionError: preview.conversionError,
+          },
+        });
+        return this.toData(updated);
+      } catch {
+        // Preview extraction must never abort or fail the file upload itself.
+      }
+    }
+
+    return saved;
   }
 
   async updateFile(
@@ -582,22 +721,100 @@ export class FileService implements IFileService {
       await this.authz.assertFileAccess(actor, fileId, "write", db);
       const file = await db.file.findFirst({ where: { id: fileId } });
       if (!file) throw new NotFoundException("File not found");
+      let task: { id: number; projectId: number } | null = null;
+      let folder: { id: number; projectId: number | null; taskId: number | null } | null = null;
+
       if (values.taskId != null) {
         await this.authz.assertTaskAccess(actor, values.taskId, "write", db);
-        if (file.projectId != null) {
-          const task = await db.task.findUnique({ where: { id: values.taskId } });
-          if (!task || task.projectId !== file.projectId) {
-            throw new BadRequestException("Task must belong to same project");
-          }
+        task = await db.task.findUnique({ where: { id: values.taskId } });
+        if (!task) throw new NotFoundException("Task not found");
+        if (task.projectId !== file.projectId) {
+          throw new BadRequestException("Task must belong to same project");
         }
       }
       if (values.folderId != null) {
         await this.authz.assertFolderAccess(actor, values.folderId, "write", db);
+        folder = await (db as any).folder.findFirst({
+          where: { id: values.folderId, isDeleted: false },
+          select: { id: true, projectId: true, taskId: true },
+        });
+        if (!folder) throw new NotFoundException("Folder not found");
+        if (folder.projectId !== file.projectId) {
+          throw new BadRequestException("Folder must belong to same project");
+        }
+      }
+      if (folder && task) {
+        if (folder.projectId !== task.projectId) {
+          throw new BadRequestException(
+            "Task and folder must belong to the same project",
+          );
+        }
+        if (folder.taskId != null && folder.taskId !== task.id) {
+          throw new BadRequestException(
+            "Task does not match folder's task",
+          );
+        }
       }
       return this.toData(
         await db.file.update({ where: { id: fileId }, data: values }),
       );
     });
+  }
+
+  async prepareFileDownload(
+    id: number,
+    actorUserId?: number,
+    variant?: string,
+  ): Promise<FileDownloadTarget> {
+    const actor = await this.authz.loadActor(actorUserId);
+    const fileId = this.id(id);
+    await this.authz.assertFileAccess(actor, fileId, "read");
+    const file = await this.prisma.file.findFirst({ where: { id: fileId } });
+    if (!file) throw new NotFoundException("File not found");
+
+    if (variant === "preview") {
+      if (!file.previewUrl) {
+        throw new NotFoundException("Preview not available for this file");
+      }
+      return resolveFileDownloadTarget(
+        {
+          url: file.previewUrl,
+          originalName: file.previewUrl.split("/").pop() || "preview",
+          fileName: "preview",
+          mimeType: file.previewMimeType,
+        },
+        UPLOAD_DIR,
+      );
+    }
+
+    return resolveFileDownloadTarget(file, UPLOAD_DIR);
+  }
+
+  async generatePreview(
+    id: number,
+    actorUserId?: number,
+  ): Promise<FileData> {
+    const actor = await this.authz.loadActor(actorUserId);
+    const fileId = this.id(id);
+    await this.authz.assertFileAccess(actor, fileId, "write");
+    const file = await this.prisma.file.findFirst({ where: { id: fileId } });
+    if (!file) throw new NotFoundException("File not found");
+
+    const preview = await this.cadPreview.processFile(file);
+    const updated = await (this.prisma as any).file.update({
+      where: { id: fileId },
+      data: {
+        previewUrl: preview.previewUrl,
+        previewMimeType: preview.previewMimeType,
+        previewMetaJson: preview.previewMetaJson,
+        conversionStatus: preview.conversionStatus,
+        conversionError: preview.conversionError,
+      },
+    });
+    if (file.previewUrl && file.previewUrl !== preview.previewUrl) {
+      await this.cadPreview.deletePreviewSafely(file.previewUrl);
+    }
+    return this.toData(updated);
   }
 
   async deleteFile(id: number, actorUserId?: number): Promise<void> {
@@ -608,6 +825,9 @@ export class FileService implements IFileService {
     if (!file) throw new NotFoundException("File not found");
     if (file.url && !/^https?:\/\//i.test(file.url)) {
       resolveStoredUploadPath(UPLOAD_DIR, file.url, "File path");
+    }
+    if (file.previewUrl) {
+      await this.cadPreview.deletePreviewSafely(file.previewUrl);
     }
     await this.prisma.file.delete({ where: { id: fileId } }).catch((error) => {
       if (

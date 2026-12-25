@@ -2,7 +2,6 @@ import "dotenv/config";
 import express from "express";
 import { NestFactory } from "@nestjs/core";
 import { NestExpressApplication } from "@nestjs/platform-express";
-import { join } from "node:path";
 import { AppModule } from "./src/App.module";
 import { validateRequiredSecrets } from "./src/config/secrets";
 import { SwaggerModule, DocumentBuilder } from "@nestjs/swagger";
@@ -15,7 +14,6 @@ const startServer = async () => {
     });
     app.use(express.json({ limit: "15mb" }));
     app.use(express.urlencoded({ limit: "15mb", extended: true }));
-    app.useStaticAssets(join(process.cwd(), "uploads"), { prefix: "/uploads/" });
     // Start the server
     app.getHttpAdapter().getInstance().set("trust proxy", 1);
     app.setGlobalPrefix("api");
@@ -38,6 +36,7 @@ const startServer = async () => {
         "X-RateLimit-Limit",
         "X-RateLimit-Remaining",
         "X-RateLimit-Reset",
+        "Content-Disposition",
       ],
       credentials: true,
     });

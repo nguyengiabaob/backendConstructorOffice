@@ -33,6 +33,11 @@ export interface FileData {
   mimeType: string | null;
   size: number;
   url: string | null;
+  previewUrl?: string | null;
+  previewMimeType?: string | null;
+  previewMetaJson?: unknown;
+  conversionStatus?: string;
+  conversionError?: string | null;
   description: string | null;
   uploadedBy: number;
   // ISO 8601 timestamps.
@@ -85,9 +90,28 @@ export interface FolderListQuery {
   parentId?: number | null;
 }
 
+export type FileDownloadTarget =
+  | {
+      kind: "redirect";
+      url: string;
+    }
+  | {
+      kind: "local";
+      filePath: string;
+      mimeType: string;
+      disposition: "inline" | "attachment";
+      downloadName: string;
+    };
+
 export interface IFileService {
   getFiles(query?: FileListQuery, actorUserId?: number): Promise<FileListData>;
   getFile(id: number, actorUserId?: number): Promise<FileData>;
+  prepareFileDownload(
+    id: number,
+    actorUserId?: number,
+    variant?: string,
+  ): Promise<FileDownloadTarget>;
+  generatePreview(id: number, actorUserId?: number): Promise<FileData>;
   createFile(
     data: CreateFileData,
     accessToken?: string,

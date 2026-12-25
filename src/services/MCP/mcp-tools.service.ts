@@ -421,21 +421,68 @@ export class McpToolsService {
         annotations: readAnnotations,
       },
       (args) =>
-        this.runTool(actor, "search_users", "READ", "read", args, () => {
-          const term = args.search?.trim();
+        this.runTool(actor, "search_users", "READ", "read", args, async () => {
+          const authzActor = await this.authz.loadActor(actor.userId);
+          const term = args.search?.trim() ?? "";
+
+          if (authzActor.role === "ADMIN") {
+            return this.prisma.user.findMany({
+              where: {
+                isActive: true,
+                ...(term
+                  ? {
+                      OR: [
+                        { name: { contains: term } },
+                        { email: { contains: term } },
+                      ],
+                    }
+                  : {}),
+              },
+              take: args.limit,
+              orderBy: { id: "asc" },
+              select: {
+                id: true,
+                name: true,
+                email: true,
+                role: true,
+              },
+            });
+          }
+
+          if (term.length < 2) {
+            const coMemberIds = await this.authz.getCoMemberUserIds(authzActor);
+            return this.prisma.user.findMany({
+              where: {
+                isActive: true,
+                id: { in: coMemberIds },
+                ...(term
+                  ? {
+                      OR: [
+                        { name: { contains: term } },
+                        { email: { contains: term } },
+                      ],
+                    }
+                  : {}),
+              },
+              take: Math.min(args.limit, 20),
+              orderBy: { id: "asc" },
+              select: {
+                id: true,
+                name: true,
+                email: true,
+              },
+            });
+          }
+
           return this.prisma.user.findMany({
             where: {
               isActive: true,
-              ...(term
-                ? {
-                    OR: [
-                      { name: { contains: term } },
-                      { email: { contains: term } },
-                    ],
-                  }
-                : {}),
+              OR: [
+                { name: { contains: term } },
+                { email: { contains: term } },
+              ],
             },
-            take: args.limit,
+            take: Math.min(args.limit, 20),
             orderBy: { id: "asc" },
             select: {
               id: true,

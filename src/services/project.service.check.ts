@@ -348,12 +348,11 @@ async function checkListUsersAndPermissions() {
     data: [{ id: 7, name: "Bao", email: "bao@ldn.vn", role: "USER" }],
   });
   assert.equal(lastUserQuery.where.isActive, true);
-  assert.equal(lastUserQuery.take, 50);
+  assert.equal(lastUserQuery.take, 20);
   assert.deepEqual(lastUserQuery.select, {
     id: true,
     name: true,
     email: true,
-    role: true,
   });
 
   // Participant (9) cannot update permissions

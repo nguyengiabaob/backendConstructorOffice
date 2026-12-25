@@ -1,7 +1,7 @@
 import { BadRequestException } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const MAX_SEGMENT_LENGTH = 150;
 // Keeps segments well under Linux NAME_MAX (255 bytes) even with a 36-char UUID prefix.
@@ -9,7 +9,8 @@ export const MAX_SEGMENT_BYTES = 180;
 const MAX_STORED_FILE_BYTES = 255;
 // Rejects path separators, null bytes, control characters, and Windows-invalid filename chars.
 const INVALID_SEGMENT_CHARS = /[<>:"|?*/\\\x00-\x1f\x7f]/;
-const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+// Rejects Windows reserved device names including spaces before an extension (e.g. "CON .txt").
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])\s*(\..*)?$/i;
 
 export function assertValidSegmentName(raw: unknown, label = "Name"): string {
   if (typeof raw !== "string") {
@@ -80,21 +81,72 @@ function assertStrictlyContained(
 }
 
 function assertRealpathContained(root: string, candidate: string): void {
-  if (!existsSync(root)) return;
-
-  const realRoot = realpathSync(root);
-  let ancestor = candidate;
-  while (ancestor !== root && !existsSync(ancestor)) {
-    const parent = dirname(ancestor);
-    if (parent === ancestor) break;
-    ancestor = parent;
+  let rootStat: ReturnType<typeof lstatSync>;
+  try {
+    rootStat = lstatSync(root);
+  } catch (error: any) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return;
+    throw error;
   }
 
-  if (!existsSync(ancestor)) return;
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(root);
+  } catch {
+    if (rootStat.isSymbolicLink()) {
+      throw new BadRequestException(
+        "Invalid path: uploads root symlink cannot be resolved safely",
+      );
+    }
+    return;
+  }
 
-  const realAncestor = realpathSync(ancestor);
-  // Allow ancestor === root when the target subfolder/file does not exist yet.
-  assertStrictlyContained(realRoot, realAncestor, ancestor === root);
+  const rel = relative(root, candidate);
+  if (!rel) return;
+
+  const segments = rel.split(sep).filter(Boolean);
+  let stepPath = root;
+  let deepestExisting: string | null = null;
+
+  for (const segment of segments) {
+    stepPath = join(stepPath, segment);
+    let stat: ReturnType<typeof lstatSync>;
+    try {
+      stat = lstatSync(stepPath);
+    } catch (error: any) {
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
+        break;
+      }
+      throw new BadRequestException("Invalid path: cannot inspect target path");
+    }
+
+    if (stat.isSymbolicLink()) {
+      let resolvedLink: string;
+      try {
+        resolvedLink = realpathSync(stepPath);
+      } catch {
+        throw new BadRequestException(
+          "Invalid path: symlink target cannot be resolved safely",
+        );
+      }
+      assertStrictlyContained(realRoot, resolvedLink, false);
+      deepestExisting = resolvedLink;
+    } else {
+      deepestExisting = stepPath;
+    }
+  }
+
+  if (deepestExisting) {
+    let realExisting: string;
+    try {
+      realExisting = realpathSync(deepestExisting);
+    } catch {
+      throw new BadRequestException(
+        "Invalid path: target path cannot be resolved safely",
+      );
+    }
+    assertStrictlyContained(realRoot, realExisting, false);
+  }
 }
 
 export function parseUploadRelativePath(

@@ -61,30 +61,78 @@ export class ProjectServices implements IprojectService {
     search = "",
     actorUserId?: number,
   ): Promise<{ data: ProjectUserOption[] }> {
-    await this.authz.loadActor(actorUserId);
+    const actor = await this.authz.loadActor(actorUserId);
     if (typeof search !== "string") {
       throw new BadRequestException("Search must be a string");
     }
     const term = search.trim();
+
+    if (actor.role === "ADMIN") {
+      const users = await this.prisma.user.findMany({
+        where: {
+          isActive: true,
+          ...(term
+            ? {
+                OR: [
+                  { name: { contains: term } },
+                  { email: { contains: term } },
+                ],
+              }
+            : {}),
+        },
+        take: 50,
+        orderBy: { id: "asc" },
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          role: true,
+        },
+      });
+      return { data: users };
+    }
+
+    // Non-admin: blank or <2 char queries return only self + project co-members; role is never exposed.
+    if (term.length < 2) {
+      const coMemberIds = await this.authz.getCoMemberUserIds(actor);
+      const users = await this.prisma.user.findMany({
+        where: {
+          isActive: true,
+          id: { in: coMemberIds },
+          ...(term
+            ? {
+                OR: [
+                  { name: { contains: term } },
+                  { email: { contains: term } },
+                ],
+              }
+            : {}),
+        },
+        take: 20,
+        orderBy: { id: "asc" },
+        select: {
+          id: true,
+          name: true,
+          email: true,
+        },
+      });
+      return { data: users };
+    }
+
     const users = await this.prisma.user.findMany({
       where: {
         isActive: true,
-        ...(term
-          ? {
-              OR: [
-                { name: { contains: term } },
-                { email: { contains: term } },
-              ],
-            }
-          : {}),
+        OR: [
+          { name: { contains: term } },
+          { email: { contains: term } },
+        ],
       },
-      take: 50,
+      take: 20,
       orderBy: { id: "asc" },
       select: {
         id: true,
         name: true,
         email: true,
-        role: true,
       },
     });
     return { data: users };

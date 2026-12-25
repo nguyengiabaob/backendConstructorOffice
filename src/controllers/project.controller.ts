@@ -10,9 +10,10 @@ import {
   Post,
   Query,
   Req,
+  Res,
   UseGuards,
 } from "@nestjs/common";
-import type { Request } from "express";
+import type { Request, Response } from "express";
 
 import {
   CreateProjectData,
@@ -21,21 +22,52 @@ import {
 } from "../IService/IProjectService";
 import { PROJECT_SERVICE } from "../TokenServices/Project.Token";
 import { GuardMiddleware } from "../middlewares/guard.middleware";
+import {
+  applyRateLimitHeaders,
+  createRestRateLimitException,
+  DEFAULT_RATE_LIMIT_WINDOW_MS,
+  RateLimitService,
+} from "../services/RateLimit/rate-limit.service";
+
+const PROJECT_USERS_RATE_LIMIT = 30;
 
 @Controller("project")
 @UseGuards(GuardMiddleware)
 @Injectable()
 export class ProjectController {
+  private readonly rateLimit: RateLimitService;
+
   constructor(
     @Inject(PROJECT_SERVICE)
     private projectService: IprojectService,
-  ) {}
+    rateLimit?: RateLimitService,
+  ) {
+    this.rateLimit = rateLimit ?? new RateLimitService();
+  }
   @Get("users")
-  async listUsers(@Query("search") search?: string, @Req() req?: Request) {
-    return this.projectService.listActiveUsers(
-      search,
-      Number((req as any)?.user?.sub),
+  async listUsers(
+    @Query("search") search?: string,
+    @Req() req?: Request,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    const userId = Number((req as any)?.user?.sub);
+    const rl = this.rateLimit.checkAndIncrement(
+      `project-users:user:${userId}`,
+      PROJECT_USERS_RATE_LIMIT,
+      DEFAULT_RATE_LIMIT_WINDOW_MS,
     );
+    if (!rl.allowed && res) {
+      throw createRestRateLimitException(
+        res,
+        rl,
+        "RATE_LIMITED",
+        "Too many user directory requests. Please retry shortly.",
+      );
+    }
+    if (res) {
+      applyRateLimitHeaders(res, rl);
+    }
+    return this.projectService.listActiveUsers(search, userId);
   }
 
   @Get("getProjects")

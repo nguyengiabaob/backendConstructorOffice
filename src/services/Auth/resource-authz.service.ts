@@ -10,6 +10,7 @@ const MAX_INT32 = 2147483647;
 
 export type UserRole = "USER" | "ADMIN";
 export type AccessMode = "read" | "write" | "manage";
+export type FileActorLevel = "admin" | "manage" | "participant" | "none";
 
 export interface AuthzActor {
   userId: number;
@@ -76,6 +77,32 @@ export class ResourceAuthzService {
     return Array.from(ids);
   }
 
+  async getCoMemberUserIds(actor: AuthzActor): Promise<number[]> {
+    const memberIds = new Set<number>([actor.userId]);
+    const projects = await this.prisma.project.findMany({
+      where: { isDelete: false },
+      select: {
+        id: true,
+        createdBy: true,
+        managerIds: true,
+        participantIds: true,
+      },
+    });
+    for (const p of projects) {
+      const managers = this.parseMemberIds(p.managerIds);
+      const participants = this.parseMemberIds(p.participantIds);
+      const isMember =
+        p.createdBy === actor.userId ||
+        managers.includes(actor.userId) ||
+        participants.includes(actor.userId);
+      if (!isMember) continue;
+      memberIds.add(p.createdBy);
+      for (const id of managers) memberIds.add(id);
+      for (const id of participants) memberIds.add(id);
+    }
+    return Array.from(memberIds);
+  }
+
   async getAccessibleProjectIds(actor: AuthzActor): Promise<"ALL" | number[]> {
     if (actor.role === "ADMIN") return "ALL";
     const projects = await this.prisma.project.findMany({
@@ -115,9 +142,10 @@ export class ResourceAuthzService {
         createdBy: true,
         managerIds: true,
         participantIds: true,
+        isDelete: true,
       },
     });
-    if (!project) {
+    if (!project || project.isDelete === true) {
       throw new NotFoundException("Project not found");
     }
     if (actor.role === "ADMIN") return project;
@@ -189,7 +217,13 @@ export class ResourceAuthzService {
   ) {
     const file = await db.file.findFirst({
       where: { id: fileId },
-      select: { id: true, projectId: true, taskId: true, uploadedBy: true },
+      select: {
+        id: true,
+        projectId: true,
+        taskId: true,
+        folderId: true,
+        uploadedBy: true,
+      },
     });
     if (!file) {
       throw new NotFoundException("File not found");
@@ -203,7 +237,205 @@ export class ResourceAuthzService {
         "You do not have permission to access this file",
       );
     }
+    if (
+      file.folderId != null &&
+      (await this.hasDeletedAncestorFolder(file.folderId, db))
+    ) {
+      throw new NotFoundException("File not found");
+    }
     return file;
+  }
+
+  async hasDeletedAncestorFolder(
+    folderId: number | null | undefined,
+    db: any = this.prisma,
+  ): Promise<boolean> {
+    if (folderId == null) return false;
+    const visited = new Set<number>();
+    let currentId: number | null = folderId;
+
+    while (currentId != null) {
+      if (visited.has(currentId) || visited.size >= 100) {
+        return true;
+      }
+      visited.add(currentId);
+      const folder: {
+        id: number;
+        parentId: number | null;
+        isDeleted: boolean;
+      } | null = await db.folder?.findFirst({
+        where: { id: currentId },
+        select: { id: true, parentId: true, isDeleted: true },
+      });
+      if (!folder || folder.isDeleted === true) {
+        return true;
+      }
+      currentId = folder.parentId ?? null;
+    }
+    return false;
+  }
+
+  async isFileContainerSoftDeleted(
+    file: {
+      projectId?: number | null;
+      taskId?: number | null;
+      folderId?: number | null;
+    },
+    db: any = this.prisma,
+  ): Promise<boolean> {
+    const checkedProjectIds = new Set<number>();
+    const checkedTaskIds = new Set<number>();
+
+    const isProjectDeleted = async (projectId: number): Promise<boolean> => {
+      if (checkedProjectIds.has(projectId)) return false;
+      checkedProjectIds.add(projectId);
+      const project = await db.project?.findUnique({
+        where: { id: projectId },
+        select: { id: true, isDelete: true },
+      });
+      return !project || project.isDelete === true;
+    };
+
+    const isTaskProjectDeleted = async (taskId: number): Promise<boolean> => {
+      if (checkedTaskIds.has(taskId)) return false;
+      checkedTaskIds.add(taskId);
+      const task = await db.task?.findFirst({
+        where: { id: taskId },
+        select: { id: true, projectId: true },
+      });
+      if (!task) return true;
+      return isProjectDeleted(task.projectId);
+    };
+
+    if (file.projectId != null && (await isProjectDeleted(file.projectId))) {
+      return true;
+    }
+    if (file.taskId != null && (await isTaskProjectDeleted(file.taskId))) {
+      return true;
+    }
+
+    if (file.folderId != null) {
+      const visited = new Set<number>();
+      let currentId: number | null = file.folderId;
+      while (currentId != null) {
+        if (visited.has(currentId) || visited.size >= 100) {
+          return true;
+        }
+        visited.add(currentId);
+        const folder: {
+          id: number;
+          parentId: number | null;
+          projectId: number | null;
+          taskId: number | null;
+          isDeleted: boolean;
+        } | null = await db.folder?.findFirst({
+          where: { id: currentId },
+          select: {
+            id: true,
+            parentId: true,
+            projectId: true,
+            taskId: true,
+            isDeleted: true,
+          },
+        });
+        if (!folder || folder.isDeleted === true) {
+          return true;
+        }
+        if (
+          folder.projectId != null &&
+          (await isProjectDeleted(folder.projectId))
+        ) {
+          return true;
+        }
+        if (
+          folder.taskId != null &&
+          (await isTaskProjectDeleted(folder.taskId))
+        ) {
+          return true;
+        }
+        currentId = folder.parentId ?? null;
+      }
+    }
+
+    return false;
+  }
+
+  async getFileActorLevel(
+    actor: AuthzActor,
+    file: {
+      projectId?: number | null;
+      taskId?: number | null;
+      folderId?: number | null;
+      uploadedBy: number;
+    },
+    db: any = this.prisma,
+  ): Promise<FileActorLevel> {
+    if (actor.role === "ADMIN") return "admin";
+
+    let projectId: number | null = file.projectId ?? null;
+    if (projectId == null && file.taskId != null) {
+      const task = await db.task?.findFirst({
+        where: { id: file.taskId },
+        select: { projectId: true },
+      });
+      projectId = task?.projectId ?? null;
+    }
+    if (projectId == null && file.folderId != null) {
+      const visited = new Set<number>();
+      let currentId: number | null = file.folderId;
+      while (currentId != null && !visited.has(currentId) && visited.size < 100) {
+        visited.add(currentId);
+        const folder: {
+          parentId: number | null;
+          projectId: number | null;
+          taskId: number | null;
+        } | null = await db.folder?.findFirst({
+          where: { id: currentId },
+          select: { parentId: true, projectId: true, taskId: true },
+        });
+        if (!folder) break;
+        if (folder.projectId != null) {
+          projectId = folder.projectId;
+          break;
+        }
+        if (folder.taskId != null) {
+          const task = await db.task?.findFirst({
+            where: { id: folder.taskId },
+            select: { projectId: true },
+          });
+          if (task?.projectId != null) {
+            projectId = task.projectId;
+            break;
+          }
+        }
+        currentId = folder.parentId ?? null;
+      }
+    }
+
+    if (projectId != null) {
+      const project = await db.project?.findUnique({
+        where: { id: projectId },
+        select: {
+          id: true,
+          createdBy: true,
+          managerIds: true,
+          participantIds: true,
+        },
+      });
+      if (!project) return "none";
+      if (
+        project.createdBy === actor.userId ||
+        this.parseMemberIds(project.managerIds).includes(actor.userId)
+      ) {
+        return "manage";
+      }
+      if (this.parseMemberIds(project.participantIds).includes(actor.userId)) {
+        return "participant";
+      }
+      return "none";
+    }
+
+    return file.uploadedBy === actor.userId ? "manage" : "none";
   }
 
   resolveCompanyId(requestedCompanyId?: number): number {

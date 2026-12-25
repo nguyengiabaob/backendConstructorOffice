@@ -197,18 +197,30 @@ function createInMemoryPrisma() {
     },
     user: {
       findMany: async (args: {
-        where?: { isActive?: boolean };
+        where?: { isActive?: boolean; id?: { in?: number[] }; OR?: Array<any> };
         select?: Record<string, unknown>;
       }) => {
         lastUserSelect = args.select;
-        return Array.from(users.values()).filter((u) =>
-          args.where?.isActive !== undefined
-            ? u.isActive === args.where.isActive
-            : true,
-        );
+        return Array.from(users.values())
+          .filter((u) => {
+            if (args.where?.isActive !== undefined && u.isActive !== args.where.isActive) return false;
+            if (args.where?.id?.in && !args.where.id.in.includes(u.id)) return false;
+            return true;
+          })
+          .map((u) => {
+            if (!args.select) return u;
+            const out: Record<string, unknown> = {};
+            for (const key of Object.keys(args.select)) out[key] = (u as any)[key];
+            return out;
+          });
       },
       findUnique: async ({ where }: { where: { id: number } }) =>
         users.get(where.id) ?? null,
+    },
+    project: {
+      findMany: async () => [
+        { id: 1, createdBy: 7, managerIds: [], participantIds: [9], isDelete: false },
+      ],
     },
     session: {
       findUnique: async ({ where }: { where: { id: string } }) => {
@@ -828,7 +840,7 @@ async function checkLiveStreamableHttpAndScopeEnforcement() {
     assert.equal(auditLogs[auditLogs.length - 1]?.status, "SUCCESS");
     assert.equal(auditLogs[auditLogs.length - 1]?.apiKeyId, writeKey.key.id);
 
-    // 8. search_users selects only safe fields (id, name, email) and excludes inactive/pending users
+    // 8. search_users selects only safe fields (id, name, email) for non-admin and excludes inactive/pending users
     const usersResp = await mcpPost(readKey.rawToken, {
       jsonrpc: "2.0",
       id: 6,
@@ -842,6 +854,7 @@ async function checkLiveStreamableHttpAndScopeEnforcement() {
       returnedUsers.map((u: any) => u.id),
       [7, 9],
     );
+    assert.equal("role" in returnedUsers[0], false);
 
     // 8b. [H-03] ForbiddenException from service logs status DENIED in audit logs
     const deniedLangResp = await mcpPost(writeKey.rawToken, {
@@ -869,7 +882,7 @@ async function checkLiveStreamableHttpAndScopeEnforcement() {
 
     // 9. create_folder rejects traversal, reserved, and >180 UTF-8 byte names at MCP boundary and accepts Vietnamese names
     const callsBeforeBadFolder = serviceCalls.length;
-    for (const badName of ["..", ".", ".. ", "foo.", "CON", "NUL.txt", "a/b", "ề".repeat(70)]) {
+    for (const badName of ["..", ".", ".. ", "foo.", "CON", "NUL.txt", "CON .txt", "NUL .log", "PRN   .pdf", "COM1 .png", "LPT9 .json", "a/b", "ề".repeat(70)]) {
       const badFolderResp = await mcpPost(writeKey.rawToken, {
         jsonrpc: "2.0",
         id: 7,

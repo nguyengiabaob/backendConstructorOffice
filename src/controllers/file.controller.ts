@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   DefaultValuePipe,
+  Delete,
   Get,
   Inject,
   Injectable,
@@ -10,11 +11,12 @@ import {
   Post,
   Query,
   Req,
+  Res,
   UploadedFile,
   UseGuards,
   UseInterceptors,
 } from "@nestjs/common";
-import type { Request } from "express";
+import type { Request, Response } from "express";
 import { FileInterceptor } from "@nestjs/platform-express";
 import {
   IFileService,
@@ -23,6 +25,22 @@ import {
 } from "../IService/IFileService";
 import { FILE_SERVICE } from "../TokenServices/Project.Token";
 import { GuardMiddleware } from "../middlewares/guard.middleware";
+import { sendFileDownloadResponse } from "../services/File/file-delivery.util";
+import { getMaxUploadBytes } from "../services/File/cad-preview.service";
+import {
+  type CreateFileShareLinkInput,
+  FileShareService,
+} from "../services/File/file-share.service";
+import {
+  applyRateLimitHeaders,
+  createRestRateLimitException,
+  DEFAULT_RATE_LIMIT_WINDOW_MS,
+  RateLimitService,
+} from "../services/RateLimit/rate-limit.service";
+
+const SHARE_LINK_CREATE_RATE_LIMIT = 20;
+const SHARE_LINK_REVOKE_RATE_LIMIT = 30;
+const GENERATE_PREVIEW_RATE_LIMIT = 10;
 
 // Multipart fields arrive as strings; Number(NaN) fails id() validation in the service.
 const optNum = (value: unknown) =>
@@ -41,7 +59,38 @@ const optStr = (value: unknown) =>
 @UseGuards(GuardMiddleware)
 @Injectable()
 export class FileController {
-  constructor(@Inject(FILE_SERVICE) private fileService: IFileService) {}
+  private readonly rateLimit: RateLimitService;
+
+  constructor(
+    @Inject(FILE_SERVICE) private fileService: IFileService,
+    private readonly fileShareService?: FileShareService,
+    rateLimit?: RateLimitService,
+  ) {
+    this.rateLimit = rateLimit ?? new RateLimitService();
+  }
+
+  private enforceShareRateLimit(
+    res: Response | undefined,
+    key: string,
+    limit: number,
+  ): void {
+    const rl = this.rateLimit.checkAndIncrement(
+      key,
+      limit,
+      DEFAULT_RATE_LIMIT_WINDOW_MS,
+    );
+    if (!rl.allowed && res) {
+      throw createRestRateLimitException(
+        res,
+        rl,
+        "RATE_LIMITED",
+        "Too many share link requests. Please retry shortly.",
+      );
+    }
+    if (res) {
+      applyRateLimitHeaders(res, rl);
+    }
+  }
 
   @Get("getFiles")
   async getFiles(
@@ -80,9 +129,39 @@ export class FileController {
     return this.fileService.getFile(id, Number((req as any)?.user?.sub));
   }
 
+  @Get("download/:id")
+  async downloadFile(
+    @Param("id", ParseIntPipe) id: number,
+    @Query("variant") variant: string | undefined,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const target = await this.fileService.prepareFileDownload(
+      id,
+      Number((req as any)?.user?.sub),
+      variant,
+    );
+    sendFileDownloadResponse(res, target);
+  }
+
+  @Post(":id/generate-preview")
+  async generatePreview(
+    @Param("id", ParseIntPipe) id: number,
+    @Req() req?: Request,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    const userId = Number((req as any)?.user?.sub);
+    this.enforceShareRateLimit(
+      res,
+      `file-preview:user:${userId}`,
+      GENERATE_PREVIEW_RATE_LIMIT,
+    );
+    return this.fileService.generatePreview(id, userId);
+  }
+
   @Post("createFile")
   @UseInterceptors(
-    FileInterceptor("file", { limits: { fileSize: 50 * 1024 * 1024 } }),
+    FileInterceptor("file", { limits: { fileSize: getMaxUploadBytes() } }),
   )
   async createFile(
     @UploadedFile() file: UploadedFileData | undefined,
@@ -199,5 +278,47 @@ export class FileController {
     @Req() req?: Request,
   ) {
     return this.fileService.deleteFile(id, Number((req as any)?.user?.sub));
+  }
+
+  @Post(":id/share-links")
+  async createShareLink(
+    @Param("id", ParseIntPipe) id: number,
+    @Body() body: CreateFileShareLinkInput = {},
+    @Req() req?: Request,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    const userId = Number((req as any)?.user?.sub);
+    this.enforceShareRateLimit(
+      res,
+      `file-share-create:user:${userId}`,
+      SHARE_LINK_CREATE_RATE_LIMIT,
+    );
+    return this.fileShareService!.createShareLink(id, body ?? {}, userId);
+  }
+
+  @Get(":id/share-links")
+  async listShareLinks(
+    @Param("id", ParseIntPipe) id: number,
+    @Req() req?: Request,
+  ) {
+    return this.fileShareService!.listShareLinks(
+      id,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Delete("share-links/:linkId")
+  async revokeShareLink(
+    @Param("linkId", ParseIntPipe) linkId: number,
+    @Req() req?: Request,
+    @Res({ passthrough: true }) res?: Response,
+  ) {
+    const userId = Number((req as any)?.user?.sub);
+    this.enforceShareRateLimit(
+      res,
+      `file-share-revoke:user:${userId}`,
+      SHARE_LINK_REVOKE_RATE_LIMIT,
+    );
+    return this.fileShareService!.revokeShareLink(linkId, userId);
   }
 }

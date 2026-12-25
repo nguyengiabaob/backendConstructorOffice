@@ -31,6 +31,7 @@ model User {
   llmKeys           UserLlmKey[]
   chatThreads       ChatThread[]
   chatApprovals     ChatActionApproval[]
+  fileShareLinks    FileShareLink[]
 }
 
 model Session {
@@ -129,9 +130,14 @@ model File {
   fileName     String   @db.VarChar(191)
   originalName String?  @db.VarChar(191)
   mimeType     String?  @db.VarChar(191)
-  size         Float    @default(0)
-  url          String?  @db.Text
-  description  String?  @db.Text
+  size             Float    @default(0)
+  url              String?  @db.Text
+  previewUrl       String?  @db.Text
+  previewMimeType  String?  @db.VarChar(191)
+  previewMetaJson  Json?
+  conversionStatus String   @default("NONE") @db.VarChar(20)
+  conversionError  String?  @db.Text
+  description      String?  @db.Text
   uploadedBy   Int
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
@@ -139,11 +145,32 @@ model File {
   task         Task?    @relation(fields: [taskId], references: [id], onDelete: SetNull)
   folder       Folder?  @relation(fields: [folderId], references: [id], onDelete: SetNull)
   uploader     User     @relation("FileUploader", fields: [uploadedBy], references: [id])
+  shareLinks   FileShareLink[]
 
   @@index([projectId])
   @@index([taskId])
   @@index([folderId])
   @@index([uploadedBy])
+}
+
+model FileShareLink {
+  id            Int       @id @default(autoincrement())
+  fileId        Int
+  createdBy     Int
+  tokenPrefix   String    @db.VarChar(20)
+  tokenHash     String    @unique @db.VarChar(64)
+  allowDownload Boolean   @default(true)
+  expiresAt     DateTime?
+  revokedAt     DateTime?
+  viewCount     Int       @default(0)
+  lastViewedAt  DateTime?
+  createdAt     DateTime  @default(now())
+
+  file    File @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  creator User @relation(fields: [createdBy], references: [id], onDelete: Cascade)
+
+  @@index([fileId])
+  @@index([createdBy])
 }
 
 model Task {
