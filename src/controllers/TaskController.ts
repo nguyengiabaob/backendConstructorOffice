@@ -40,6 +40,8 @@ export class TaskController {
     @Query("priority") priority?: TaskPriority,
     @Query("assigneeId", new ParseIntPipe({ optional: true }))
     assigneeId?: number,
+    @Query("milestoneId", new ParseIntPipe({ optional: true }))
+    milestoneId?: number,
     @Query("page", new DefaultValuePipe(1), ParseIntPipe) page: number = 1,
     @Query("pageSize", new DefaultValuePipe(10), ParseIntPipe)
     pageSize: number = 10,
@@ -53,6 +55,7 @@ export class TaskController {
         type,
         priority,
         assigneeId,
+        milestoneId,
         page,
         pageSize,
       },

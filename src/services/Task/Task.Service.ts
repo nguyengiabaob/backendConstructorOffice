@@ -26,6 +26,7 @@ import {
 } from "../../IService/ITaskService";
 import { ResourceAuthzService } from "../Auth/resource-authz.service";
 import { NotificationService } from "../Notification/notification.service";
+import { ProjectOverviewService } from "../Project/project-overview.service";
 
 @Injectable()
 export class TaskService implements ITaskService {
@@ -36,6 +37,7 @@ export class TaskService implements ITaskService {
     private jwt: JwtService,
     @Optional() authz?: ResourceAuthzService,
     @Optional() private readonly notifications?: NotificationService,
+    @Optional() private readonly projectOverview?: ProjectOverviewService,
   ) {
     this.authz = authz ?? new ResourceAuthzService(prisma);
   }
@@ -81,7 +83,7 @@ export class TaskService implements ITaskService {
       )
         throw new BadRequestException("Invalid task type, status or priority");
     }
-    for (const value of [data.assigneeId, data.parentTaskId])
+    for (const value of [data.assigneeId, data.parentTaskId, data.milestoneId])
       if (value != null) this.id(value);
     if (
       data.labels !== undefined &&
@@ -113,6 +115,7 @@ export class TaskService implements ITaskService {
       priority: data.priority,
       assigneeId: data.assigneeId,
       parentTaskId: data.parentTaskId,
+      milestoneId: data.milestoneId,
       labels: data.labels,
       storyPoints: data.storyPoints,
       dueDate:
@@ -144,6 +147,7 @@ export class TaskService implements ITaskService {
       status: query.status,
       priority: query.priority,
       assigneeId: query.assigneeId,
+      milestoneId: query.milestoneId,
     });
     if (query.search !== undefined && typeof query.search !== "string")
       throw new BadRequestException("Search must be a string");
@@ -168,6 +172,7 @@ export class TaskService implements ITaskService {
       type: query.type,
       priority: query.priority,
       assigneeId: query.assigneeId,
+      milestoneId: query.milestoneId,
       ...(search
         ? {
             OR: [
@@ -231,6 +236,17 @@ export class TaskService implements ITaskService {
         );
       parentId = parent.parentTaskId;
     }
+    if (data.milestoneId != null) {
+      const milestone = await db.projectMilestone.findUnique({
+        where: { id: data.milestoneId },
+        select: { id: true, projectId: true },
+      });
+      if (!milestone || milestone.projectId !== projectId) {
+        throw new BadRequestException(
+          "Milestone must belong to the same project",
+        );
+      }
+    }
   }
 
   async createTask(
@@ -279,12 +295,14 @@ export class TaskService implements ITaskService {
           reporterId: actor.userId,
         },
       });
-      return this.toData(
-        await db.task.update({
-          where: { id: task.id },
-          data: { key: `${project.projectCode}-${task.id}` },
-        }),
-      );
+      const updatedTask = await db.task.update({
+        where: { id: task.id },
+        data: { key: `${project.projectCode}-${task.id}` },
+      });
+      if (updatedTask.milestoneId != null) {
+        await this.projectOverview?.syncProjectProgress(projectId, db);
+      }
+      return this.toData(updatedTask);
     });
 
     if (created.assigneeId != null && created.assigneeId !== actor.userId) {
@@ -321,6 +339,9 @@ export class TaskService implements ITaskService {
       const saved = this.toData(
         await db.task.update({ where: { id: taskId }, data: values }),
       );
+      if (task.milestoneId != null || saved.milestoneId != null) {
+        await this.projectOverview?.syncProjectProgress(task.projectId, db);
+      }
       return { prevTask: task, updated: saved };
     });
 
@@ -377,7 +398,20 @@ export class TaskService implements ITaskService {
     const taskId = this.id(id);
     await this.authz.assertTaskAccess(actor, taskId, "write");
     try {
-      await this.prisma.task.delete({ where: { id: taskId } });
+      await this.prisma.$transaction(async (db) => {
+        const existing = await db.task.findUnique({
+          where: { id: taskId },
+          select: { id: true, projectId: true, milestoneId: true },
+        });
+        if (!existing) throw new NotFoundException("Task not found");
+        await db.task.delete({ where: { id: taskId } });
+        if (existing.milestoneId != null) {
+          await this.projectOverview?.syncProjectProgress(
+            existing.projectId,
+            db,
+          );
+        }
+      });
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&

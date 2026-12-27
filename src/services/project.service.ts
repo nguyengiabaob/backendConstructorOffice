@@ -20,6 +20,7 @@ import {
 } from "../IService/IProjectService";
 import { ResourceAuthzService } from "./Auth/resource-authz.service";
 import { NotificationService } from "./Notification/notification.service";
+import { parseOptionalDate } from "./Project/project-overview.service";
 
 @Injectable()
 export class ProjectServices implements IprojectService {
@@ -195,6 +196,8 @@ export class ProjectServices implements IprojectService {
           expectedPersonnel: true,
           imageUrl: true,
           description: true,
+          startDate: true,
+          plannedEndDate: true,
           createdBy: true,
           modifiedBy: true,
           managerIds: true,
@@ -209,6 +212,8 @@ export class ProjectServices implements IprojectService {
         ...project,
         budget: project.budget.toNumber(),
         imageUrl: project.imageUrl ?? undefined,
+        startDate: project.startDate?.toISOString() ?? null,
+        plannedEndDate: project.plannedEndDate?.toISOString() ?? null,
       })),
       page,
       pageSize,
@@ -241,6 +246,8 @@ export class ProjectServices implements IprojectService {
         expectedPersonnel: true,
         imageUrl: true,
         description: true,
+        startDate: true,
+        plannedEndDate: true,
         createdBy: true,
         modifiedBy: true,
         managerIds: true,
@@ -256,6 +263,8 @@ export class ProjectServices implements IprojectService {
       ...project,
       budget: project.budget.toNumber(),
       imageUrl: project.imageUrl ?? undefined,
+      startDate: project.startDate?.toISOString() ?? null,
+      plannedEndDate: project.plannedEndDate?.toISOString() ?? null,
     };
   }
 
@@ -310,6 +319,11 @@ export class ProjectServices implements IprojectService {
         throw new BadRequestException("Image URL must be a valid http(s) URL");
       }
     }
+    const startDate = parseOptionalDate(data.startDate, "startDate");
+    const plannedEndDate = parseOptionalDate(
+      data.plannedEndDate,
+      "plannedEndDate",
+    );
     return {
       name,
       projectCode,
@@ -322,6 +336,8 @@ export class ProjectServices implements IprojectService {
       ...(data.description !== undefined
         ? { description: data.description?.trim() || null }
         : {}),
+      ...(data.startDate !== undefined ? { startDate } : {}),
+      ...(data.plannedEndDate !== undefined ? { plannedEndDate } : {}),
     };
   }
 
@@ -529,6 +545,8 @@ export class ProjectServices implements IprojectService {
           expectedPersonnel: true,
           imageUrl: true,
           description: true,
+          startDate: true,
+          plannedEndDate: true,
           createdBy: true,
           modifiedBy: true,
           managerIds: true,
@@ -546,6 +564,8 @@ export class ProjectServices implements IprojectService {
         ...updated,
         budget: updated.budget.toNumber(),
         imageUrl: updated.imageUrl ?? undefined,
+        startDate: updated.startDate?.toISOString() ?? null,
+        plannedEndDate: updated.plannedEndDate?.toISOString() ?? null,
       };
     } catch (error) {
       if (

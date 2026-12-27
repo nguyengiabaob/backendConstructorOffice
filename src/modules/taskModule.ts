@@ -1,5 +1,6 @@
 import { Module } from "@nestjs/common";
 import { PrismaModule } from "./prisma.module";
+import { ProjectModule } from "./projectModule";
 import { JwtModule } from "@nestjs/jwt";
 import { getAccessTokenSecret } from "../config/secrets";
 import { TASK_SERVICE } from "../TokenServices/Project.Token";
@@ -10,6 +11,7 @@ import { TaskController } from "../controllers/TaskController";
   controllers: [TaskController],
   imports: [
     PrismaModule,
+    ProjectModule,
     JwtModule.registerAsync({
       useFactory: () => ({
         secret: getAccessTokenSecret(),

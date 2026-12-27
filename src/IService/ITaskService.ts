@@ -11,6 +11,7 @@ export interface CreateTaskData {
   priority?: TaskPriority;
   assigneeId?: number | null;
   parentTaskId?: number | null;
+  milestoneId?: number | null;
   labels?: string[];
   // ISO 8601 date string.
   dueDate?: string | null;
@@ -31,6 +32,7 @@ export interface TaskData {
   assigneeId: number | null;
   reporterId: number;
   parentTaskId: number | null;
+  milestoneId: number | null;
   labels: string[];
   dueDate: string | null;
   storyPoints: number | null;
@@ -46,6 +48,7 @@ export interface TaskListQuery {
   type?: TaskType;
   priority?: TaskPriority;
   assigneeId?: number;
+  milestoneId?: number;
   page?: number;
   pageSize?: number;
 }

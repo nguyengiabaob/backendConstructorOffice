@@ -8,6 +8,8 @@ export interface CreateProjectData {
   expectedPersonnel?: number;
   imageUrl?: string;
   description?: string | null;
+  startDate?: string | null;
+  plannedEndDate?: string | null;
   managerIds?: number[];
   participantIds?: number[];
 }

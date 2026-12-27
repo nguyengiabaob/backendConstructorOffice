@@ -4,6 +4,7 @@ import { getAccessTokenSecret } from "../config/secrets";
 import { PrismaModule } from "./prisma.module";
 import { ProjectController } from "../controllers/project.controller";
 import { ProjectServices } from "../services/project.service";
+import { ProjectOverviewService } from "../services/Project/project-overview.service";
 import { PROJECT_SERVICE } from "../TokenServices/Project.Token";
 @Module({
   controllers: [ProjectController],
@@ -21,7 +22,8 @@ import { PROJECT_SERVICE } from "../TokenServices/Project.Token";
       provide: PROJECT_SERVICE,
       useClass: ProjectServices,
     },
+    ProjectOverviewService,
   ],
-  exports: [PROJECT_SERVICE],
+  exports: [PROJECT_SERVICE, ProjectOverviewService],
 })
 export class ProjectModule {}

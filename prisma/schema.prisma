@@ -34,6 +34,7 @@ model User {
   fileShareLinks    FileShareLink[]
   notifications          Notification[] @relation("NotificationRecipient")
   triggeredNotifications Notification[] @relation("NotificationActor")
+  createdExpenses        ProjectExpense[]
 }
 
 model Session {
@@ -51,28 +52,121 @@ model Project {
   tasks             Task[]
   files             File[]
   folders           Folder[]
-  id                Int      @id @default(autoincrement())
+  milestones        ProjectMilestone[]
+  budgetAllocations ProjectBudgetAllocation[]
+  expenses          ProjectExpense[]
+  id                Int       @id @default(autoincrement())
   name              String
-  projectCode       String   @unique
+  projectCode       String    @unique
   location          String
-  status            String   @default("PLANNING")
-  progress          Int      @default(0)
-  budget            Decimal  @default(0) @db.Decimal(18, 2)
-  expectedPersonnel Int      @default(1)
-  imageUrl          String?  @db.Text
+  status            String    @default("PLANNING")
+  progress          Int       @default(0)
+  budget            Decimal   @default(0) @db.Decimal(18, 2)
+  expectedPersonnel Int       @default(1)
+  imageUrl          String?   @db.Text
   description       String?
-  participantIds    Json     @default("[]")
-  managerIds        Json     @default("[]")
+  startDate         DateTime?
+  plannedEndDate    DateTime?
+  participantIds    Json      @default("[]")
+  managerIds        Json      @default("[]")
   createdBy         Int
   modifiedBy        Int?
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
-  creator           User     @relation("ProjectCreatedBy", fields: [createdBy], references: [id], onDelete: Cascade)
-  modifier          User?    @relation("ProjectModifiedBy", fields: [modifiedBy], references: [id], onDelete: SetNull)
-  isDelete          Boolean  @default(false)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  creator           User      @relation("ProjectCreatedBy", fields: [createdBy], references: [id], onDelete: Cascade)
+  modifier          User?     @relation("ProjectModifiedBy", fields: [modifiedBy], references: [id], onDelete: SetNull)
+  isDelete          Boolean   @default(false)
 
   @@index([createdBy])
   @@index([modifiedBy])
+}
+
+enum MilestoneStatus {
+  UPCOMING
+  IN_PROGRESS
+  COMPLETED
+  DELAYED
+}
+
+enum MilestoneProgressMode {
+  AUTO_FROM_TASKS
+  MANUAL
+}
+
+enum ExpenseStatus {
+  DRAFT
+  APPROVED
+  PAID
+}
+
+model ProjectMilestone {
+  id               Int                   @id @default(autoincrement())
+  projectId        Int
+  code             String
+  title            String
+  description      String?               @db.Text
+  sortOrder        Int                   @default(0)
+  weight           Float                 @default(25)
+  plannedStartDate DateTime?
+  plannedEndDate   DateTime?
+  actualStartDate  DateTime?
+  actualEndDate    DateTime?
+  status           MilestoneStatus       @default(UPCOMING)
+  progressMode     MilestoneProgressMode @default(AUTO_FROM_TASKS)
+  manualProgress   Int                   @default(0)
+  createdAt        DateTime              @default(now())
+  updatedAt        DateTime              @updatedAt
+
+  project  Project          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  tasks    Task[]
+  expenses ProjectExpense[]
+
+  @@index([projectId, sortOrder])
+}
+
+model ProjectBudgetAllocation {
+  id              Int              @id @default(autoincrement())
+  projectId       Int
+  categoryCode    String
+  name            String
+  sortOrder       Int              @default(0)
+  allocatedAmount Decimal          @default(0) @db.Decimal(18, 2)
+  note            String?          @db.Text
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  project  Project          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  expenses ProjectExpense[]
+
+  @@index([projectId, sortOrder])
+}
+
+model ProjectExpense {
+  id            Int                     @id @default(autoincrement())
+  projectId     Int
+  allocationId  Int
+  milestoneId   Int?
+  amount        Decimal                 @db.Decimal(18, 2)
+  status        ExpenseStatus           @default(DRAFT)
+  spentDate     DateTime
+  vendor        String?
+  description   String?                 @db.Text
+  receiptFileId Int?
+  createdBy     Int
+  createdAt     DateTime                @default(now())
+  updatedAt     DateTime                @updatedAt
+
+  project     Project                 @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  allocation  ProjectBudgetAllocation @relation(fields: [allocationId], references: [id], onDelete: Restrict)
+  milestone   ProjectMilestone?       @relation(fields: [milestoneId], references: [id], onDelete: SetNull)
+  receiptFile File?                   @relation(fields: [receiptFileId], references: [id], onDelete: SetNull)
+  creator     User                    @relation(fields: [createdBy], references: [id])
+
+  @@index([projectId, spentDate])
+  @@index([allocationId])
+  @@index([milestoneId])
+  @@index([receiptFileId])
+  @@index([createdBy])
 }
 
 enum TaskType {
@@ -146,8 +240,9 @@ model File {
   project      Project? @relation(fields: [projectId], references: [id], onDelete: SetNull)
   task         Task?    @relation(fields: [taskId], references: [id], onDelete: SetNull)
   folder       Folder?  @relation(fields: [folderId], references: [id], onDelete: SetNull)
-  uploader     User     @relation("FileUploader", fields: [uploadedBy], references: [id])
-  shareLinks   FileShareLink[]
+  uploader        User             @relation("FileUploader", fields: [uploadedBy], references: [id])
+  shareLinks      FileShareLink[]
+  expenseReceipts ProjectExpense[]
 
   @@index([projectId])
   @@index([taskId])
@@ -187,6 +282,7 @@ model Task {
   assigneeId   Int?
   reporterId   Int
   parentTaskId Int?
+  milestoneId  Int?
   labels       Json         @default("[]")
   dueDate      DateTime?
   storyPoints  Float?
@@ -194,16 +290,18 @@ model Task {
   updatedAt    DateTime     @updatedAt
   files        File[]
   folders      Folder[]
-  project      Project      @relation(fields: [projectId], references: [id])
-  reporter     User         @relation("TaskReporter", fields: [reporterId], references: [id])
-  assignee     User?        @relation("TaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
-  parent       Task?        @relation("TaskChildren", fields: [parentTaskId], references: [id], onDelete: SetNull)
-  children     Task[]       @relation("TaskChildren")
+  project      Project           @relation(fields: [projectId], references: [id])
+  reporter     User              @relation("TaskReporter", fields: [reporterId], references: [id])
+  assignee     User?             @relation("TaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  parent       Task?             @relation("TaskChildren", fields: [parentTaskId], references: [id], onDelete: SetNull)
+  children     Task[]            @relation("TaskChildren")
+  milestone    ProjectMilestone? @relation(fields: [milestoneId], references: [id], onDelete: SetNull)
 
   @@index([projectId])
   @@index([reporterId])
   @@index([assigneeId])
   @@index([parentTaskId])
+  @@index([milestoneId])
 }
 
 model Language {
