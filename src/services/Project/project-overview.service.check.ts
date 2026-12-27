@@ -647,6 +647,39 @@ async function checkServiceWorkflowsAndTaskSync() {
     ),
     BadRequestException,
   );
+  // P1-3 (Item 9): normalizeMilestonePayload rejects booleans, empty strings, and whitespace-only description
+  await assert.rejects(
+    overviewService.createMilestone(
+      10,
+      { code: "M9", title: "Bad weight", weight: true as any },
+      7,
+    ),
+    BadRequestException,
+  );
+  await assert.rejects(
+    overviewService.createMilestone(
+      10,
+      { code: "M9", title: "Bad sortOrder", sortOrder: "" as any },
+      7,
+    ),
+    BadRequestException,
+  );
+  await assert.rejects(
+    overviewService.createMilestone(
+      10,
+      { code: "M9", title: "Bad progress", manualProgress: false as any },
+      7,
+    ),
+    BadRequestException,
+  );
+  await assert.rejects(
+    overviewService.createMilestone(
+      10,
+      { code: "M9", title: "Bad desc", description: "   " },
+      7,
+    ),
+    BadRequestException,
+  );
 
   // Overview reflects MILESTONES progressSource + budget/expense rollups
   const fullOverview = await overviewService.getProjectOverview(10, 7);

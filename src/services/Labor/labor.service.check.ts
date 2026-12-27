@@ -648,12 +648,54 @@ async function checkServiceWorkflows() {
         return { count: before - expenses.length };
       },
     },
-    $transaction: async (cb: any) => cb(prisma),
+    $queryRaw: async () => [],
+    $transaction: (() => {
+      let queue: Promise<unknown> = Promise.resolve();
+      return (cb: any) => {
+        const runTx = async () => {
+          const snap = {
+            workers: workers.map((x) => ({ ...x })),
+            assignments: assignments.map((x) => ({ ...x })),
+            attendances: attendances.map((x) => ({ ...x })),
+            settlements: settlements.map((x) => ({ ...x })),
+            subcontracts: subcontracts.map((x) => ({ ...x })),
+            acceptances: acceptances.map((x) => ({ ...x })),
+            allocations: allocations.map((x) => ({ ...x })),
+            expenses: expenses.map((x) => ({ ...x })),
+          };
+          try {
+            return await cb(prisma);
+          } catch (err) {
+            workers.splice(0, workers.length, ...snap.workers);
+            assignments.splice(0, assignments.length, ...snap.assignments);
+            attendances.splice(0, attendances.length, ...snap.attendances);
+            settlements.splice(0, settlements.length, ...snap.settlements);
+            subcontracts.splice(0, subcontracts.length, ...snap.subcontracts);
+            acceptances.splice(0, acceptances.length, ...snap.acceptances);
+            allocations.splice(0, allocations.length, ...snap.allocations);
+            expenses.splice(0, expenses.length, ...snap.expenses);
+            throw err;
+          }
+        };
+        const res = queue.then(runTx, runTx);
+        queue = res.catch(() => undefined);
+        return res;
+      };
+    })(),
   };
 
   const service = new LaborService(prisma as PrismaService);
 
-  // 1. Create daily worker & internal staff worker
+  // 1. P0-B7 (Item 3): Create & update global workers restricted strictly to ADMIN!
+  await assert.rejects(
+    service.createWorker({ fullName: "Blocked PM" }, 7),
+    ForbiddenException,
+  );
+  await assert.rejects(
+    service.createWorker({ fullName: "Blocked Participant" }, 9),
+    ForbiddenException,
+  );
+
   const dailyWorker = await service.createWorker(
     {
       code: "CN-001",
@@ -661,7 +703,7 @@ async function checkServiceWorkflows() {
       workerType: "DAILY_WORKER",
       defaultDailyRate: 800000,
     },
-    7,
+    1, // ADMIN only
   );
   const staffWorker = await service.createWorker(
     {
@@ -670,11 +712,11 @@ async function checkServiceWorkflows() {
       workerType: "INTERNAL_STAFF",
       monthlySalary: 20000000,
     },
-    7,
+    1,
   );
   const unusedWorker = await service.createWorker(
     { code: "CN-999", fullName: "Unused Worker" },
-    7,
+    1,
   );
 
   // 2. Assign both to project 10
@@ -698,13 +740,13 @@ async function checkServiceWorkflows() {
     7,
   );
 
-  // P0-B7: Participant user 9 (not a project manager or admin) cannot create/update workers; manager 7 cannot deactivate
+  // P0-B7 (Item 3): Both participant 9 and manager 7 rejected on updateWorker (ADMIN only!)
   await assert.rejects(
-    service.createWorker({ fullName: "Blocked Participant" }, 9),
+    service.updateWorker(dailyWorker.id, { fullName: "Blocked Edit" }, 9),
     ForbiddenException,
   );
   await assert.rejects(
-    service.updateWorker(dailyWorker.id, { fullName: "Blocked Edit" }, 9),
+    service.updateWorker(dailyWorker.id, { fullName: "Blocked PM Edit" }, 7),
     ForbiddenException,
   );
   await assert.rejects(
@@ -712,7 +754,7 @@ async function checkServiceWorkflows() {
     ForbiddenException,
   );
 
-  // P0-B7: listWorkers filters activeProjectNames to readable projects & masks monthlySalary for non-manager USER
+  // P0-B7 (Item 3): listWorkers filters activeProjectNames to readable projects & masks monthlySalary=0 for ALL non-ADMIN users (both participant 9 and manager 7)!
   await service.createAssignment(
     20,
     { workerId: staffWorker.id, payModel: "MONTHLY_ALLOCATED", monthlyAllocationPct: 40 },
@@ -726,7 +768,7 @@ async function checkServiceWorkflows() {
 
   const managerWorkers = (await service.listWorkers({}, 7)).data;
   const staffForManager = managerWorkers.find((w) => w.id === staffWorker.id)!;
-  assert.equal(staffForManager.monthlySalary, 20000000);
+  assert.equal(staffForManager.monthlySalary, 0); // Strictly masked for ALL non-ADMINs!
   assert.deepEqual(staffForManager.activeProjectNames, ["Villa Sunrise"]);
   assert.equal(staffForManager.activeProjectsCount, 1);
 
@@ -735,11 +777,19 @@ async function checkServiceWorkflows() {
   assert.equal(staffForAdmin.monthlySalary, 20000000);
   assert.equal(staffForAdmin.activeProjectsCount, 2);
 
-  // P1-13: Duplicate active assignment for same (projectId, workerId, payModel) rejected
+  // P1-13 (Item 11): Duplicate active assignment on same project rejected REGARDLESS of payModel (blocks dual DAILY_WAGE + MONTHLY_ALLOCATED!)
   await assert.rejects(
     service.createAssignment(
       10,
       { workerId: dailyWorker.id, payModel: "DAILY_WAGE" },
+      7,
+    ),
+    BadRequestException,
+  );
+  await assert.rejects(
+    service.createAssignment(
+      10,
+      { workerId: dailyWorker.id, payModel: "MONTHLY_ALLOCATED" },
       7,
     ),
     BadRequestException,
@@ -848,10 +898,16 @@ async function checkServiceWorkflows() {
     BadRequestException,
   );
 
+  // P0-B8 / P1-12 (Item 4): Non-ADMIN cannot cancel a PAID settlement!
+  await assert.rejects(
+    service.updateSettlementStatus(dailyStl.id, "CANCELLED", 7),
+    ForbiddenException,
+  );
+
   const cancelledStl = await service.updateSettlementStatus(
     dailyStl.id,
     "CANCELLED",
-    7,
+    1, // ADMIN cancels PAID settlement
   );
   assert.equal(cancelledStl.status, "CANCELLED");
   assert.equal(expenses.length, 0); // auto expense removed
@@ -876,10 +932,25 @@ async function checkServiceWorkflows() {
   assert.equal(reEdited[0].workUnits, 0.5);
 
   // 6. Monthly salary allocation settlement (full month: 20M * 60% * 1 = 12M >= 10M threshold!)
+  // P1-3 (Item 9): createSettlement rejects non-string code with 400 (no TypeError 500) and auto-generates on null/blank
+  await assert.rejects(
+    service.createSettlement(
+      10,
+      {
+        code: 123 as any,
+        settlementType: "MONTHLY_ALLOCATED",
+        periodStart: "2026-07-01",
+        periodEnd: "2026-07-31",
+      },
+      7,
+    ),
+    BadRequestException,
+  );
+
   const monthlyStl = await service.createSettlement(
     10,
     {
-      code: "SAL-2026-07",
+      code: null as any, // auto-generates SAL-... cleanly!
       settlementType: "MONTHLY_ALLOCATED",
       periodStart: "2026-07-01",
       periodEnd: "2026-07-31",
@@ -887,6 +958,7 @@ async function checkServiceWorkflows() {
     },
     7,
   );
+  assert.ok(monthlyStl.code.startsWith("SAL-"));
   assert.equal(monthlyStl.totalAmount, 12000000);
   assert.equal(monthlyStl.totalWorkUnits, 1);
   assert.equal(monthlyStl.requiresDirectorApproval, true);
@@ -928,7 +1000,7 @@ async function checkServiceWorkflows() {
   assert.equal(expenses[0].amount, 12000000);
 
   // 7. Subcontract UNIT_RATE + P1-14 guards + P1-8 file IDOR + Acceptance + Ledger posting + Delete guard
-  // P1-14: UNIT_RATE requires contractQty > 0 and unitPrice > 0
+  // P1-14 (Item 11): UNIT_RATE requires contractQty > 0, unitPrice > 0, AND round2(qty * price) > 0
   await assert.rejects(
     service.createSubcontract(
       10,
@@ -938,6 +1010,20 @@ async function checkServiceWorkflows() {
         pricingType: "UNIT_RATE",
         contractQty: 0,
         unitPrice: 200000,
+      },
+      7,
+    ),
+    BadRequestException,
+  );
+  await assert.rejects(
+    service.createSubcontract(
+      10,
+      {
+        subcontractorName: "Tiny Unit Rate",
+        scopeTitle: "Rounds to zero",
+        pricingType: "UNIT_RATE",
+        contractQty: 0.0001,
+        unitPrice: 0.01,
       },
       7,
     ),
@@ -1052,6 +1138,61 @@ async function checkServiceWorkflows() {
     BadRequestException,
   );
 
+  // P1-14 (Item 11): Cannot lower subcontract contractValue below already APPROVED/PAID acceptedGross (20M)
+  await assert.rejects(
+    service.updateSubcontract(sub.id, { contractQty: 50, unitPrice: 200000 }, 7), // 10M < 20M acceptedGross
+    BadRequestException,
+  );
+
+  // P0-B8 (Item 4): Retention cannot bypass director threshold — grossAmount=10M, retention=5% => netPayable=9.5M < 10M STILL requires ADMIN!
+  const retentionBypassAcc = await service.createAcceptance(
+    sub.id,
+    {
+      acceptanceDate: "2026-07-21",
+      acceptedQty: 50, // gross = 10,000,000 >= 10M threshold; net = 9,500,000 < 10M
+    },
+    7,
+  );
+  assert.equal(retentionBypassAcc.grossAmount, 10000000);
+  assert.equal(retentionBypassAcc.netPayable, 9500000);
+  assert.equal(retentionBypassAcc.requiresDirectorApproval, true);
+  await assert.rejects(
+    service.updateAcceptanceStatus(retentionBypassAcc.id, "APPROVED", 7),
+    ForbiddenException,
+  );
+  // Cancel this DRAFT acceptance (requiresDirector -> ADMIN only)
+  await assert.rejects(
+    service.updateAcceptanceStatus(retentionBypassAcc.id, "CANCELLED", 7),
+    ForbiddenException,
+  );
+  await service.updateAcceptanceStatus(retentionBypassAcc.id, "CANCELLED", 1);
+
+  // P1-12 & P1-14 (Item 5): Concurrent approval of two 50% DRAFT acceptances (already 20% approved -> 20%+50%+50%=120%) -> atomic lock allows ONLY ONE!
+  const raceAcc1 = await service.createAcceptance(
+    sub.id,
+    { acceptanceDate: "2026-07-22", acceptedQty: 250 }, // 50M (50%)
+    7,
+  );
+  const raceAcc2 = await service.createAcceptance(
+    sub.id,
+    { acceptanceDate: "2026-07-23", acceptedQty: 250 }, // 50M (50%)
+    7,
+  );
+  const capRace = await Promise.allSettled([
+    service.updateAcceptanceStatus(raceAcc1.id, "APPROVED", 1),
+    service.updateAcceptanceStatus(raceAcc2.id, "APPROVED", 1),
+  ]);
+  assert.equal(capRace.filter((r) => r.status === "fulfilled").length, 1);
+  assert.equal(capRace.filter((r) => r.status === "rejected").length, 1);
+  // Cancel whichever race acceptance succeeded so subsequent summary assertions stay exact
+  for (const r of capRace) {
+    if (r.status === "fulfilled") {
+      await service.updateAcceptanceStatus(r.value.id, "CANCELLED", 1);
+    }
+  }
+  const leftoverRaceId =
+    capRace[0].status === "rejected" ? raceAcc1.id : raceAcc2.id;
+
   // Cannot delete subcontract with approved acceptance
   await assert.rejects(
     service.deleteSubcontract(sub.id, 7),
@@ -1059,7 +1200,12 @@ async function checkServiceWorkflows() {
   );
 
   await service.updateAcceptanceStatus(acc.id, "PAID", 1);
-  assert.equal(subExp.status, "PAID");
+  assert.equal(
+    expenses.find(
+      (e) => e.sourceType === "SUBCONTRACT_PAYMENT" && e.sourceRefId === acc.id,
+    )?.status,
+    "PAID",
+  );
 
   // P1-12: Block PAID -> APPROVED downgrade on acceptance!
   await assert.rejects(
@@ -1078,7 +1224,7 @@ async function checkServiceWorkflows() {
   assert.equal(summary.kpis.subcontractAcceptedPaid, 19000000);
   assert.equal(summary.kpis.subcontractCommittedRemaining, 80000000);
 
-  // P1-14: Reject creating acceptances when subcontract.status !== ACTIVE
+  // P1-14 (Item 5): Reject creating acceptances AND approving pre-existing DRAFT acceptance when subcontract.status !== ACTIVE
   await service.updateSubcontract(sub.id, { status: "COMPLETED" }, 7);
   await assert.rejects(
     service.createAcceptance(
@@ -1088,22 +1234,31 @@ async function checkServiceWorkflows() {
     ),
     BadRequestException,
   );
+  await assert.rejects(
+    service.updateAcceptanceStatus(leftoverRaceId, "APPROVED", 1),
+    BadRequestException,
+  );
+  await service.updateAcceptanceStatus(leftoverRaceId, "CANCELLED", 1);
 
-  // Cancel acceptance -> removes auto expense
-  await service.updateAcceptanceStatus(acc.id, "CANCELLED", 7);
+  // P0-B8 / P1-12 (Item 4): Non-ADMIN cannot cancel PAID acceptance; ADMIN cancels -> removes auto expense
+  await assert.rejects(
+    service.updateAcceptanceStatus(acc.id, "CANCELLED", 7),
+    ForbiddenException,
+  );
+  await service.updateAcceptanceStatus(acc.id, "CANCELLED", 1);
   assert.equal(
     expenses.filter((e) => e.sourceType === "SUBCONTRACT_PAYMENT").length,
     0,
   );
 
-  // 8. P1-13: startDate/endDate eligibility, DAILY_WAGE ignores MONTHLY_ALLOCATED attendance, and deactivating worker deactivates assignments & prevents ghost payroll
+  // 8. P1-13: startDate/endDate eligibility, DAILY_WAGE ignores MONTHLY_ALLOCATED attendance, and deactivating worker deactivates assignments & prevents ghost payroll + reactivation!
   const tempWorker = await service.createWorker(
     {
       fullName: "Le Van C",
       workerType: "DAILY_WORKER",
       defaultDailyRate: 600000,
     },
-    7,
+    1,
   );
   const datedAssign = await service.createAssignment(
     10,
@@ -1151,11 +1306,15 @@ async function checkServiceWorkflows() {
     BadRequestException,
   );
 
-  // Deactivating staffWorker via ADMIN updateWorker auto-deactivates their assignments & blocks ghost payroll
+  // Deactivating staffWorker via ADMIN updateWorker auto-deactivates their assignments, blocks ghost payroll, AND blocks reactivating assignment!
   await service.updateWorker(staffWorker.id, { isActive: false }, 1);
   assert.equal(
     assignments.filter((a) => a.workerId === staffWorker.id && a.isActive).length,
     0,
+  );
+  await assert.rejects(
+    service.updateAssignment(staffAssign.id, { isActive: true }, 7),
+    BadRequestException,
   );
   await assert.rejects(
     service.createSettlement(
@@ -1170,16 +1329,16 @@ async function checkServiceWorkflows() {
     BadRequestException,
   );
 
-  // P1-3: Strict numeric & string validators
+  // P1-3: Strict numeric & string validators (ADMIN invokes createWorker)
   await assert.rejects(
     service.createWorker(
       { fullName: "Bad Rate", defaultDailyRate: true as any },
-      7,
+      1,
     ),
     BadRequestException,
   );
   await assert.rejects(
-    service.createWorker({ fullName: "Bad Note", note: "   " }, 7),
+    service.createWorker({ fullName: "Bad Note", note: "   " }, 1),
     BadRequestException,
   );
 }

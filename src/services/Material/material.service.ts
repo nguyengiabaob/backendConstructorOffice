@@ -200,9 +200,9 @@ export function computeProjectMaterialMetrics(
     const plannedValue = round2(plannedQty * plannedUnitPrice);
     const netConsumedQty = round4(Math.max(0, issuedQty - returnedQty));
     const stockValue = round2(qtyOnHand * avgUnitCost);
-    const consumedValue = round2(netConsumedQty * avgUnitCost);
     const effectivePurchasePrice =
       avgUnitCost > 0 ? avgUnitCost : plannedUnitPrice;
+    const consumedValue = round2(netConsumedQty * effectivePurchasePrice);
     const purchasedValue = round2(purchasedQty * effectivePurchasePrice);
 
     const isLowStock = minStockThreshold > 0 && qtyOnHand <= minStockThreshold;
@@ -402,15 +402,16 @@ export class MaterialService {
     materialId: number,
     currentQtyOnHand: number,
   ): Promise<number> {
-    if (currentQtyOnHand <= 0) return 0;
-
-    const inboundTxs: any[] = await tx.materialTransaction.findMany({
+    const postedTxs: any[] = await tx.materialTransaction.findMany({
       where: {
         locationId,
         status: "POSTED",
-        type: { in: ["PURCHASE_IMPORT", "SITE_RETURN"] },
       },
-      orderBy: [{ postedAt: "asc" }, { id: "asc" }],
+      orderBy: [
+        { transactionDate: "asc" },
+        { postedAt: "asc" },
+        { id: "asc" },
+      ],
       include: {
         items: {
           orderBy: { id: "asc" },
@@ -418,7 +419,18 @@ export class MaterialService {
       },
     });
 
-    const purchaseTxIds = inboundTxs
+    // Enforce deterministic chronological order regardless of DB/mock ordering
+    const sortedTxs = [...postedTxs].sort((a, b) => {
+      const dA = a.transactionDate ? new Date(a.transactionDate).getTime() : 0;
+      const dB = b.transactionDate ? new Date(b.transactionDate).getTime() : 0;
+      if (dA !== dB) return dA - dB;
+      const pA = a.postedAt ? new Date(a.postedAt).getTime() : 0;
+      const pB = b.postedAt ? new Date(b.postedAt).getTime() : 0;
+      if (pA !== pB) return pA - pB;
+      return Number(a.id ?? 0) - Number(b.id ?? 0);
+    });
+
+    const purchaseTxIds = sortedTxs
       .filter((t) => t.type === "PURCHASE_IMPORT")
       .map((t) => t.id);
     const directPurchaseIds = new Set<number>();
@@ -437,46 +449,113 @@ export class MaterialService {
       }
     }
 
-    let totalCost = 0;
-    let totalQty = 0;
-    for (const inboundTx of inboundTxs) {
-      const txItems: any[] = Array.isArray(inboundTx.items)
-        ? inboundTx.items
-        : [];
-      if (!txItems.some((it) => it.materialId === materialId)) continue;
+    if (currentQtyOnHand > 0) {
+      let runningQty = 0;
+      let runningAvg = 0;
 
-      if (inboundTx.type === "PURCHASE_IMPORT") {
-        // Direct-to-site purchases never enter warehouse stock
-        if (directPurchaseIds.has(inboundTx.id)) continue;
-        const calc = computePurchaseLandedCosts({
-          items: txItems.map((it) => ({
-            quantity: round4(Number(it.quantity ?? 0)),
-            unitCost: round2(Number(it.unitCost ?? 0)),
-          })),
-          vatPct: round2(Number(inboundTx.vatPct ?? 0)),
-          freightCost: round2(Number(inboundTx.freightCost ?? 0)),
-        });
-        txItems.forEach((it, idx) => {
-          if (it.materialId !== materialId) return;
-          const qty = round4(Number(it.quantity ?? 0));
-          if (qty <= 0) return;
-          totalQty = round4(totalQty + qty);
-          totalCost += qty * calc.landedUnitCosts[idx];
-        });
-      } else if (inboundTx.type === "SITE_RETURN") {
-        for (const it of txItems) {
-          if (it.materialId !== materialId) continue;
-          const qty = round4(Number(it.quantity ?? 0));
-          const unitCost = round2(Number(it.unitCost ?? 0));
-          if (qty <= 0) continue;
-          totalQty = round4(totalQty + qty);
-          totalCost += qty * unitCost;
+      for (const t of sortedTxs) {
+        const txItems: any[] = Array.isArray(t.items) ? t.items : [];
+        if (!txItems.some((it) => it.materialId === materialId)) continue;
+
+        if (t.type === "PURCHASE_IMPORT") {
+          // Direct-to-site purchases never enter warehouse stock
+          if (directPurchaseIds.has(t.id)) continue;
+          const calc = computePurchaseLandedCosts({
+            items: txItems.map((it) => ({
+              quantity: round4(Number(it.quantity ?? 0)),
+              unitCost: round2(Number(it.unitCost ?? 0)),
+            })),
+            vatPct: round2(Number(t.vatPct ?? 0)),
+            freightCost: round2(Number(t.freightCost ?? 0)),
+          });
+          txItems.forEach((it, idx) => {
+            if (it.materialId !== materialId) return;
+            const qty = round4(Number(it.quantity ?? 0));
+            if (qty <= 0) return;
+            const mwa = computeMovingWeightedAverage(
+              runningQty,
+              runningAvg,
+              qty,
+              calc.landedUnitCosts[idx],
+            );
+            runningQty = mwa.newQty;
+            runningAvg = mwa.newAvgUnitCost;
+          });
+        } else if (t.type === "SITE_RETURN") {
+          for (const it of txItems) {
+            if (it.materialId !== materialId) continue;
+            const qty = round4(Number(it.quantity ?? 0));
+            const unitCost = round2(Number(it.unitCost ?? 0));
+            if (qty <= 0) continue;
+            const mwa = computeMovingWeightedAverage(
+              runningQty,
+              runningAvg,
+              qty,
+              unitCost,
+            );
+            runningQty = mwa.newQty;
+            runningAvg = mwa.newAvgUnitCost;
+          }
+        } else if (t.type === "ADJUSTMENT") {
+          for (const it of txItems) {
+            if (it.materialId !== materialId) continue;
+            const qty = round4(Number(it.quantity ?? 0));
+            if (qty > 0) {
+              const rawCost = round2(Number(it.unitCost ?? 0));
+              const unitCost = rawCost > 0 ? rawCost : runningAvg;
+              const mwa = computeMovingWeightedAverage(
+                runningQty,
+                runningAvg,
+                qty,
+                unitCost,
+              );
+              runningQty = mwa.newQty;
+              runningAvg = mwa.newAvgUnitCost;
+            } else if (qty < 0) {
+              runningQty = round4(Math.max(0, runningQty + qty));
+              if (runningQty <= 0) runningAvg = 0;
+            }
+          }
+        } else if (t.type === "SITE_ISSUE") {
+          for (const it of txItems) {
+            if (it.materialId !== materialId) continue;
+            const qty = round4(Number(it.quantity ?? 0));
+            if (qty <= 0) continue;
+            runningQty = round4(Math.max(0, runningQty - qty));
+            if (runningQty <= 0) runningAvg = 0;
+          }
         }
       }
+
+      return runningQty > 0 ? round2(runningAvg) : 0;
     }
 
-    if (totalQty <= 0) return 0;
-    return round2(totalCost / totalQty);
+    // When qtyOnHand === 0, preserve weighted average landed cost from remaining direct-purchase imports
+    // so ON_PURCHASE_DIRECT consumedValue stays accurate; returns 0 if none remain
+    let directCost = 0;
+    let directQty = 0;
+    for (const t of sortedTxs) {
+      if (t.type !== "PURCHASE_IMPORT" || !directPurchaseIds.has(t.id)) continue;
+      const txItems: any[] = Array.isArray(t.items) ? t.items : [];
+      if (!txItems.some((it) => it.materialId === materialId)) continue;
+      const calc = computePurchaseLandedCosts({
+        items: txItems.map((it) => ({
+          quantity: round4(Number(it.quantity ?? 0)),
+          unitCost: round2(Number(it.unitCost ?? 0)),
+        })),
+        vatPct: round2(Number(t.vatPct ?? 0)),
+        freightCost: round2(Number(t.freightCost ?? 0)),
+      });
+      txItems.forEach((it, idx) => {
+        if (it.materialId !== materialId) return;
+        const qty = round4(Number(it.quantity ?? 0));
+        if (qty <= 0) return;
+        directQty = round4(directQty + qty);
+        directCost += qty * calc.landedUnitCosts[idx];
+      });
+    }
+
+    return directQty > 0 ? round2(directCost / directQty) : 0;
   }
 
   private toCatalogItem(row: any): MaterialCatalogItem {
@@ -828,7 +907,7 @@ export class MaterialService {
     actorUserId?: number,
   ): Promise<MaterialCatalogItem> {
     const actor = await this.authz.loadActor(actorUserId);
-    await this.authz.assertManagerOrAdmin(actor);
+    this.authz.assertAdmin(actor);
     this.assertPositiveInt(id, "Material catalog ID");
     if (!data || typeof data !== "object" || Array.isArray(data)) {
       throw new BadRequestException("Material catalog update data is required");
@@ -1072,7 +1151,7 @@ export class MaterialService {
     actorUserId?: number,
   ): Promise<SupplierItem> {
     const actor = await this.authz.loadActor(actorUserId);
-    await this.authz.assertManagerOrAdmin(actor);
+    this.authz.assertAdmin(actor);
     this.assertPositiveInt(id, "Supplier ID");
     if (!data || typeof data !== "object" || Array.isArray(data)) {
       throw new BadRequestException("Supplier update data is required");
@@ -1431,6 +1510,23 @@ export class MaterialService {
       }
     }
 
+    const nonCancelledTxCount = await (
+      this.prisma as any
+    ).materialTransactionItem.count({
+      where: {
+        materialId: plan.materialId,
+        transaction: {
+          projectId,
+          status: { in: ["DRAFT", "APPROVED", "POSTED"] },
+        },
+      },
+    });
+    if (nonCancelledTxCount > 0) {
+      throw new BadRequestException(
+        "Không thể xóa kế hoạch vật tư đang có phiếu vật tư chưa hủy tham chiếu",
+      );
+    }
+
     await (this.prisma as any).projectMaterialPlan.delete({
       where: { id: planId },
     });
@@ -1740,6 +1836,28 @@ export class MaterialService {
             isAutoGenerated: true,
           },
         });
+
+        // Persist direct-purchase weighted avgUnitCost on StockBalance without inflating qtyOnHand
+        // so consumedValue reflects actual landed purchase cost under ON_PURCHASE_DIRECT
+        const uniqueDirectMaterialIds = Array.from(
+          new Set(items.map((it) => it.materialId)),
+        );
+        for (const materialId of uniqueDirectMaterialIds) {
+          const bal = await getOrCreateBalance(materialId);
+          const currentQty = round4(Number(bal.qtyOnHand ?? 0));
+          if (currentQty <= 0) {
+            const directAvg = await this.recomputeStockAvgUnitCost(
+              db,
+              txRecord.locationId,
+              materialId,
+              0,
+            );
+            await db.stockBalance.update({
+              where: { id: bal.id },
+              data: { avgUnitCost: directAvg },
+            });
+          }
+        }
       }
     } else if (txType === "SITE_ISSUE") {
       // Pre-validate aggregated stock across all items in this transaction
@@ -2123,13 +2241,19 @@ export class MaterialService {
     const note = this.parseOptionalString(data.note, "note") ?? null;
 
     let explicitCode: string | undefined;
-    if (data.code !== undefined && data.code !== "") {
-      if (typeof data.code !== "string" || data.code.trim().length > 80) {
+    if (data.code !== undefined && data.code !== null) {
+      if (typeof data.code !== "string") {
+        throw new BadRequestException("Transaction code must be a string");
+      }
+      const trimmed = data.code.trim();
+      if (trimmed.length > 80) {
         throw new BadRequestException(
           "Transaction code must be 1 to 80 characters",
         );
       }
-      explicitCode = data.code.trim();
+      if (trimmed) {
+        explicitCode = trimmed;
+      }
     }
 
     try {
@@ -2374,11 +2498,42 @@ export class MaterialService {
         const isDirectPurchaseImport =
           txType === "PURCHASE_IMPORT" && hadDirectPurchaseExpense;
 
+        // Guard against cancelling SITE_ISSUE or ON_PURCHASE_DIRECT PURCHASE_IMPORT when dependent SITE_RETURN exists
+        if (txType === "SITE_ISSUE" || isDirectPurchaseImport) {
+          const issuedReverseByMaterial = new Map<number, number>();
+          for (const item of items) {
+            const qty = round4(Number(item.quantity ?? 0));
+            issuedReverseByMaterial.set(
+              item.materialId,
+              round4((issuedReverseByMaterial.get(item.materialId) ?? 0) + qty),
+            );
+          }
+          for (const [materialId, reverseQty] of issuedReverseByMaterial.entries()) {
+            const plan = await tx.projectMaterialPlan.findUnique({
+              where: {
+                projectId_materialId: {
+                  projectId: fresh.projectId,
+                  materialId,
+                },
+              },
+            });
+            if (
+              plan &&
+              round4(Number(plan.issuedQty ?? 0) - reverseQty) <
+                round4(Number(plan.returnedQty ?? 0))
+            ) {
+              throw new BadRequestException(
+                "Không thể hủy phiếu xuất/nhập vì đã có phiếu hoàn kho phụ thuộc — vui lòng hủy phiếu hoàn kho trước",
+              );
+            }
+          }
+        }
+
         if (!isDirectPurchaseImport) {
           // Aggregate net qty delta to reverse on StockBalance per material
           const balanceDeltaByMaterial = new Map<
             number,
-            { delta: number; material: any }
+            { delta: number; material: any; hasPositiveAdj: boolean }
           >();
           for (const item of items) {
             const qty = round4(Number(item.quantity ?? 0));
@@ -2391,8 +2546,12 @@ export class MaterialService {
             const prev = balanceDeltaByMaterial.get(item.materialId) ?? {
               delta: 0,
               material: item.material,
+              hasPositiveAdj: false,
             };
             prev.delta = round4(prev.delta + stockDelta);
+            if (txType === "ADJUSTMENT" && qty > 0) {
+              prev.hasPositiveAdj = true;
+            }
             balanceDeltaByMaterial.set(item.materialId, prev);
           }
 
@@ -2417,7 +2576,7 @@ export class MaterialService {
             }
           }
 
-          // Apply stock balance reversals and deterministically recompute MWA avgUnitCost for inbound cancellations
+          // Apply stock balance reversals and deterministically replay chronological MWA avgUnitCost
           for (const [materialId, info] of balanceDeltaByMaterial.entries()) {
             const bal = await tx.stockBalance.findUnique({
               where: {
@@ -2434,7 +2593,9 @@ export class MaterialService {
               const nextData: Record<string, unknown> = { qtyOnHand: nextQty };
               if (
                 txType === "PURCHASE_IMPORT" ||
-                txType === "SITE_RETURN"
+                txType === "SITE_RETURN" ||
+                info.hasPositiveAdj ||
+                nextQty <= 0
               ) {
                 nextData.avgUnitCost = await this.recomputeStockAvgUnitCost(
                   tx,
@@ -2442,8 +2603,6 @@ export class MaterialService {
                   materialId,
                   nextQty,
                 );
-              } else if (nextQty <= 0) {
-                nextData.avgUnitCost = 0;
               }
               await tx.stockBalance.update({
                 where: { id: bal.id },
@@ -2521,6 +2680,35 @@ export class MaterialService {
               isAutoGenerated: true,
             },
           });
+        }
+
+        // For cancelled ON_PURCHASE_DIRECT imports, recompute avgUnitCost from remaining direct imports when qtyOnHand === 0
+        if (isDirectPurchaseImport) {
+          const uniqueDirectMaterialIds = Array.from(
+            new Set(items.map((it) => it.materialId)),
+          );
+          for (const materialId of uniqueDirectMaterialIds) {
+            const bal = await tx.stockBalance.findUnique({
+              where: {
+                locationId_materialId: {
+                  locationId: fresh.locationId,
+                  materialId,
+                },
+              },
+            });
+            if (bal && round4(Number(bal.qtyOnHand ?? 0)) <= 0) {
+              const recomputedAvg = await this.recomputeStockAvgUnitCost(
+                tx,
+                fresh.locationId,
+                materialId,
+                0,
+              );
+              await tx.stockBalance.update({
+                where: { id: bal.id },
+                data: { avgUnitCost: recomputedAvg },
+              });
+            }
+          }
         }
 
         return this.loadFullTransaction(txId, tx);

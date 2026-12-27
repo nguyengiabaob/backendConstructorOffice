@@ -70,6 +70,16 @@ const PRICING_MODE_LABELS: Readonly<Record<QuotationPricingMode, string>> = {
   AREA_PACKAGE: "Trọn gói theo diện tích (m2)",
 };
 
+function getAllowedQuotationFromStatuses(
+  nextStatus: QuotationStatus,
+): QuotationStatus[] {
+  if (nextStatus === "SENT") return ["DRAFT"];
+  if (nextStatus === "APPROVED") return ["DRAFT", "SENT"];
+  if (nextStatus === "REJECTED") return ["DRAFT", "SENT"];
+  if (nextStatus === "DRAFT") return ["SENT", "REJECTED"];
+  return [];
+}
+
 export function round2(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
@@ -1745,11 +1755,17 @@ export class ProjectQuotationService {
     const note = parseStrictOptionalString(data.note, "note") ?? null;
 
     let explicitCode: string | undefined;
-    if (data.code !== undefined && data.code !== "") {
-      if (typeof data.code !== "string" || data.code.trim().length > 80) {
+    if (data.code !== undefined && data.code !== null) {
+      if (typeof data.code !== "string") {
+        throw new BadRequestException("Quotation code must be a string");
+      }
+      const trimmed = data.code.trim();
+      if (trimmed.length > 80) {
         throw new BadRequestException("Quotation code must be 1 to 80 characters");
       }
-      explicitCode = data.code.trim();
+      if (trimmed) {
+        explicitCode = trimmed;
+      }
     }
 
     try {
@@ -1851,9 +1867,12 @@ export class ProjectQuotationService {
     const existing = await this.loadQuotationWithSections(quotationId);
     await this.authz.assertProjectAccess(actor, existing.projectId, "manage");
 
-    if (existing.status === "APPROVED" || existing.appliedToBudgetAt != null) {
+    if (
+      (existing.status !== "DRAFT" && existing.status !== "SENT") ||
+      existing.appliedToBudgetAt != null
+    ) {
       throw new BadRequestException(
-        "Không thể chỉnh sửa báo giá đã duyệt hoặc đã áp dụng vào ngân sách dự án",
+        "Chỉ có thể chỉnh sửa báo giá ở trạng thái DRAFT hoặc SENT chưa áp dụng vào ngân sách dự án",
       );
     }
 
@@ -2070,27 +2089,36 @@ export class ProjectQuotationService {
       );
     }
 
-    const updated = await (this.prisma as any).projectQuotation.update({
-      where: { id: quotationId },
-      data: {
-        status: nextStatus,
-        approvedBy:
-          nextStatus === "APPROVED"
-            ? actor.userId
-            : nextStatus === "DRAFT" || nextStatus === "REJECTED"
-              ? null
-              : existing.approvedBy,
-      },
-      include: {
-        sections: {
-          orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
-          include: {
-            items: {
-              orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
-            },
-          },
+    const allowedFrom = getAllowedQuotationFromStatuses(nextStatus);
+    if (!allowedFrom.includes(existing.status as QuotationStatus)) {
+      throw new BadRequestException(
+        `Không thể chuyển trạng thái báo giá từ ${existing.status} sang ${nextStatus}`,
+      );
+    }
+
+    const updated = await (this.prisma as any).$transaction(async (tx: any) => {
+      const claimed = await tx.projectQuotation.updateMany({
+        where: {
+          id: quotationId,
+          status: { in: allowedFrom },
+          appliedToBudgetAt: null,
         },
-      },
+        data: {
+          status: nextStatus,
+          approvedBy:
+            nextStatus === "APPROVED"
+              ? actor.userId
+              : nextStatus === "DRAFT" || nextStatus === "REJECTED"
+                ? null
+                : existing.approvedBy,
+        },
+      });
+      if (claimed.count !== 1) {
+        throw new BadRequestException(
+          `Không thể chuyển trạng thái báo giá sang ${nextStatus}`,
+        );
+      }
+      return this.loadQuotationWithSections(quotationId, tx);
     });
 
     return this.toQuotationDetail(updated);
@@ -2111,9 +2139,10 @@ export class ProjectQuotationService {
     const nextVersion = Number(source.version ?? 1) + 1;
 
     const cloned = await (this.prisma as any).$transaction(async (tx: any) => {
-      if (data?.markPreviousSuperseded === true) {
-        await tx.projectQuotation.update({
-          where: { id: source.id },
+      // Never mark an already-applied quotation as SUPERSEDED; keep applied baseline quotations APPROVED
+      if (data?.markPreviousSuperseded === true && source.appliedToBudgetAt == null) {
+        await tx.projectQuotation.updateMany({
+          where: { id: source.id, appliedToBudgetAt: null },
           data: { status: "SUPERSEDED" },
         });
       }
@@ -2267,9 +2296,11 @@ export class ProjectQuotationService {
       sections: quotation.sections ?? [],
     });
 
+    // SUBTOTAL_BEFORE_VAT uses costBaseWithOverhead (direct + overhead + contingency, excluding profit)
+    // so allocations sum transparently to Project.budget and targetMargin preserves true contractor profit
     const budgetTarget =
       budgetBasis === "SUBTOTAL_BEFORE_VAT"
-        ? computed.subtotalBeforeVat
+        ? computed.costBaseWithOverhead
         : computed.directCostTotal;
 
     const categoryAmounts = new Map<string, number>();
@@ -2278,16 +2309,13 @@ export class ProjectQuotationService {
     }
 
     if (budgetBasis === "SUBTOTAL_BEFORE_VAT") {
-      // Include overhead + contingency + profit so allocations sum transparently to Project.budget (unallocatedBudget === 0)
-      const indirectAndMarginTotal = round2(
-        computed.subtotalBeforeVat - computed.directCostTotal,
+      const indirectTotal = round2(
+        computed.costBaseWithOverhead - computed.directCostTotal,
       );
-      if (indirectAndMarginTotal > 0) {
+      if (indirectTotal > 0) {
         categoryAmounts.set(
           "CONTINGENCY",
-          round2(
-            (categoryAmounts.get("CONTINGENCY") ?? 0) + indirectAndMarginTotal,
-          ),
+          round2((categoryAmounts.get("CONTINGENCY") ?? 0) + indirectTotal),
         );
       }
     }

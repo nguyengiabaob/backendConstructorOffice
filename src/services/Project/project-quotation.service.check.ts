@@ -522,10 +522,19 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
         let count = 0;
         for (const q of quotations) {
           if (where.id !== undefined && q.id !== where.id) continue;
-          if (where.status !== undefined && q.status !== where.status) continue;
+          if (where.status !== undefined) {
+            if (typeof where.status === "string") {
+              if (q.status !== where.status) continue;
+            } else if (
+              where.status?.in &&
+              !where.status.in.includes(q.status)
+            ) {
+              continue;
+            }
+          }
           if (
             where.appliedToBudgetAt !== undefined &&
-            q.appliedToBudgetAt !== where.appliedToBudgetAt
+            (q.appliedToBudgetAt ?? null) !== where.appliedToBudgetAt
           ) {
             continue;
           }
@@ -880,6 +889,27 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
   assert.equal(q1Updated.vatAmount, 14_520_000);
   assert.equal(q1Updated.grandTotal, 196_020_000);
 
+  // P1-3 (Item 9): createQuotation with whitespace-only code auto-generates, non-string rejects 400
+  const blankCodeQ = await service.createQuotation(
+    10,
+    {
+      code: "   ",
+      title: "Báo giá mã trắng",
+      sections: [],
+    },
+    7,
+  );
+  assert.ok(blankCodeQ.code.trim().length > 0 && blankCodeQ.code.startsWith("BG-"));
+  await service.deleteQuotation(blankCodeQ.id, 7);
+  await assert.rejects(
+    service.createQuotation(
+      10,
+      { code: 123 as any, title: "Bad code type", sections: [] },
+      7,
+    ),
+    BadRequestException,
+  );
+
   // 5. Clone quotation (v2 DRAFT) & mark v1 SUPERSEDED
   const q2 = await service.cloneQuotation(
     q1.id,
@@ -891,18 +921,50 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
   const q1AfterClone = await service.getQuotation(q1.id, 7);
   assert.equal(q1AfterClone.status, "SUPERSEDED");
 
+  // P0-B1: SUPERSEDED quotation is immutable & terminal (cannot edit or resurrect!)
+  await assert.rejects(
+    service.updateQuotation(q1.id, { title: "Edit superseded" }, 7),
+    BadRequestException,
+  );
+  await assert.rejects(
+    service.updateQuotationStatus(q1.id, "APPROVED", 7),
+    BadRequestException,
+  );
+  await assert.rejects(
+    service.updateQuotationStatus(q1.id, "DRAFT", 7),
+    BadRequestException,
+  );
+
+  // P0-B1: Quotation state machine transitions: DRAFT -> SENT -> REJECTED -> DRAFT -> SENT -> APPROVED
+  await service.updateQuotationStatus(q2.id, "SENT", 7);
+  await service.updateQuotationStatus(q2.id, "REJECTED", 7);
+  // REJECTED cannot be edited directly; must return to DRAFT first
+  await assert.rejects(
+    service.updateQuotation(q2.id, { note: "Edit rejected" }, 7),
+    BadRequestException,
+  );
+  await service.updateQuotationStatus(q2.id, "DRAFT", 7);
+  await assert.rejects(
+    service.updateQuotationStatus(q2.id, "SUPERSEDED", 7),
+    BadRequestException,
+  );
+
   // 6. Apply baseline requires APPROVED
   await assert.rejects(
     service.applyBaseline(q2.id, {}, 7),
     BadRequestException,
   );
 
-  // Approve v2 -> P0-B1: APPROVED quotation cannot be edited!
+  // Approve v2 -> P0-B1: APPROVED quotation cannot be edited OR reverted to DRAFT even BEFORE applyBaseline!
   const q2Approved = await service.updateQuotationStatus(q2.id, "APPROVED", 7);
   assert.equal(q2Approved.status, "APPROVED");
   assert.equal(q2Approved.approvedBy, 7);
   await assert.rejects(
     service.updateQuotation(q2.id, { title: "Tamper approved" }, 7),
+    BadRequestException,
+  );
+  await assert.rejects(
+    service.updateQuotationStatus(q2.id, "DRAFT", 7),
     BadRequestException,
   );
 
@@ -911,14 +973,15 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
     { budgetBasis: "SUBTOTAL_BEFORE_VAT", allocationMode: "REPLACE" },
     7,
   );
+  // P1-1: SUBTOTAL_BEFORE_VAT sets Project.budget = costBaseWithOverhead (150M + 7.5M + 7.5M = 165M, excluding 16.5M profit!)
   assert.equal(baselineRes.project.contractValue, 196_020_000);
-  assert.equal(baselineRes.project.budget, 181_500_000);
+  assert.equal(baselineRes.project.budget, 165_000_000);
   assert.equal(baselineRes.allocationsUpdated, 1); // STRUCTURE updated in place
   assert.equal(baselineRes.allocationsCreated, 2); // ME_FIRE + CONTINGENCY created
   assert.ok(baselineRes.quotation.appliedToBudgetAt != null);
 
   // P1-1 & P1-2: Verify LEGACY_ZERO deleted; LEGACY_HAS_EXP, LEGACY_HAS_STL, LEGACY_HAS_SUB preserved;
-  // CONTINGENCY includes overhead (7.5M) + contingency (7.5M) + profit (16.5M) = 31.5M -> baseline buckets sum exactly to Project.budget (181.5M)
+  // CONTINGENCY includes overhead (7.5M) + contingency (7.5M) = 15M -> baseline buckets sum exactly to Project.budget (165M)
   const byCode = new Map(allocations.map((a) => [a.categoryCode, a]));
   assert.equal(byCode.has("LEGACY_ZERO"), false);
   assert.equal(byCode.has("LEGACY_HAS_EXP"), true);
@@ -926,13 +989,24 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
   assert.equal(byCode.has("LEGACY_HAS_SUB"), true);
   assert.equal(byCode.get("STRUCTURE").allocatedAmount, 100_000_000);
   assert.equal(byCode.get("ME_FIRE").allocatedAmount, 50_000_000);
-  assert.equal(byCode.get("CONTINGENCY").allocatedAmount, 31_500_000);
+  assert.equal(byCode.get("CONTINGENCY").allocatedAmount, 15_000_000);
   assert.equal(
     byCode.get("STRUCTURE").allocatedAmount +
       byCode.get("ME_FIRE").allocatedAmount +
       byCode.get("CONTINGENCY").allocatedAmount,
     baselineRes.project.budget,
   );
+
+  // P0-B1: Cloning an applied quotation with markPreviousSuperseded:true MUST keep the applied quotation APPROVED!
+  const q3Cloned = await service.cloneQuotation(
+    q2.id,
+    { markPreviousSuperseded: true },
+    7,
+  );
+  assert.equal(q3Cloned.version, 3);
+  const q2AfterClone = await service.getQuotation(q2.id, 7);
+  assert.equal(q2AfterClone.status, "APPROVED");
+  await service.deleteQuotation(q3Cloned.id, 7);
 
   // P0-B1: Applied quotation cannot be edited OR have its status changed
   await assert.rejects(
@@ -1001,7 +1075,7 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
   const voRes = (fulfilled[0] as PromiseFulfilledResult<any>).value;
   // VO direct=20M, grand=21.6M (applied ONCE, never double-added!)
   assert.equal(voRes.project.contractValue, 196_020_000 + 21_600_000);
-  assert.equal(voRes.project.budget, 181_500_000 + 20_000_000);
+  assert.equal(voRes.project.budget, 165_000_000 + 20_000_000);
   assert.equal(byCode.get("STRUCTURE").allocatedAmount, 120_000_000);
   assert.equal(voRes.allocationsUpdated, 1);
 

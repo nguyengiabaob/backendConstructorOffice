@@ -892,15 +892,15 @@ export class ProjectOverviewService {
 
     let description: string | null | undefined;
     if (data.description !== undefined) {
-      if (data.description !== null && typeof data.description !== "string") {
-        throw new BadRequestException("Milestone description must be a string");
-      }
-      description = data.description === null ? null : data.description.trim() || null;
+      description = parseStrictOptionalString(
+        data.description,
+        "Milestone description",
+      );
     }
 
     let sortOrder: number | undefined;
     if (data.sortOrder !== undefined) {
-      const parsed = Number(data.sortOrder);
+      const parsed = parseStrictNumber(data.sortOrder, "sortOrder");
       if (!Number.isInteger(parsed) || parsed < 0 || parsed > MAX_INT32) {
         throw new BadRequestException("sortOrder must be a non-negative integer");
       }
@@ -909,9 +909,9 @@ export class ProjectOverviewService {
 
     let weight: number | undefined;
     if (data.weight !== undefined) {
-      const parsed = Number(data.weight);
-      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1000) {
-        throw new BadRequestException("weight must be a non-negative number");
+      const parsed = parseStrictNumber(data.weight, "weight");
+      if (parsed < 0 || parsed > 1000) {
+        throw new BadRequestException("weight must be between 0 and 1000");
       }
       weight = parsed;
     }
@@ -932,7 +932,7 @@ export class ProjectOverviewService {
 
     let manualProgress: number | undefined;
     if (data.manualProgress !== undefined) {
-      const parsed = Number(data.manualProgress);
+      const parsed = parseStrictNumber(data.manualProgress, "manualProgress");
       if (!Number.isInteger(parsed) || parsed < 0 || parsed > 100) {
         throw new BadRequestException(
           "manualProgress must be an integer from 0 to 100",

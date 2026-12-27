@@ -585,13 +585,25 @@ async function checkFullMaterialInventoryAndLedgerWorkflows() {
     },
     materialTransactionItem: {
       count: async ({ where }: any) =>
-        transactions.reduce(
-          (sum, t) =>
+        transactions.reduce((sum, t) => {
+          if (
+            where?.transaction?.projectId !== undefined &&
+            t.projectId !== where.transaction.projectId
+          ) {
+            return sum;
+          }
+          if (
+            where?.transaction?.status?.in &&
+            !where.transaction.status.in.includes(t.status)
+          ) {
+            return sum;
+          }
+          return (
             sum +
             t.items.filter((it: any) => it.materialId === where.materialId)
-              .length,
-          0,
-        ),
+              .length
+          );
+        }, 0),
       update: async ({ where, data }: any) => {
         for (const t of transactions) {
           const item = t.items.find((it: any) => it.id === where.id);
@@ -646,7 +658,16 @@ async function checkFullMaterialInventoryAndLedgerWorkflows() {
         let count = 0;
         for (const q of quotations) {
           if (where.id !== undefined && q.id !== where.id) continue;
-          if (where.status !== undefined && q.status !== where.status) continue;
+          if (where.status !== undefined) {
+            if (typeof where.status === "string") {
+              if (q.status !== where.status) continue;
+            } else if (
+              where.status?.in &&
+              !where.status.in.includes(q.status)
+            ) {
+              continue;
+            }
+          }
           if (
             where.appliedToBudgetAt !== undefined &&
             (q.appliedToBudgetAt ?? null) !== where.appliedToBudgetAt
@@ -748,7 +769,7 @@ async function checkFullMaterialInventoryAndLedgerWorkflows() {
   );
   assert.match(autoSup.code, /^SUP-\d{8}-[A-Z0-9]{4}$/);
 
-  // P1-7: Global catalog & supplier RBAC (non-manager participant 9 rejected; manager 7 cannot deactivate)
+  // P1-7 (Item 11): Global catalog & supplier RBAC (create: manager/admin; update/delete: ADMIN ONLY!)
   await assert.rejects(
     materialService.createCatalogItem(
       { name: "Blocked", category: "Khác", unit: "cái" },
@@ -761,6 +782,10 @@ async function checkFullMaterialInventoryAndLedgerWorkflows() {
     ForbiddenException,
   );
   await assert.rejects(
+    materialService.updateCatalogItem(autoMat.id, { name: "Manager blocked" }, 7),
+    ForbiddenException,
+  );
+  await assert.rejects(
     materialService.updateCatalogItem(autoMat.id, { isActive: false }, 7),
     ForbiddenException,
   );
@@ -769,10 +794,20 @@ async function checkFullMaterialInventoryAndLedgerWorkflows() {
     ForbiddenException,
   );
   await assert.rejects(
+    materialService.updateSupplier(autoSup.id, { name: "Manager blocked" }, 7),
+    ForbiddenException,
+  );
+  await assert.rejects(
     materialService.updateSupplier(autoSup.id, { isActive: false }, 7),
     ForbiddenException,
   );
-  // ADMIN can deactivate
+  // ADMIN can update/deactivate global catalog & supplier
+  const updatedAutoMat = await materialService.updateCatalogItem(
+    autoMat.id,
+    { referencePrice: 92_000 },
+    1,
+  );
+  assert.equal(updatedAutoMat.referencePrice, 92_000);
   const deactivatedSup = await materialService.updateSupplier(
     autoSup.id,
     { isActive: false },
@@ -1024,6 +1059,12 @@ async function checkFullMaterialInventoryAndLedgerWorkflows() {
   );
 
   // 7. Cancel guard & full reversal
+  // P0-B3 (Item 2): Cancelling issue1 while ret1 (200) is still active MUST reject 400 (issuedQty 800 - 800 = 0 < returnedQty 200!)
+  await assert.rejects(
+    materialService.cancelTransaction(issue1.id, 7),
+    BadRequestException,
+  );
+
   // First cancel adj1 (-100 -> adds +100 back -> 1400), then cancel ret1 (+200 -> -200 -> 1200)
   await materialService.cancelTransaction(adj1.id, 7);
   assert.equal(balances[0].qtyOnHand, 1400);
@@ -1036,6 +1077,63 @@ async function checkFullMaterialInventoryAndLedgerWorkflows() {
   assert.equal(balances[0].qtyOnHand, 2000);
   assert.equal(expenses.length, 0);
   assert.equal(plans[0].issuedQty, 0);
+
+  // P0-B4 (Item 7): Chronological MWA replay with intervening SITE_ISSUE + positive ADJUSTMENT
+  const mwaMat = await materialService.createCatalogItem(
+    { name: "Cát vàng MWA", category: "Cát đá", unit: "m3", referencePrice: 10_000 },
+    7,
+  );
+  await materialService.createTransaction(
+    10,
+    {
+      type: "PURCHASE_IMPORT",
+      transactionDate: "2026-06-01",
+      postImmediately: true,
+      items: [{ materialId: mwaMat.id, quantity: 100, unitCost: 10_000 }],
+    },
+    7,
+  );
+  await materialService.createTransaction(
+    10,
+    {
+      type: "SITE_ISSUE",
+      transactionDate: "2026-06-02",
+      postImmediately: true,
+      items: [{ materialId: mwaMat.id, quantity: 80 }],
+    },
+    7,
+  );
+  await materialService.createTransaction(
+    10,
+    {
+      type: "PURCHASE_IMPORT",
+      transactionDate: "2026-06-03",
+      postImmediately: true,
+      items: [{ materialId: mwaMat.id, quantity: 80, unitCost: 20_000 }],
+    },
+    7,
+  );
+  // After 100@10k -> issue 80 (20@10k) -> +80@20k => qty=100, avg=(200k+1600k)/100 = 18,000
+  const mwaPosAdj = await materialService.createTransaction(
+    10,
+    {
+      type: "ADJUSTMENT",
+      transactionDate: "2026-06-04",
+      postImmediately: true,
+      items: [{ materialId: mwaMat.id, quantity: 20, unitCost: 30_000 }],
+    },
+    7,
+  );
+  assert.equal(
+    balances.find((b) => b.materialId === mwaMat.id).avgUnitCost,
+    20_000,
+  );
+  await materialService.cancelTransaction(mwaPosAdj.id, 7);
+  // Chronological replay MUST restore exact 18,000 (NOT naive 14,444.44!)
+  assert.equal(
+    balances.find((b) => b.materialId === mwaMat.id).avgUnitCost,
+    18_000,
+  );
 
   // P0-B4: Cancel imp2 -> subtracts 1000 -> qtyOnHand=1000, purchasedQty=1000, AND avgUnitCost deterministically recomputed back to 17,000!
   await materialService.cancelTransaction(imp2.id, 7);
@@ -1091,9 +1189,94 @@ async function checkFullMaterialInventoryAndLedgerWorkflows() {
     BadRequestException,
   );
 
+  // P1-9 (Item 10): deleteProjectMaterialPlan also rejects when a DRAFT (non-cancelled) transaction references the material!
+  const pendingPlanMat = await materialService.createCatalogItem(
+    { name: "Đá 1x2", category: "Cát đá", unit: "m3", referencePrice: 300_000 },
+    7,
+  );
+  const pendingPlanRow = await materialService.upsertProjectMaterialPlan(
+    10,
+    { materialId: pendingPlanMat.id, plannedQty: 50 },
+    7,
+  );
+  const pendingDraftTx = await materialService.createTransaction(
+    10,
+    {
+      code: "   ", // P1-3 (Item 9): whitespace-only code auto-generates cleanly!
+      type: "PURCHASE_IMPORT",
+      transactionDate: "2026-06-05",
+      items: [{ materialId: pendingPlanMat.id, quantity: 10, unitCost: 300_000 }],
+    },
+    7,
+  );
+  assert.ok(pendingDraftTx.code.trim().length > 0 && pendingDraftTx.code.startsWith("PN-"));
+  await assert.rejects(
+    materialService.deleteProjectMaterialPlan(10, pendingPlanRow.planId, 7),
+    BadRequestException,
+  );
+  await materialService.cancelTransaction(pendingDraftTx.id, 7);
+  const deletedPendingPlan = await materialService.deleteProjectMaterialPlan(
+    10,
+    pendingPlanRow.planId,
+    7,
+  );
+  assert.equal(deletedPendingPlan.deleted, true);
+
   // 8. P0-B5 & P0-B3: Switch policy to ON_PURCHASE_DIRECT -> PURCHASE_IMPORT posts MATERIAL_PURCHASE expense & increments issuedQty WITHOUT adding to StockBalance.qtyOnHand!
   materialCostPolicy = "ON_PURCHASE_DIRECT";
+
+  // P0-B5 (Item 2): Pure ON_PURCHASE_DIRECT material with qtyOnHand=0 STILL reports accurate consumedValue > 0!
+  const directOnlyMat = await materialService.createCatalogItem(
+    { name: "Ống nhựa PVC", category: "M&E", unit: "m", referencePrice: 20_000 },
+    7,
+  );
+  const dirImp1 = await materialService.createTransaction(
+    10,
+    {
+      type: "PURCHASE_IMPORT",
+      supplierId: supplier.id,
+      transactionDate: "2026-06-06",
+      vatPct: 10,
+      postImmediately: true,
+      items: [{ materialId: directOnlyMat.id, quantity: 100, unitCost: 25_000 }],
+    },
+    7,
+  );
+  // landed = 27,500; qtyOnHand = 0; avgUnitCost = 27,500 -> consumedValue = 2,750,000!
+  const dirSummary1 = await materialService.getProjectSummary(10, 7);
+  const dirRow1 = dirSummary1.items.find((r) => r.materialId === directOnlyMat.id)!;
+  assert.equal(dirRow1.qtyOnHand, 0);
+  assert.equal(dirRow1.avgUnitCost, 27_500);
+  assert.equal(dirRow1.consumedValue, 2_750_000);
+
+  const dirImp2 = await materialService.createTransaction(
+    10,
+    {
+      type: "PURCHASE_IMPORT",
+      supplierId: supplier.id,
+      transactionDate: "2026-06-06",
+      postImmediately: true,
+      items: [{ materialId: directOnlyMat.id, quantity: 100, unitCost: 32_500 }],
+    },
+    7,
+  );
+  assert.equal(
+    balances.find((b) => b.materialId === directOnlyMat.id).avgUnitCost,
+    30_000,
+  );
+  await materialService.cancelTransaction(dirImp2.id, 7);
+  assert.equal(
+    balances.find((b) => b.materialId === directOnlyMat.id).avgUnitCost,
+    27_500,
+  );
+  await materialService.cancelTransaction(dirImp1.id, 7);
+  assert.equal(
+    balances.find((b) => b.materialId === directOnlyMat.id).avgUnitCost,
+    0,
+  );
+
   const qtyBeforeDirect = balances[0].qtyOnHand;
+  const expensesBeforeDirect = expenses.length;
   const impDirect = await materialService.createTransaction(
     10,
     {
@@ -1107,9 +1290,11 @@ async function checkFullMaterialInventoryAndLedgerWorkflows() {
   );
   assert.equal(impDirect.status, "POSTED");
   assert.equal(balances[0].qtyOnHand, qtyBeforeDirect); // NO warehouse double-count!
-  assert.equal(expenses.length, 1);
-  assert.equal(expenses[0].sourceType, "MATERIAL_PURCHASE");
-  assert.equal(expenses[0].amount, 6_000_000);
+  assert.equal(expenses.length, expensesBeforeDirect + 1);
+  const impDirectExp = expenses.find((e) => e.sourceRefId === impDirect.id);
+  assert.ok(impDirectExp);
+  assert.equal(impDirectExp.sourceType, "MATERIAL_PURCHASE");
+  assert.equal(impDirectExp.amount, 6_000_000);
   assert.equal(plans[0].issuedQty, 300);
 
   // P0-B3: SITE_RETURN under ON_PURCHASE_DIRECT adds to qtyOnHand & returnedQty WITHOUT creating negative credit expense!
@@ -1125,7 +1310,14 @@ async function checkFullMaterialInventoryAndLedgerWorkflows() {
   );
   assert.equal(balances[0].qtyOnHand, qtyBeforeDirect + 50);
   assert.equal(plans[0].returnedQty, 50);
-  assert.equal(expenses.length, 1); // NO negative credit expense posted!
+  assert.equal(expenses.length, expensesBeforeDirect + 1); // NO negative credit expense posted!
+
+  // P0-B3 (Item 2): Cancelling impDirect while retDirect (50) is still active MUST reject 400!
+  await assert.rejects(
+    materialService.cancelTransaction(impDirect.id, 7),
+    BadRequestException,
+  );
+
   await materialService.cancelTransaction(retDirect.id, 7);
   assert.equal(balances[0].qtyOnHand, qtyBeforeDirect);
   assert.equal(plans[0].returnedQty, 0);
@@ -1148,7 +1340,11 @@ async function checkFullMaterialInventoryAndLedgerWorkflows() {
 
   // Reversing impDirect removes expense and reverses BOTH purchasedQty & issuedQty
   await materialService.cancelTransaction(impDirect.id, 7);
-  assert.equal(expenses.length, 0);
+  assert.equal(expenses.length, expensesBeforeDirect);
+  assert.equal(
+    expenses.some((e) => e.sourceRefId === impDirect.id),
+    false,
+  );
   assert.equal(plans[0].issuedQty, 0);
   assert.equal(plans[0].purchasedQty, 1000);
 
