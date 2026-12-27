@@ -84,6 +84,7 @@ export interface QuotationItemInput {
   machineUnitPrice?: number;
   unitPrice?: number;
   budgetCategoryCode?: string | null;
+  materialCatalogId?: number | null;
   sortOrder?: number;
   note?: string | null;
 }
@@ -143,6 +144,7 @@ export interface QuotationItemData {
   unitPrice: number;
   lineTotal: number;
   budgetCategoryCode: string | null;
+  materialCatalogId: number | null;
   sortOrder: number;
   note: string | null;
 }

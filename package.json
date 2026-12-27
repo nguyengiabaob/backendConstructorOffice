@@ -52,6 +52,7 @@
     "check:project": "ts-node src/services/project.service.check.ts",
     "check:project-overview": "ts-node src/services/Project/project-overview.service.check.ts",
     "check:project-quotation": "ts-node src/services/Project/project-quotation.service.check.ts",
+    "check:material": "ts-node src/services/Material/material.service.check.ts",
     "check:file": "ts-node src/services/File/File.Service.check.ts",
     "check:language": "ts-node src/services/Language/Language.Service.check.ts",
     "check:guard": "ts-node src/middlewares/guard.middleware.check.ts",

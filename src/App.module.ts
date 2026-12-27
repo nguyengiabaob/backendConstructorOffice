@@ -9,6 +9,7 @@ import { McpModule } from "./modules/mcpModule";
 import { ChatWorkspaceModule } from "./modules/chatWorkspaceModule";
 import { OnlyOfficeModule } from "./modules/onlyofficeModule";
 import { NotificationModule } from "./modules/notificationModule";
+import { MaterialModule } from "./modules/materialModule";
 @Global()
 @Module({
   imports: [
@@ -22,6 +23,7 @@ import { NotificationModule } from "./modules/notificationModule";
     ChatWorkspaceModule,
     OnlyOfficeModule,
     NotificationModule,
+    MaterialModule,
   ],
 })
 export class AppModule {}

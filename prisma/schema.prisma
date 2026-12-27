@@ -55,8 +55,11 @@ model Project {
   milestones        ProjectMilestone[]
   budgetAllocations ProjectBudgetAllocation[]
   expenses          ProjectExpense[]
-  costConfig        ProjectCostConfig?
-  quotations        ProjectQuotation[]
+  costConfig           ProjectCostConfig?
+  quotations           ProjectQuotation[]
+  stockLocation        StockLocation?
+  materialPlans        ProjectMaterialPlan[]
+  materialTransactions MaterialTransaction[]
   id                Int       @id @default(autoincrement())
   name              String
   projectCode       String    @unique
@@ -138,6 +141,25 @@ enum QuotationStatus {
   SUPERSEDED
 }
 
+enum StockLocationType {
+  CENTRAL_WAREHOUSE
+  PROJECT_SITE
+}
+
+enum MaterialTxType {
+  PURCHASE_IMPORT
+  SITE_ISSUE
+  SITE_RETURN
+  ADJUSTMENT
+}
+
+enum MaterialTxStatus {
+  DRAFT
+  APPROVED
+  POSTED
+  CANCELLED
+}
+
 model ProjectMilestone {
   id               Int                   @id @default(autoincrement())
   projectId        Int
@@ -156,10 +178,12 @@ model ProjectMilestone {
   createdAt        DateTime              @default(now())
   updatedAt        DateTime              @updatedAt
 
-  project           Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  tasks             Task[]
-  expenses          ProjectExpense[]
-  quotationSections QuotationSection[]
+  project              Project               @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  tasks                Task[]
+  expenses             ProjectExpense[]
+  quotationSections    QuotationSection[]
+  materialPlans        ProjectMaterialPlan[]
+  materialTransactions MaterialTransaction[]
 
   @@index([projectId, sortOrder])
 }
@@ -175,8 +199,10 @@ model ProjectBudgetAllocation {
   createdAt       DateTime         @default(now())
   updatedAt       DateTime         @updatedAt
 
-  project  Project          @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  expenses ProjectExpense[]
+  project              Project               @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  expenses             ProjectExpense[]
+  materialPlans        ProjectMaterialPlan[]
+  materialTransactions MaterialTransaction[]
 
   @@index([projectId, sortOrder])
 }
@@ -321,12 +347,159 @@ model QuotationItem {
   unitPrice          Decimal @default(0) @db.Decimal(18, 2)
   lineTotal          Decimal @default(0) @db.Decimal(18, 2)
   budgetCategoryCode String?
+  materialCatalogId  Int?
   sortOrder          Int     @default(0)
   note               String? @db.Text
 
-  section QuotationSection @relation(fields: [sectionId], references: [id], onDelete: Cascade)
+  section         QuotationSection @relation(fields: [sectionId], references: [id], onDelete: Cascade)
+  materialCatalog MaterialCatalog? @relation(fields: [materialCatalogId], references: [id], onDelete: SetNull)
 
   @@index([sectionId, sortOrder])
+  @@index([materialCatalogId])
+}
+
+model Supplier {
+  id           Int                   @id @default(autoincrement())
+  code         String                @unique
+  name         String
+  taxCode      String?
+  contactName  String?
+  phone        String?
+  email        String?
+  address      String?
+  isActive     Boolean               @default(true)
+  createdAt    DateTime              @default(now())
+  updatedAt    DateTime              @updatedAt
+  transactions MaterialTransaction[]
+}
+
+model MaterialCatalog {
+  id                        Int                       @id @default(autoincrement())
+  code                      String                    @unique
+  name                      String
+  category                  String
+  unit                      String
+  referencePrice            Decimal                   @default(0) @db.Decimal(18, 2)
+  defaultBudgetCategoryCode String?
+  specs                     String?                   @db.Text
+  isActive                  Boolean                   @default(true)
+  createdAt                 DateTime                  @default(now())
+  updatedAt                 DateTime                  @updatedAt
+  quotationItems            QuotationItem[]
+  projectPlans              ProjectMaterialPlan[]
+  stockBalances             StockBalance[]
+  transactionItems          MaterialTransactionItem[]
+}
+
+model StockLocation {
+  id           Int                   @id @default(autoincrement())
+  code         String                @unique
+  name         String
+  type         StockLocationType
+  projectId    Int?                  @unique
+  address      String?
+  isActive     Boolean               @default(true)
+  createdAt    DateTime              @default(now())
+  updatedAt    DateTime              @updatedAt
+  project      Project?              @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  balances     StockBalance[]
+  transactions MaterialTransaction[]
+}
+
+model ProjectMaterialPlan {
+  id                Int                      @id @default(autoincrement())
+  projectId         Int
+  materialId        Int
+  milestoneId       Int?
+  allocationId      Int?
+  plannedQty        Decimal                  @default(0) @db.Decimal(14, 4)
+  plannedUnitPrice  Decimal                  @default(0) @db.Decimal(18, 2)
+  purchasedQty      Decimal                  @default(0) @db.Decimal(14, 4)
+  issuedQty         Decimal                  @default(0) @db.Decimal(14, 4)
+  returnedQty       Decimal                  @default(0) @db.Decimal(14, 4)
+  minStockThreshold Decimal                  @default(0) @db.Decimal(14, 4)
+  zone              String?
+  cocqVerified      Boolean                  @default(false)
+  etaDate           DateTime?
+  updatedAt         DateTime                 @updatedAt
+  project           Project                  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  material          MaterialCatalog          @relation(fields: [materialId], references: [id], onDelete: Restrict)
+  milestone         ProjectMilestone?        @relation(fields: [milestoneId], references: [id], onDelete: SetNull)
+  allocation        ProjectBudgetAllocation? @relation(fields: [allocationId], references: [id], onDelete: SetNull)
+
+  @@unique([projectId, materialId])
+  @@index([projectId, milestoneId])
+  @@index([materialId])
+  @@index([milestoneId])
+  @@index([allocationId])
+}
+
+model StockBalance {
+  id          Int             @id @default(autoincrement())
+  locationId  Int
+  materialId  Int
+  qtyOnHand   Decimal         @default(0) @db.Decimal(14, 4)
+  avgUnitCost Decimal         @default(0) @db.Decimal(18, 2)
+  updatedAt   DateTime        @updatedAt
+  location    StockLocation   @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  material    MaterialCatalog @relation(fields: [materialId], references: [id], onDelete: Restrict)
+
+  @@unique([locationId, materialId])
+  @@index([materialId])
+}
+
+model MaterialTransaction {
+  id              Int                       @id @default(autoincrement())
+  code            String                    @unique
+  type            MaterialTxType
+  status          MaterialTxStatus          @default(DRAFT)
+  projectId       Int
+  locationId      Int
+  supplierId      Int?
+  milestoneId     Int?
+  allocationId    Int?
+  transactionDate DateTime
+  vatPct          Decimal                   @default(0) @db.Decimal(5, 2)
+  freightCost     Decimal                   @default(0) @db.Decimal(18, 2)
+  subtotalAmount  Decimal                   @default(0) @db.Decimal(18, 2)
+  totalAmount     Decimal                   @default(0) @db.Decimal(18, 2)
+  invoiceFileId   Int?
+  note            String?                   @db.Text
+  createdBy       Int
+  approvedBy      Int?
+  postedAt        DateTime?
+  createdAt       DateTime                  @default(now())
+  updatedAt       DateTime                  @updatedAt
+  project         Project                   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  location        StockLocation             @relation(fields: [locationId], references: [id], onDelete: Restrict)
+  supplier        Supplier?                 @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  milestone       ProjectMilestone?         @relation(fields: [milestoneId], references: [id], onDelete: SetNull)
+  allocation      ProjectBudgetAllocation?  @relation(fields: [allocationId], references: [id], onDelete: SetNull)
+  invoiceFile     File?                     @relation("MaterialTxInvoice", fields: [invoiceFileId], references: [id], onDelete: SetNull)
+  items           MaterialTransactionItem[]
+
+  @@index([projectId, transactionDate])
+  @@index([type, status])
+  @@index([locationId])
+  @@index([supplierId])
+  @@index([milestoneId])
+  @@index([allocationId])
+  @@index([invoiceFileId])
+}
+
+model MaterialTransactionItem {
+  id            Int                 @id @default(autoincrement())
+  transactionId Int
+  materialId    Int
+  quantity      Decimal             @db.Decimal(14, 4)
+  unitCost      Decimal             @db.Decimal(18, 2)
+  lineTotal     Decimal             @db.Decimal(18, 2)
+  note          String?
+  transaction   MaterialTransaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  material      MaterialCatalog     @relation(fields: [materialId], references: [id], onDelete: Restrict)
+
+  @@index([transactionId])
+  @@index([materialId])
 }
 
 enum TaskType {
@@ -400,10 +573,11 @@ model File {
   project      Project? @relation(fields: [projectId], references: [id], onDelete: SetNull)
   task         Task?    @relation(fields: [taskId], references: [id], onDelete: SetNull)
   folder       Folder?  @relation(fields: [folderId], references: [id], onDelete: SetNull)
-  uploader           User               @relation("FileUploader", fields: [uploadedBy], references: [id])
-  shareLinks         FileShareLink[]
-  expenseReceipts    ProjectExpense[]
-  exportedQuotations ProjectQuotation[] @relation("QuotationExportFile")
+  uploader                    User                  @relation("FileUploader", fields: [uploadedBy], references: [id])
+  shareLinks                  FileShareLink[]
+  expenseReceipts             ProjectExpense[]
+  exportedQuotations          ProjectQuotation[]    @relation("QuotationExportFile")
+  materialTransactionInvoices MaterialTransaction[] @relation("MaterialTxInvoice")
 
   @@index([projectId])
   @@index([taskId])

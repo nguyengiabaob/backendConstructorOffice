@@ -100,6 +100,7 @@ export interface ComputedQuotationItem {
   unitPrice: number;
   lineTotal: number;
   budgetCategoryCode: string | null;
+  materialCatalogId: number | null;
   sortOrder: number;
   note: string | null;
 }
@@ -152,6 +153,7 @@ export function computeQuotationTotals(input: {
       machineUnitPrice?: unknown;
       unitPrice?: unknown;
       budgetCategoryCode?: string | null;
+      materialCatalogId?: number | null;
       sortOrder?: number;
       note?: string | null;
     }>;
@@ -216,6 +218,7 @@ export function computeQuotationTotals(input: {
             unitPrice: effectiveUnitPrice,
             lineTotal,
             budgetCategoryCode: itemCategory,
+            materialCatalogId: item.materialCatalogId ?? null,
             sortOrder:
               item.sortOrder !== undefined ? item.sortOrder : itemIndex + 1,
             note: item.note?.trim() || null,
@@ -903,6 +906,16 @@ export class ProjectQuotationService {
           }
           itemCategory = item.budgetCategoryCode.trim() || null;
         }
+        let materialCatalogId: number | null = null;
+        if (
+          item.materialCatalogId !== undefined &&
+          item.materialCatalogId !== null
+        ) {
+          materialCatalogId = this.assertPositiveInt(
+            Number(item.materialCatalogId),
+            "materialCatalogId",
+          );
+        }
         let note: string | null = null;
         if (item.note !== undefined && item.note !== null) {
           if (typeof item.note !== "string") {
@@ -957,6 +970,7 @@ export class ProjectQuotationService {
               ? this.parseNonNegativeMoney(item.unitPrice, "unitPrice")
               : 0,
           budgetCategoryCode: itemCategory,
+          materialCatalogId,
           sortOrder: itemSortOrder,
           note,
         };
@@ -995,6 +1009,33 @@ export class ProjectQuotationService {
     if (existing.length !== milestoneIds.length) {
       throw new BadRequestException(
         "One or more section milestoneId values do not belong to this project",
+      );
+    }
+  }
+
+  private async validateItemMaterials(
+    sections: ReadonlyArray<QuotationSectionInput>,
+    db: any = this.prisma,
+  ): Promise<void> {
+    if (!db.materialCatalog?.findMany) return;
+    const materialIds = Array.from(
+      new Set(
+        sections.flatMap((s) =>
+          (s.items ?? [])
+            .map((it) => it.materialCatalogId)
+            .filter((id): id is number => id != null),
+        ),
+      ),
+    );
+    if (materialIds.length === 0) return;
+
+    const existing = await db.materialCatalog.findMany({
+      where: { id: { in: materialIds } },
+      select: { id: true },
+    });
+    if (existing.length !== materialIds.length) {
+      throw new BadRequestException(
+        "One or more item materialCatalogId values do not exist in MaterialCatalog",
       );
     }
   }
@@ -1081,6 +1122,7 @@ export class ProjectQuotationService {
             ? compItem.lineTotal
             : round2(Number(it.lineTotal ?? 0)),
           budgetCategoryCode: it.budgetCategoryCode ?? null,
+          materialCatalogId: it.materialCatalogId ?? null,
           sortOrder: it.sortOrder ?? iIdx + 1,
           note: it.note ?? null,
         };
@@ -1653,6 +1695,7 @@ export class ProjectQuotationService {
     try {
       const created = await (this.prisma as any).$transaction(async (tx: any) => {
         await this.validateSectionMilestones(projectId, rawSections, tx);
+        await this.validateItemMaterials(rawSections, tx);
         const code =
           explicitCode ?? (await this.generateQuotationCode(projectId, tx));
 
@@ -1701,6 +1744,7 @@ export class ProjectQuotationService {
                     unitPrice: item.unitPrice,
                     lineTotal: item.lineTotal,
                     budgetCategoryCode: item.budgetCategoryCode,
+                    materialCatalogId: item.materialCatalogId,
                     sortOrder: item.sortOrder,
                     note: item.note,
                   })),
@@ -1849,6 +1893,7 @@ export class ProjectQuotationService {
             machineUnitPrice: Number(it.machineUnitPrice ?? 0),
             unitPrice: Number(it.unitPrice ?? 0),
             budgetCategoryCode: it.budgetCategoryCode ?? null,
+            materialCatalogId: it.materialCatalogId ?? null,
             sortOrder: it.sortOrder,
             note: it.note ?? null,
           })),
@@ -1870,6 +1915,7 @@ export class ProjectQuotationService {
           normalizedSections,
           tx,
         );
+        await this.validateItemMaterials(normalizedSections, tx);
         await tx.quotationSection.deleteMany({
           where: { quotationId },
         });
@@ -1931,6 +1977,7 @@ export class ProjectQuotationService {
                         unitPrice: item.unitPrice,
                         lineTotal: item.lineTotal,
                         budgetCategoryCode: item.budgetCategoryCode,
+                        materialCatalogId: item.materialCatalogId,
                         sortOrder: item.sortOrder,
                         note: item.note,
                       })),
@@ -2091,6 +2138,7 @@ export class ProjectQuotationService {
                   unitPrice: item.unitPrice,
                   lineTotal: item.lineTotal,
                   budgetCategoryCode: item.budgetCategoryCode,
+                  materialCatalogId: item.materialCatalogId,
                   sortOrder: item.sortOrder,
                   note: item.note,
                 })),
@@ -2296,6 +2344,88 @@ export class ProjectQuotationService {
             },
           });
           allocationsCreated += 1;
+        }
+      }
+
+      // Sync linked MaterialCatalog items into ProjectMaterialPlan plannedQty
+      if (tx.projectMaterialPlan?.upsert) {
+        const materialPlanAgg = new Map<
+          number,
+          { qty: number; unitPrice: number; milestoneId: number | null; categoryCode: string | null }
+        >();
+        for (const section of computed.sections) {
+          for (const item of section.items) {
+            if (item.materialCatalogId == null) continue;
+            const prev = materialPlanAgg.get(item.materialCatalogId);
+            const itemPrice =
+              item.materialUnitPrice > 0
+                ? item.materialUnitPrice
+                : item.unitPrice;
+            if (prev) {
+              prev.qty = round4(prev.qty + item.quantity);
+              if (itemPrice > 0) prev.unitPrice = itemPrice;
+            } else {
+              materialPlanAgg.set(item.materialCatalogId, {
+                qty: item.quantity,
+                unitPrice: itemPrice,
+                milestoneId: section.milestoneId ?? null,
+                categoryCode:
+                  item.budgetCategoryCode || section.budgetCategoryCode || null,
+              });
+            }
+          }
+        }
+
+        if (materialPlanAgg.size > 0) {
+          const allProjectAllocs: any[] =
+            await tx.projectBudgetAllocation.findMany({
+              where: { projectId: project.id },
+              select: { id: true, categoryCode: true },
+            });
+          const allocIdByCode = new Map<string, number>();
+          for (const a of allProjectAllocs) {
+            if (!allocIdByCode.has(a.categoryCode)) {
+              allocIdByCode.set(a.categoryCode, a.id);
+            }
+          }
+
+          for (const [materialId, agg] of materialPlanAgg.entries()) {
+            const existingPlan = tx.projectMaterialPlan.findUnique
+              ? await tx.projectMaterialPlan.findUnique({
+                  where: {
+                    projectId_materialId: { projectId: project.id, materialId },
+                  },
+                })
+              : null;
+            const nextPlannedQty = isVO
+              ? round4(Number(existingPlan?.plannedQty ?? 0) + agg.qty)
+              : agg.qty;
+            const allocationId =
+              (agg.categoryCode ? allocIdByCode.get(agg.categoryCode) : null) ??
+              null;
+
+            await tx.projectMaterialPlan.upsert({
+              where: {
+                projectId_materialId: { projectId: project.id, materialId },
+              },
+              create: {
+                projectId: project.id,
+                materialId,
+                milestoneId: agg.milestoneId,
+                allocationId,
+                plannedQty: nextPlannedQty,
+                plannedUnitPrice: agg.unitPrice,
+              },
+              update: {
+                plannedQty: nextPlannedQty,
+                ...(agg.unitPrice > 0 ? { plannedUnitPrice: agg.unitPrice } : {}),
+                ...(agg.milestoneId != null
+                  ? { milestoneId: agg.milestoneId }
+                  : {}),
+                ...(allocationId != null ? { allocationId } : {}),
+              },
+            });
+          }
         }
       }
 

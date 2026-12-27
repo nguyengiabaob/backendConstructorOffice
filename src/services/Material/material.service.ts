@@ -1,0 +1,2278 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+  Optional,
+} from "@nestjs/common";
+import { Prisma } from "@prisma/client";
+import { PrismaService } from "../../../shared/Database/prisma.service";
+import type {
+  CreateMaterialCatalogData,
+  CreateMaterialTransactionData,
+  CreateSupplierData,
+  ExpenseBreakdownBySourceData,
+  MaterialCatalogItem,
+  MaterialCategoryBreakdown,
+  MaterialTransactionData,
+  MaterialTransactionListData,
+  MaterialTransactionListQuery,
+  MaterialTxStatus,
+  MaterialTxType,
+  OverviewMaterialSummaryData,
+  ProjectMaterialKpis,
+  ProjectMaterialRow,
+  ProjectMaterialSummaryData,
+  SupplierItem,
+  UpdateMaterialCatalogData,
+  UpdateSupplierData,
+  UpsertProjectMaterialPlanData,
+} from "../../IService/IMaterialService";
+import type { MaterialCostPolicy } from "../../IService/IProjectQuotationService";
+import { ResourceAuthzService } from "../Auth/resource-authz.service";
+import { parseOptionalDate } from "../Project/project-overview.service";
+import { getBudgetCategoryName } from "../Project/project-quotation.presets";
+import { round1, round2 } from "../Project/project-quotation.service";
+
+const MAX_INT32 = 2147483647;
+const MATERIAL_TX_TYPES: readonly MaterialTxType[] = [
+  "PURCHASE_IMPORT",
+  "SITE_ISSUE",
+  "SITE_RETURN",
+  "ADJUSTMENT",
+];
+const MATERIAL_TX_STATUSES: readonly MaterialTxStatus[] = [
+  "DRAFT",
+  "APPROVED",
+  "POSTED",
+  "CANCELLED",
+];
+
+export function round4(value: number): number {
+  return Math.round((value + Number.EPSILON) * 10000) / 10000;
+}
+
+function toIso(value: Date | string | null | undefined): string {
+  if (!value) return new Date().toISOString();
+  return value instanceof Date
+    ? value.toISOString()
+    : new Date(value).toISOString();
+}
+
+function toIsoOrNull(value: Date | string | null | undefined): string | null {
+  if (!value) return null;
+  return value instanceof Date
+    ? value.toISOString()
+    : new Date(value).toISOString();
+}
+
+export function computeMovingWeightedAverage(
+  oldQty: number,
+  oldAvgCost: number,
+  addedQty: number,
+  incomingUnitCost: number,
+): { newQty: number; newAvgUnitCost: number } {
+  const newQty = round4(oldQty + addedQty);
+  if (newQty <= 0) {
+    return { newQty: Math.max(0, newQty), newAvgUnitCost: round2(incomingUnitCost) };
+  }
+  const weighted =
+    (oldQty * oldAvgCost + addedQty * incomingUnitCost) / newQty;
+  return {
+    newQty,
+    newAvgUnitCost: round2(weighted),
+  };
+}
+
+export function computePurchaseLandedCosts(input: {
+  items: ReadonlyArray<{ quantity: number; unitCost: number }>;
+  vatPct: number;
+  freightCost: number;
+}): {
+  subtotalAmount: number;
+  vatAmount: number;
+  totalAmount: number;
+  lineTotals: number[];
+  landedUnitCosts: number[];
+} {
+  const lineTotals = input.items.map((it) => round2(it.quantity * it.unitCost));
+  const subtotalAmount = round2(lineTotals.reduce((sum, v) => sum + v, 0));
+  const vatAmount = round2(subtotalAmount * (input.vatPct / 100));
+  const extraCost = round2(vatAmount + input.freightCost);
+  const totalAmount = round2(subtotalAmount + extraCost);
+
+  const totalQty = input.items.reduce((sum, it) => sum + it.quantity, 0);
+  const landedUnitCosts = input.items.map((it, idx) => {
+    if (it.quantity <= 0) return 0;
+    if (subtotalAmount > 0) {
+      const share = extraCost * (lineTotals[idx] / subtotalAmount);
+      return round2((lineTotals[idx] + share) / it.quantity);
+    }
+    if (totalQty > 0) {
+      return round2(extraCost / totalQty);
+    }
+    return round2(it.unitCost);
+  });
+
+  return {
+    subtotalAmount,
+    vatAmount,
+    totalAmount,
+    lineTotals,
+    landedUnitCosts,
+  };
+}
+
+export function computeProjectMaterialMetrics(
+  plans: ReadonlyArray<{
+    id: number;
+    projectId: number;
+    materialId: number;
+    milestoneId: number | null;
+    allocationId: number | null;
+    plannedQty: unknown;
+    plannedUnitPrice: unknown;
+    purchasedQty: unknown;
+    issuedQty: unknown;
+    returnedQty: unknown;
+    minStockThreshold: unknown;
+    zone: string | null;
+    cocqVerified: boolean;
+    etaDate: Date | string | null;
+    updatedAt?: Date | string;
+    material: {
+      code: string;
+      name: string;
+      category: string;
+      unit: string;
+    };
+    milestone?: { code: string; title: string } | null;
+    allocation?: { name: string } | null;
+  }>,
+  balancesByMaterialId: ReadonlyMap<
+    number,
+    { qtyOnHand: unknown; avgUnitCost: unknown }
+  >,
+): {
+  items: ProjectMaterialRow[];
+  kpis: ProjectMaterialKpis;
+  categoryBreakdown: MaterialCategoryBreakdown[];
+  overviewSummary: OverviewMaterialSummaryData;
+} {
+  let plannedTotalValue = 0;
+  let stockOnHandValue = 0;
+  let purchasedTotalValue = 0;
+  let consumedTotalValue = 0;
+  let lowStockCount = 0;
+  let overPlanCount = 0;
+
+  const categoryMap = new Map<
+    string,
+    {
+      itemCount: number;
+      plannedValue: number;
+      stockValue: number;
+      consumedValue: number;
+    }
+  >();
+
+  const items: ProjectMaterialRow[] = plans.map((plan) => {
+    const plannedQty = round4(Number(plan.plannedQty ?? 0));
+    const plannedUnitPrice = round2(Number(plan.plannedUnitPrice ?? 0));
+    const purchasedQty = round4(Number(plan.purchasedQty ?? 0));
+    const issuedQty = round4(Number(plan.issuedQty ?? 0));
+    const returnedQty = round4(Number(plan.returnedQty ?? 0));
+    const minStockThreshold = round4(Number(plan.minStockThreshold ?? 0));
+
+    const bal = balancesByMaterialId.get(plan.materialId);
+    const qtyOnHand = round4(Number(bal?.qtyOnHand ?? 0));
+    const avgUnitCost = round2(Number(bal?.avgUnitCost ?? 0));
+
+    const plannedValue = round2(plannedQty * plannedUnitPrice);
+    const netConsumedQty = round4(Math.max(0, issuedQty - returnedQty));
+    const stockValue = round2(qtyOnHand * avgUnitCost);
+    const consumedValue = round2(netConsumedQty * avgUnitCost);
+    const effectivePurchasePrice =
+      avgUnitCost > 0 ? avgUnitCost : plannedUnitPrice;
+    const purchasedValue = round2(purchasedQty * effectivePurchasePrice);
+
+    const isLowStock = minStockThreshold > 0 && qtyOnHand <= minStockThreshold;
+    const isOverPlan = plannedQty > 0 && netConsumedQty > plannedQty;
+    const overPlanPct =
+      plannedQty > 0 ? round1((netConsumedQty / plannedQty) * 100) : 0;
+
+    plannedTotalValue += plannedValue;
+    stockOnHandValue += stockValue;
+    purchasedTotalValue += purchasedValue;
+    consumedTotalValue += consumedValue;
+    if (isLowStock) lowStockCount += 1;
+    if (isOverPlan) overPlanCount += 1;
+
+    const category = plan.material.category || "Khác";
+    const catBucket = categoryMap.get(category) ?? {
+      itemCount: 0,
+      plannedValue: 0,
+      stockValue: 0,
+      consumedValue: 0,
+    };
+    catBucket.itemCount += 1;
+    catBucket.plannedValue = round2(catBucket.plannedValue + plannedValue);
+    catBucket.stockValue = round2(catBucket.stockValue + stockValue);
+    catBucket.consumedValue = round2(catBucket.consumedValue + consumedValue);
+    categoryMap.set(category, catBucket);
+
+    return {
+      planId: plan.id,
+      projectId: plan.projectId,
+      materialId: plan.materialId,
+      code: plan.material.code,
+      name: plan.material.name,
+      category,
+      unit: plan.material.unit,
+      milestoneId: plan.milestoneId ?? null,
+      milestoneCode: plan.milestone?.code ?? null,
+      milestoneTitle: plan.milestone?.title ?? null,
+      allocationId: plan.allocationId ?? null,
+      allocationName: plan.allocation?.name ?? null,
+      plannedQty,
+      plannedUnitPrice,
+      plannedValue,
+      purchasedQty,
+      issuedQty,
+      returnedQty,
+      netConsumedQty,
+      qtyOnHand,
+      avgUnitCost,
+      stockValue,
+      consumedValue,
+      minStockThreshold,
+      isLowStock,
+      isOverPlan,
+      overPlanPct,
+      zone: plan.zone ?? null,
+      cocqVerified: Boolean(plan.cocqVerified),
+      etaDate: toIsoOrNull(plan.etaDate),
+      updatedAt: toIso(plan.updatedAt),
+    };
+  });
+
+  const kpis: ProjectMaterialKpis = {
+    totalCatalogItems: items.length,
+    plannedTotalValue: round2(plannedTotalValue),
+    stockOnHandValue: round2(stockOnHandValue),
+    purchasedTotalValue: round2(purchasedTotalValue),
+    consumedTotalValue: round2(consumedTotalValue),
+    lowStockCount,
+    overPlanCount,
+  };
+
+  const categoryBreakdown: MaterialCategoryBreakdown[] = Array.from(
+    categoryMap.entries(),
+  ).map(([category, bucket]) => ({
+    category,
+    ...bucket,
+  }));
+
+  const overviewSummary: OverviewMaterialSummaryData = {
+    itemCount: kpis.totalCatalogItems,
+    plannedValue: kpis.plannedTotalValue,
+    stockOnHandValue: kpis.stockOnHandValue,
+    consumedValue: kpis.consumedTotalValue,
+    lowStockCount: kpis.lowStockCount,
+    overPlanCount: kpis.overPlanCount,
+  };
+
+  return { items, kpis, categoryBreakdown, overviewSummary };
+}
+
+export function computeExpenseBreakdownBySource(
+  expenses: ReadonlyArray<{
+    amount: unknown;
+    status: string;
+    sourceType?: string | null;
+  }>,
+): ExpenseBreakdownBySourceData {
+  let manual = 0;
+  let material = 0;
+  let labor = 0;
+  let subcontractor = 0;
+
+  for (const exp of expenses) {
+    if (exp.status !== "PAID") continue;
+    const amount = Number(exp.amount ?? 0);
+    const source = exp.sourceType ?? "MANUAL";
+    if (source === "MATERIAL_PURCHASE" || source === "MATERIAL_ISSUE") {
+      material += amount;
+    } else if (source === "LABOR_TIMESHEET" || source === "SALARY_ALLOCATION") {
+      labor += amount;
+    } else if (source === "SUBCONTRACT_PAYMENT") {
+      subcontractor += amount;
+    } else {
+      manual += amount;
+    }
+  }
+
+  return {
+    manual: round2(manual),
+    material: round2(material),
+    labor: round2(labor),
+    subcontractor: round2(subcontractor),
+  };
+}
+
+@Injectable()
+export class MaterialService {
+  private readonly authz: ResourceAuthzService;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() authz?: ResourceAuthzService,
+  ) {
+    this.authz = authz ?? new ResourceAuthzService(prisma);
+  }
+
+  private assertPositiveInt(value: number, label: string): number {
+    if (!Number.isSafeInteger(value) || value < 1 || value > MAX_INT32) {
+      throw new BadRequestException(`${label} must be a positive integer`);
+    }
+    return value;
+  }
+
+  private parseNonNegativeMoney(value: unknown, label: string): number {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      throw new BadRequestException(`${label} must be a non-negative number`);
+    }
+    return round2(parsed);
+  }
+
+  private parseNonNegativeQty(value: unknown, label: string): number {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      throw new BadRequestException(`${label} must be a non-negative number`);
+    }
+    return round4(parsed);
+  }
+
+  private parseOptionalString(
+    value: unknown,
+    label: string,
+    maxLen?: number,
+  ): string | null | undefined {
+    if (value === undefined) return undefined;
+    if (value === null) return null;
+    if (typeof value !== "string") {
+      throw new BadRequestException(`${label} must be a string`);
+    }
+    const trimmed = value.trim();
+    if (maxLen && trimmed.length > maxLen) {
+      throw new BadRequestException(
+        `${label} must be at most ${maxLen} characters`,
+      );
+    }
+    return trimmed || null;
+  }
+
+  private toCatalogItem(row: any): MaterialCatalogItem {
+    return {
+      id: row.id,
+      code: row.code,
+      name: row.name,
+      category: row.category,
+      unit: row.unit,
+      referencePrice: round2(Number(row.referencePrice ?? 0)),
+      defaultBudgetCategoryCode: row.defaultBudgetCategoryCode ?? null,
+      specs: row.specs ?? null,
+      isActive: Boolean(row.isActive),
+      createdAt: toIso(row.createdAt),
+      updatedAt: toIso(row.updatedAt),
+    };
+  }
+
+  private toSupplierItem(row: any): SupplierItem {
+    return {
+      id: row.id,
+      code: row.code,
+      name: row.name,
+      taxCode: row.taxCode ?? null,
+      contactName: row.contactName ?? null,
+      phone: row.phone ?? null,
+      email: row.email ?? null,
+      address: row.address ?? null,
+      isActive: Boolean(row.isActive),
+      createdAt: toIso(row.createdAt),
+      updatedAt: toIso(row.updatedAt),
+    };
+  }
+
+  private toTransactionData(row: any): MaterialTransactionData {
+    const rawItems: any[] = Array.isArray(row.items) ? row.items : [];
+    return {
+      id: row.id,
+      code: row.code,
+      type: row.type,
+      status: row.status,
+      projectId: row.projectId,
+      locationId: row.locationId,
+      locationCode: row.location?.code ?? "",
+      locationName: row.location?.name ?? "",
+      supplierId: row.supplierId ?? null,
+      supplierName: row.supplier?.name ?? null,
+      milestoneId: row.milestoneId ?? null,
+      milestoneCode: row.milestone?.code ?? null,
+      milestoneTitle: row.milestone?.title ?? null,
+      allocationId: row.allocationId ?? null,
+      allocationName: row.allocation?.name ?? null,
+      transactionDate: toIso(row.transactionDate),
+      vatPct: round2(Number(row.vatPct ?? 0)),
+      freightCost: round2(Number(row.freightCost ?? 0)),
+      subtotalAmount: round2(Number(row.subtotalAmount ?? 0)),
+      totalAmount: round2(Number(row.totalAmount ?? 0)),
+      invoiceFileId: row.invoiceFileId ?? null,
+      note: row.note ?? null,
+      createdBy: row.createdBy,
+      approvedBy: row.approvedBy ?? null,
+      postedAt: toIsoOrNull(row.postedAt),
+      createdAt: toIso(row.createdAt),
+      updatedAt: toIso(row.updatedAt),
+      items: rawItems.map((it) => ({
+        id: it.id,
+        transactionId: it.transactionId ?? row.id,
+        materialId: it.materialId,
+        materialCode: it.material?.code ?? "",
+        materialName: it.material?.name ?? "",
+        unit: it.material?.unit ?? "",
+        quantity: round4(Number(it.quantity ?? 0)),
+        unitCost: round2(Number(it.unitCost ?? 0)),
+        lineTotal: round2(Number(it.lineTotal ?? 0)),
+        note: it.note ?? null,
+      })),
+    };
+  }
+
+  private async ensureProjectSiteLocation(
+    projectId: number,
+    db: any = this.prisma,
+  ): Promise<{ id: number; code: string; name: string; type: "PROJECT_SITE" }> {
+    const existing = await db.stockLocation.findUnique({
+      where: { projectId },
+    });
+    if (existing) {
+      return {
+        id: existing.id,
+        code: existing.code,
+        name: existing.name,
+        type: existing.type,
+      };
+    }
+
+    const project = await db.project.findUnique({
+      where: { id: projectId, isDelete: false },
+      select: { id: true, name: true, projectCode: true, location: true },
+    });
+    if (!project) {
+      throw new NotFoundException("Project not found");
+    }
+
+    const rawSuffix = (project.projectCode || String(projectId))
+      .replace(/[^A-Za-z0-9._-]/g, "_")
+      .slice(0, 60);
+    let candidateCode = `SITE-${rawSuffix}`;
+    const collision = await db.stockLocation.findUnique({
+      where: { code: candidateCode },
+      select: { id: true },
+    });
+    if (collision) {
+      candidateCode = `SITE-${projectId}-${Date.now()}`;
+    }
+
+    const created = await db.stockLocation.create({
+      data: {
+        code: candidateCode,
+        name: `Kho công trường ${project.name}`.slice(0, 191),
+        type: "PROJECT_SITE",
+        projectId,
+        address: project.location || null,
+        isActive: true,
+      },
+    });
+
+    return {
+      id: created.id,
+      code: created.code,
+      name: created.name,
+      type: created.type,
+    };
+  }
+
+  private async resolveExpenseAllocationId(
+    projectId: number,
+    explicitAllocationId: number | null | undefined,
+    firstMaterialCategoryCode: string | null | undefined,
+    db: any,
+  ): Promise<number> {
+    if (explicitAllocationId != null) {
+      const existing = await db.projectBudgetAllocation.findUnique({
+        where: { id: explicitAllocationId },
+        select: { id: true, projectId: true },
+      });
+      if (!existing || existing.projectId !== projectId) {
+        throw new BadRequestException(
+          "Budget allocation must belong to this project",
+        );
+      }
+      return existing.id;
+    }
+
+    const preferredCode = firstMaterialCategoryCode?.trim() || "STRUCTURE";
+    const allocations: any[] = await db.projectBudgetAllocation.findMany({
+      where: { projectId },
+      orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
+    });
+
+    const matchPreferred = allocations.find(
+      (a) => a.categoryCode === preferredCode,
+    );
+    if (matchPreferred) return matchPreferred.id;
+
+    const matchStructure = allocations.find(
+      (a) => a.categoryCode === "STRUCTURE",
+    );
+    if (matchStructure) return matchStructure.id;
+
+    const nextSortOrder =
+      allocations.reduce(
+        (max, a) => Math.max(max, Number(a.sortOrder ?? 0)),
+        0,
+      ) + 1;
+    const created = await db.projectBudgetAllocation.create({
+      data: {
+        projectId,
+        categoryCode: "STRUCTURE",
+        name: getBudgetCategoryName("STRUCTURE"),
+        sortOrder: nextSortOrder,
+        allocatedAmount: 0,
+        note: "Tự động tạo khi ghi nhận phiếu vật tư",
+      },
+    });
+    return created.id;
+  }
+
+  private async generateTransactionCode(
+    projectId: number,
+    type: MaterialTxType,
+    db: any,
+  ): Promise<string> {
+    const prefixMap: Record<MaterialTxType, string> = {
+      PURCHASE_IMPORT: "PN",
+      SITE_ISSUE: "PX",
+      SITE_RETURN: "PH",
+      ADJUSTMENT: "DC",
+    };
+    const [project, count] = await Promise.all([
+      db.project.findUnique({
+        where: { id: projectId },
+        select: { projectCode: true },
+      }),
+      db.materialTransaction.count({ where: { projectId, type } }),
+    ]);
+    const projSlug = (project?.projectCode || `P${projectId}`)
+      .replace(/[^A-Za-z0-9_-]/g, "")
+      .slice(0, 18);
+    const typePrefix = prefixMap[type];
+
+    for (let attempt = 1; attempt <= 20; attempt++) {
+      const seq = String(count + attempt).padStart(4, "0");
+      const candidate = `${typePrefix}-${projSlug}-${seq}`;
+      const exists = await db.materialTransaction.findUnique({
+        where: { code: candidate },
+        select: { id: true },
+      });
+      if (!exists) return candidate;
+    }
+    return `${typePrefix}-${projSlug}-${Date.now()}`;
+  }
+
+  // =========================================================================
+  // CATALOG ENDPOINTS
+  // =========================================================================
+
+  public async listCatalog(
+    query: { search?: string; category?: string; activeOnly?: boolean } = {},
+    actorUserId?: number,
+  ): Promise<{ data: MaterialCatalogItem[] }> {
+    await this.authz.loadActor(actorUserId);
+    const term = typeof query.search === "string" ? query.search.trim() : "";
+    const category =
+      typeof query.category === "string" ? query.category.trim() : "";
+    const activeOnly = query.activeOnly !== false;
+
+    const rows: any[] = await (this.prisma as any).materialCatalog.findMany({
+      where: {
+        ...(activeOnly ? { isActive: true } : {}),
+        ...(category ? { category } : {}),
+        ...(term
+          ? {
+              OR: [
+                { code: { contains: term } },
+                { name: { contains: term } },
+                { category: { contains: term } },
+              ],
+            }
+          : {}),
+      },
+      orderBy: [{ category: "asc" }, { code: "asc" }],
+    });
+    return { data: rows.map((r) => this.toCatalogItem(r)) };
+  }
+
+  public async createCatalogItem(
+    data: CreateMaterialCatalogData,
+    actorUserId?: number,
+  ): Promise<MaterialCatalogItem> {
+    await this.authz.loadActor(actorUserId);
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new BadRequestException("Material catalog data is required");
+    }
+    if (
+      typeof data.code !== "string" ||
+      !data.code.trim() ||
+      data.code.trim().length > 80
+    ) {
+      throw new BadRequestException("Material code must be 1 to 80 characters");
+    }
+    if (
+      typeof data.name !== "string" ||
+      !data.name.trim() ||
+      data.name.trim().length > 191
+    ) {
+      throw new BadRequestException("Material name must be 1 to 191 characters");
+    }
+    if (
+      typeof data.category !== "string" ||
+      !data.category.trim() ||
+      data.category.trim().length > 100
+    ) {
+      throw new BadRequestException("Category must be 1 to 100 characters");
+    }
+    if (
+      typeof data.unit !== "string" ||
+      !data.unit.trim() ||
+      data.unit.trim().length > 50
+    ) {
+      throw new BadRequestException("Unit must be 1 to 50 characters");
+    }
+
+    const referencePrice =
+      data.referencePrice !== undefined
+        ? this.parseNonNegativeMoney(data.referencePrice, "referencePrice")
+        : 0;
+    const defaultBudgetCategoryCode =
+      this.parseOptionalString(
+        data.defaultBudgetCategoryCode,
+        "defaultBudgetCategoryCode",
+        50,
+      ) ?? null;
+    const specs = this.parseOptionalString(data.specs, "specs") ?? null;
+
+    try {
+      const created = await (this.prisma as any).materialCatalog.create({
+        data: {
+          code: data.code.trim(),
+          name: data.name.trim(),
+          category: data.category.trim(),
+          unit: data.unit.trim(),
+          referencePrice,
+          defaultBudgetCategoryCode,
+          specs,
+          isActive: data.isActive ?? true,
+        },
+      });
+      return this.toCatalogItem(created);
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === "P2002"
+      ) {
+        throw new ConflictException("Material catalog code already exists");
+      }
+      throw error;
+    }
+  }
+
+  public async updateCatalogItem(
+    id: number,
+    data: UpdateMaterialCatalogData,
+    actorUserId?: number,
+  ): Promise<MaterialCatalogItem> {
+    await this.authz.loadActor(actorUserId);
+    this.assertPositiveInt(id, "Material catalog ID");
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new BadRequestException("Material catalog update data is required");
+    }
+
+    const existing = await (this.prisma as any).materialCatalog.findUnique({
+      where: { id },
+    });
+    if (!existing) {
+      throw new NotFoundException("Material catalog item not found");
+    }
+
+    const patch: Record<string, unknown> = {};
+    if (data.code !== undefined) {
+      if (
+        typeof data.code !== "string" ||
+        !data.code.trim() ||
+        data.code.trim().length > 80
+      ) {
+        throw new BadRequestException("Material code must be 1 to 80 characters");
+      }
+      patch.code = data.code.trim();
+    }
+    if (data.name !== undefined) {
+      if (
+        typeof data.name !== "string" ||
+        !data.name.trim() ||
+        data.name.trim().length > 191
+      ) {
+        throw new BadRequestException("Material name must be 1 to 191 characters");
+      }
+      patch.name = data.name.trim();
+    }
+    if (data.category !== undefined) {
+      if (
+        typeof data.category !== "string" ||
+        !data.category.trim() ||
+        data.category.trim().length > 100
+      ) {
+        throw new BadRequestException("Category must be 1 to 100 characters");
+      }
+      patch.category = data.category.trim();
+    }
+    if (data.unit !== undefined) {
+      if (
+        typeof data.unit !== "string" ||
+        !data.unit.trim() ||
+        data.unit.trim().length > 50
+      ) {
+        throw new BadRequestException("Unit must be 1 to 50 characters");
+      }
+      patch.unit = data.unit.trim();
+    }
+    if (data.referencePrice !== undefined) {
+      patch.referencePrice = this.parseNonNegativeMoney(
+        data.referencePrice,
+        "referencePrice",
+      );
+    }
+    if (data.defaultBudgetCategoryCode !== undefined) {
+      patch.defaultBudgetCategoryCode = this.parseOptionalString(
+        data.defaultBudgetCategoryCode,
+        "defaultBudgetCategoryCode",
+        50,
+      );
+    }
+    if (data.specs !== undefined) {
+      patch.specs = this.parseOptionalString(data.specs, "specs");
+    }
+    if (data.isActive !== undefined) {
+      if (typeof data.isActive !== "boolean") {
+        throw new BadRequestException("isActive must be a boolean");
+      }
+      patch.isActive = data.isActive;
+    }
+
+    try {
+      const updated = await (this.prisma as any).materialCatalog.update({
+        where: { id },
+        data: patch,
+      });
+      return this.toCatalogItem(updated);
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === "P2002"
+      ) {
+        throw new ConflictException("Material catalog code already exists");
+      }
+      throw error;
+    }
+  }
+
+  public async deleteCatalogItem(
+    id: number,
+    actorUserId?: number,
+  ): Promise<{ deleted: true; id: number; deactivated?: boolean }> {
+    const actor = await this.authz.loadActor(actorUserId);
+    this.assertPositiveInt(id, "Material catalog ID");
+    if (actor.role !== "ADMIN") {
+      throw new ForbiddenException(
+        "Admin role required to delete material catalog items",
+      );
+    }
+
+    const existing = await (this.prisma as any).materialCatalog.findUnique({
+      where: { id },
+    });
+    if (!existing) {
+      throw new NotFoundException("Material catalog item not found");
+    }
+
+    const [planCount, balanceCount, txItemCount] = await Promise.all([
+      (this.prisma as any).projectMaterialPlan.count({
+        where: { materialId: id },
+      }),
+      (this.prisma as any).stockBalance.count({ where: { materialId: id } }),
+      (this.prisma as any).materialTransactionItem.count({
+        where: { materialId: id },
+      }),
+    ]);
+
+    if (planCount + balanceCount + txItemCount > 0) {
+      await (this.prisma as any).materialCatalog.update({
+        where: { id },
+        data: { isActive: false },
+      });
+      return { deleted: true, id, deactivated: true };
+    }
+
+    await (this.prisma as any).materialCatalog.delete({ where: { id } });
+    return { deleted: true, id };
+  }
+
+  // =========================================================================
+  // SUPPLIER ENDPOINTS
+  // =========================================================================
+
+  public async listSuppliers(
+    query: { search?: string; activeOnly?: boolean } = {},
+    actorUserId?: number,
+  ): Promise<{ data: SupplierItem[] }> {
+    await this.authz.loadActor(actorUserId);
+    const term = typeof query.search === "string" ? query.search.trim() : "";
+    const activeOnly = query.activeOnly !== false;
+
+    const rows: any[] = await (this.prisma as any).supplier.findMany({
+      where: {
+        ...(activeOnly ? { isActive: true } : {}),
+        ...(term
+          ? {
+              OR: [
+                { code: { contains: term } },
+                { name: { contains: term } },
+                { phone: { contains: term } },
+                { taxCode: { contains: term } },
+              ],
+            }
+          : {}),
+      },
+      orderBy: [{ name: "asc" }, { id: "asc" }],
+    });
+    return { data: rows.map((r) => this.toSupplierItem(r)) };
+  }
+
+  public async createSupplier(
+    data: CreateSupplierData,
+    actorUserId?: number,
+  ): Promise<SupplierItem> {
+    await this.authz.loadActor(actorUserId);
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new BadRequestException("Supplier data is required");
+    }
+    if (
+      typeof data.code !== "string" ||
+      !data.code.trim() ||
+      data.code.trim().length > 80
+    ) {
+      throw new BadRequestException("Supplier code must be 1 to 80 characters");
+    }
+    if (
+      typeof data.name !== "string" ||
+      !data.name.trim() ||
+      data.name.trim().length > 191
+    ) {
+      throw new BadRequestException("Supplier name must be 1 to 191 characters");
+    }
+
+    try {
+      const created = await (this.prisma as any).supplier.create({
+        data: {
+          code: data.code.trim(),
+          name: data.name.trim(),
+          taxCode: this.parseOptionalString(data.taxCode, "taxCode", 50) ?? null,
+          contactName:
+            this.parseOptionalString(data.contactName, "contactName", 191) ??
+            null,
+          phone: this.parseOptionalString(data.phone, "phone", 50) ?? null,
+          email: this.parseOptionalString(data.email, "email", 191) ?? null,
+          address:
+            this.parseOptionalString(data.address, "address", 191) ?? null,
+          isActive: data.isActive ?? true,
+        },
+      });
+      return this.toSupplierItem(created);
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === "P2002"
+      ) {
+        throw new ConflictException("Supplier code already exists");
+      }
+      throw error;
+    }
+  }
+
+  public async updateSupplier(
+    id: number,
+    data: UpdateSupplierData,
+    actorUserId?: number,
+  ): Promise<SupplierItem> {
+    await this.authz.loadActor(actorUserId);
+    this.assertPositiveInt(id, "Supplier ID");
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new BadRequestException("Supplier update data is required");
+    }
+
+    const existing = await (this.prisma as any).supplier.findUnique({
+      where: { id },
+    });
+    if (!existing) {
+      throw new NotFoundException("Supplier not found");
+    }
+
+    const patch: Record<string, unknown> = {};
+    if (data.code !== undefined) {
+      if (
+        typeof data.code !== "string" ||
+        !data.code.trim() ||
+        data.code.trim().length > 80
+      ) {
+        throw new BadRequestException("Supplier code must be 1 to 80 characters");
+      }
+      patch.code = data.code.trim();
+    }
+    if (data.name !== undefined) {
+      if (
+        typeof data.name !== "string" ||
+        !data.name.trim() ||
+        data.name.trim().length > 191
+      ) {
+        throw new BadRequestException("Supplier name must be 1 to 191 characters");
+      }
+      patch.name = data.name.trim();
+    }
+    if (data.taxCode !== undefined) {
+      patch.taxCode = this.parseOptionalString(data.taxCode, "taxCode", 50);
+    }
+    if (data.contactName !== undefined) {
+      patch.contactName = this.parseOptionalString(
+        data.contactName,
+        "contactName",
+        191,
+      );
+    }
+    if (data.phone !== undefined) {
+      patch.phone = this.parseOptionalString(data.phone, "phone", 50);
+    }
+    if (data.email !== undefined) {
+      patch.email = this.parseOptionalString(data.email, "email", 191);
+    }
+    if (data.address !== undefined) {
+      patch.address = this.parseOptionalString(data.address, "address", 191);
+    }
+    if (data.isActive !== undefined) {
+      if (typeof data.isActive !== "boolean") {
+        throw new BadRequestException("isActive must be a boolean");
+      }
+      patch.isActive = data.isActive;
+    }
+
+    try {
+      const updated = await (this.prisma as any).supplier.update({
+        where: { id },
+        data: patch,
+      });
+      return this.toSupplierItem(updated);
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === "P2002"
+      ) {
+        throw new ConflictException("Supplier code already exists");
+      }
+      throw error;
+    }
+  }
+
+  public async deleteSupplier(
+    id: number,
+    actorUserId?: number,
+  ): Promise<{ deleted: true; id: number; deactivated?: boolean }> {
+    const actor = await this.authz.loadActor(actorUserId);
+    this.assertPositiveInt(id, "Supplier ID");
+    if (actor.role !== "ADMIN") {
+      throw new ForbiddenException("Admin role required to delete suppliers");
+    }
+
+    const existing = await (this.prisma as any).supplier.findUnique({
+      where: { id },
+    });
+    if (!existing) {
+      throw new NotFoundException("Supplier not found");
+    }
+
+    const txCount = await (this.prisma as any).materialTransaction.count({
+      where: { supplierId: id },
+    });
+    if (txCount > 0) {
+      await (this.prisma as any).supplier.update({
+        where: { id },
+        data: { isActive: false },
+      });
+      return { deleted: true, id, deactivated: true };
+    }
+
+    await (this.prisma as any).supplier.delete({ where: { id } });
+    return { deleted: true, id };
+  }
+
+  // =========================================================================
+  // PROJECT MATERIALS SUMMARY & PLANS
+  // =========================================================================
+
+  public async getProjectSummary(
+    projectId: number,
+    actorUserId?: number,
+  ): Promise<ProjectMaterialSummaryData> {
+    const actor = await this.authz.loadActor(actorUserId);
+    this.assertPositiveInt(projectId, "Project ID");
+    await this.authz.assertProjectAccess(actor, projectId, "read");
+
+    const location = await this.ensureProjectSiteLocation(projectId);
+    const [costConfig, plans, balances] = await Promise.all([
+      (this.prisma as any).projectCostConfig.findUnique({
+        where: { projectId },
+        select: { materialCostPolicy: true },
+      }),
+      (this.prisma as any).projectMaterialPlan.findMany({
+        where: { projectId },
+        orderBy: [{ id: "asc" }],
+        include: {
+          material: {
+            select: { code: true, name: true, category: true, unit: true },
+          },
+          milestone: { select: { code: true, title: true } },
+          allocation: { select: { name: true } },
+        },
+      }),
+      (this.prisma as any).stockBalance.findMany({
+        where: { locationId: location.id },
+        select: { materialId: true, qtyOnHand: true, avgUnitCost: true },
+      }),
+    ]);
+
+    const balancesByMaterialId = new Map<
+      number,
+      { qtyOnHand: unknown; avgUnitCost: unknown }
+    >();
+    for (const bal of balances) {
+      balancesByMaterialId.set(bal.materialId, bal);
+    }
+
+    const { items, kpis, categoryBreakdown } = computeProjectMaterialMetrics(
+      plans,
+      balancesByMaterialId,
+    );
+
+    const materialCostPolicy: MaterialCostPolicy =
+      costConfig?.materialCostPolicy ?? "ON_PURCHASE_DIRECT";
+
+    return {
+      projectId,
+      materialCostPolicy,
+      location,
+      kpis,
+      items,
+      categoryBreakdown,
+    };
+  }
+
+  public async upsertProjectMaterialPlan(
+    projectId: number,
+    data: UpsertProjectMaterialPlanData,
+    actorUserId?: number,
+  ): Promise<ProjectMaterialRow> {
+    const actor = await this.authz.loadActor(actorUserId);
+    this.assertPositiveInt(projectId, "Project ID");
+    await this.authz.assertProjectAccess(actor, projectId, "write");
+
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new BadRequestException("Material plan data is required");
+    }
+
+    const materialId = this.assertPositiveInt(
+      Number(data.materialId),
+      "materialId",
+    );
+    const material = await (this.prisma as any).materialCatalog.findUnique({
+      where: { id: materialId },
+    });
+    if (!material) {
+      throw new NotFoundException("Material catalog item not found");
+    }
+
+    let milestoneId: number | null | undefined;
+    if (data.milestoneId !== undefined) {
+      milestoneId =
+        data.milestoneId === null
+          ? null
+          : this.assertPositiveInt(Number(data.milestoneId), "milestoneId");
+      if (milestoneId != null) {
+        const ms = await this.prisma.projectMilestone.findUnique({
+          where: { id: milestoneId },
+          select: { id: true, projectId: true },
+        });
+        if (!ms || ms.projectId !== projectId) {
+          throw new BadRequestException(
+            "Milestone must belong to this project",
+          );
+        }
+      }
+    }
+
+    let allocationId: number | null | undefined;
+    if (data.allocationId !== undefined) {
+      allocationId =
+        data.allocationId === null
+          ? null
+          : this.assertPositiveInt(Number(data.allocationId), "allocationId");
+      if (allocationId != null) {
+        const alloc = await this.prisma.projectBudgetAllocation.findUnique({
+          where: { id: allocationId },
+          select: { id: true, projectId: true },
+        });
+        if (!alloc || alloc.projectId !== projectId) {
+          throw new BadRequestException(
+            "Budget allocation must belong to this project",
+          );
+        }
+      }
+    }
+
+    const plannedQty =
+      data.plannedQty !== undefined
+        ? this.parseNonNegativeQty(data.plannedQty, "plannedQty")
+        : undefined;
+    const plannedUnitPrice =
+      data.plannedUnitPrice !== undefined
+        ? this.parseNonNegativeMoney(data.plannedUnitPrice, "plannedUnitPrice")
+        : undefined;
+    const minStockThreshold =
+      data.minStockThreshold !== undefined
+        ? this.parseNonNegativeQty(data.minStockThreshold, "minStockThreshold")
+        : undefined;
+    const zone = this.parseOptionalString(data.zone, "zone", 191);
+    const etaDate =
+      data.etaDate !== undefined
+        ? parseOptionalDate(data.etaDate, "etaDate")
+        : undefined;
+    if (
+      data.cocqVerified !== undefined &&
+      typeof data.cocqVerified !== "boolean"
+    ) {
+      throw new BadRequestException("cocqVerified must be a boolean");
+    }
+
+    const location = await this.ensureProjectSiteLocation(projectId);
+    const savedPlan = await (this.prisma as any).projectMaterialPlan.upsert({
+      where: { projectId_materialId: { projectId, materialId } },
+      create: {
+        projectId,
+        materialId,
+        milestoneId: milestoneId ?? null,
+        allocationId: allocationId ?? null,
+        plannedQty: plannedQty ?? 0,
+        plannedUnitPrice:
+          plannedUnitPrice ?? round2(Number(material.referencePrice ?? 0)),
+        minStockThreshold: minStockThreshold ?? 0,
+        zone: zone ?? null,
+        cocqVerified: data.cocqVerified ?? false,
+        etaDate: etaDate ?? null,
+      },
+      update: {
+        ...(milestoneId !== undefined ? { milestoneId } : {}),
+        ...(allocationId !== undefined ? { allocationId } : {}),
+        ...(plannedQty !== undefined ? { plannedQty } : {}),
+        ...(plannedUnitPrice !== undefined ? { plannedUnitPrice } : {}),
+        ...(minStockThreshold !== undefined ? { minStockThreshold } : {}),
+        ...(zone !== undefined ? { zone } : {}),
+        ...(data.cocqVerified !== undefined
+          ? { cocqVerified: data.cocqVerified }
+          : {}),
+        ...(etaDate !== undefined ? { etaDate } : {}),
+      },
+      include: {
+        material: {
+          select: { code: true, name: true, category: true, unit: true },
+        },
+        milestone: { select: { code: true, title: true } },
+        allocation: { select: { name: true } },
+      },
+    });
+
+    const bal = await (this.prisma as any).stockBalance.findUnique({
+      where: {
+        locationId_materialId: { locationId: location.id, materialId },
+      },
+      select: { materialId: true, qtyOnHand: true, avgUnitCost: true },
+    });
+    const balMap = new Map<
+      number,
+      { qtyOnHand: unknown; avgUnitCost: unknown }
+    >();
+    if (bal) balMap.set(materialId, bal);
+
+    const { items } = computeProjectMaterialMetrics([savedPlan], balMap);
+    return items[0];
+  }
+
+  public async deleteProjectMaterialPlan(
+    projectId: number,
+    planId: number,
+    actorUserId?: number,
+  ): Promise<{ deleted: true; id: number }> {
+    const actor = await this.authz.loadActor(actorUserId);
+    this.assertPositiveInt(projectId, "Project ID");
+    this.assertPositiveInt(planId, "Material plan ID");
+    await this.authz.assertProjectAccess(actor, projectId, "manage");
+
+    const plan = await (this.prisma as any).projectMaterialPlan.findUnique({
+      where: { id: planId },
+    });
+    if (!plan || plan.projectId !== projectId) {
+      throw new NotFoundException("Project material plan not found");
+    }
+
+    if (
+      Number(plan.purchasedQty ?? 0) > 0 ||
+      Number(plan.issuedQty ?? 0) > 0 ||
+      Number(plan.returnedQty ?? 0) > 0
+    ) {
+      throw new BadRequestException(
+        "Không thể xóa kế hoạch vật tư đã phát sinh giao dịch nhập/xuất/hoàn kho",
+      );
+    }
+
+    await (this.prisma as any).projectMaterialPlan.delete({
+      where: { id: planId },
+    });
+    return { deleted: true, id: planId };
+  }
+
+  // =========================================================================
+  // MATERIAL TRANSACTIONS (LIST, CREATE, POST, CANCEL)
+  // =========================================================================
+
+  public async listTransactions(
+    projectId: number,
+    query: MaterialTransactionListQuery = {},
+    actorUserId?: number,
+  ): Promise<MaterialTransactionListData> {
+    const actor = await this.authz.loadActor(actorUserId);
+    this.assertPositiveInt(projectId, "Project ID");
+    await this.authz.assertProjectAccess(actor, projectId, "read");
+
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 50;
+    if (
+      !Number.isSafeInteger(page) ||
+      page < 1 ||
+      !Number.isInteger(pageSize) ||
+      pageSize < 1 ||
+      pageSize > 100
+    ) {
+      throw new BadRequestException(
+        "Page must be a positive integer and pageSize must be from 1 to 100",
+      );
+    }
+    if (
+      query.type !== undefined &&
+      !MATERIAL_TX_TYPES.includes(query.type)
+    ) {
+      throw new BadRequestException("Invalid transaction type");
+    }
+    if (
+      query.status !== undefined &&
+      !MATERIAL_TX_STATUSES.includes(query.status)
+    ) {
+      throw new BadRequestException("Invalid transaction status");
+    }
+    if (query.milestoneId !== undefined) {
+      this.assertPositiveInt(query.milestoneId, "milestoneId");
+    }
+
+    const where: Record<string, unknown> = {
+      projectId,
+      ...(query.type !== undefined ? { type: query.type } : {}),
+      ...(query.status !== undefined ? { status: query.status } : {}),
+      ...(query.milestoneId !== undefined
+        ? { milestoneId: query.milestoneId }
+        : {}),
+    };
+
+    const [rows, total] = await Promise.all([
+      (this.prisma as any).materialTransaction.findMany({
+        where,
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+        orderBy: [{ transactionDate: "desc" }, { id: "desc" }],
+        include: {
+          location: { select: { code: true, name: true } },
+          supplier: { select: { name: true } },
+          milestone: { select: { code: true, title: true } },
+          allocation: { select: { name: true } },
+          items: {
+            orderBy: { id: "asc" },
+            include: {
+              material: { select: { code: true, name: true, unit: true } },
+            },
+          },
+        },
+      }),
+      (this.prisma as any).materialTransaction.count({ where }),
+    ]);
+
+    return {
+      items: rows.map((r: any) => this.toTransactionData(r)),
+      total,
+      page,
+      pageSize,
+    };
+  }
+
+  private async loadFullTransaction(txId: number, db: any = this.prisma) {
+    const row = await db.materialTransaction.findUnique({
+      where: { id: txId },
+      include: {
+        location: { select: { id: true, code: true, name: true, type: true } },
+        supplier: { select: { id: true, name: true } },
+        milestone: { select: { id: true, code: true, title: true } },
+        allocation: { select: { id: true, name: true } },
+        items: {
+          orderBy: { id: "asc" },
+          include: {
+            material: {
+              select: {
+                id: true,
+                code: true,
+                name: true,
+                unit: true,
+                referencePrice: true,
+                defaultBudgetCategoryCode: true,
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!row) {
+      throw new NotFoundException("Material transaction not found");
+    }
+    return row;
+  }
+
+  private async executePostInTx(
+    db: any,
+    txRecord: any,
+    actorUserId: number,
+  ): Promise<any> {
+    if (txRecord.status !== "DRAFT" && txRecord.status !== "APPROVED") {
+      throw new BadRequestException(
+        "Chỉ có thể ghi sổ (POST) phiếu ở trạng thái DRAFT hoặc APPROVED",
+      );
+    }
+    const items: any[] = Array.isArray(txRecord.items) ? txRecord.items : [];
+    if (items.length === 0) {
+      throw new BadRequestException("Phiếu vật tư phải có ít nhất 1 dòng vật tư");
+    }
+
+    const costConfig = await db.projectCostConfig.findUnique({
+      where: { projectId: txRecord.projectId },
+      select: { materialCostPolicy: true },
+    });
+    const policy: MaterialCostPolicy =
+      costConfig?.materialCostPolicy ?? "ON_PURCHASE_DIRECT";
+
+    // Ensure ProjectMaterialPlan rows exist for every material in the transaction
+    const planCache = new Map<number, any>();
+    for (const item of items) {
+      if (!planCache.has(item.materialId)) {
+        const plan = await db.projectMaterialPlan.upsert({
+          where: {
+            projectId_materialId: {
+              projectId: txRecord.projectId,
+              materialId: item.materialId,
+            },
+          },
+          create: {
+            projectId: txRecord.projectId,
+            materialId: item.materialId,
+            milestoneId: txRecord.milestoneId ?? null,
+            allocationId: txRecord.allocationId ?? null,
+            plannedQty: 0,
+            plannedUnitPrice: round2(
+              Number(item.material?.referencePrice ?? item.unitCost ?? 0),
+            ),
+          },
+          update: {},
+        });
+        planCache.set(item.materialId, plan);
+      }
+    }
+
+    const getOrCreateBalance = async (materialId: number) => {
+      const existing = await db.stockBalance.findUnique({
+        where: {
+          locationId_materialId: {
+            locationId: txRecord.locationId,
+            materialId,
+          },
+        },
+      });
+      if (existing) return existing;
+      return db.stockBalance.create({
+        data: {
+          locationId: txRecord.locationId,
+          materialId,
+          qtyOnHand: 0,
+          avgUnitCost: 0,
+        },
+      });
+    };
+
+    const txType: MaterialTxType = txRecord.type;
+    let subtotalAmount = 0;
+    let totalAmount = 0;
+
+    if (txType === "PURCHASE_IMPORT") {
+      const vatPct = round2(Number(txRecord.vatPct ?? 0));
+      const freightCost = round2(Number(txRecord.freightCost ?? 0));
+      const purchaseCalc = computePurchaseLandedCosts({
+        items: items.map((it) => ({
+          quantity: round4(Number(it.quantity ?? 0)),
+          unitCost: round2(Number(it.unitCost ?? 0)),
+        })),
+        vatPct,
+        freightCost,
+      });
+      subtotalAmount = purchaseCalc.subtotalAmount;
+      totalAmount = purchaseCalc.totalAmount;
+
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const qty = round4(Number(item.quantity ?? 0));
+        const unitCost = round2(Number(item.unitCost ?? 0));
+        const lineTotal = purchaseCalc.lineTotals[i];
+        const landedUnitCost = purchaseCalc.landedUnitCosts[i];
+
+        await db.materialTransactionItem.update({
+          where: { id: item.id },
+          data: { unitCost, lineTotal },
+        });
+
+        const bal = await getOrCreateBalance(item.materialId);
+        const { newQty, newAvgUnitCost } = computeMovingWeightedAverage(
+          round4(Number(bal.qtyOnHand ?? 0)),
+          round2(Number(bal.avgUnitCost ?? 0)),
+          qty,
+          landedUnitCost,
+        );
+        await db.stockBalance.update({
+          where: { id: bal.id },
+          data: { qtyOnHand: newQty, avgUnitCost: newAvgUnitCost },
+        });
+
+        const plan = planCache.get(item.materialId);
+        const nextPurchased = round4(Number(plan.purchasedQty ?? 0) + qty);
+        const nextIssued =
+          policy === "ON_PURCHASE_DIRECT"
+            ? round4(Number(plan.issuedQty ?? 0) + qty)
+            : round4(Number(plan.issuedQty ?? 0));
+        const updatedPlan = await db.projectMaterialPlan.update({
+          where: { id: plan.id },
+          data: {
+            purchasedQty: nextPurchased,
+            ...(policy === "ON_PURCHASE_DIRECT"
+              ? { issuedQty: nextIssued }
+              : {}),
+          },
+        });
+        planCache.set(item.materialId, updatedPlan);
+      }
+
+      if (policy === "ON_PURCHASE_DIRECT") {
+        const allocationId = await this.resolveExpenseAllocationId(
+          txRecord.projectId,
+          txRecord.allocationId,
+          items[0]?.material?.defaultBudgetCategoryCode,
+          db,
+        );
+        await db.projectExpense.upsert({
+          where: {
+            sourceType_sourceRefId: {
+              sourceType: "MATERIAL_PURCHASE",
+              sourceRefId: txRecord.id,
+            },
+          },
+          create: {
+            projectId: txRecord.projectId,
+            allocationId,
+            milestoneId: txRecord.milestoneId ?? null,
+            amount: totalAmount,
+            status: "PAID",
+            spentDate: txRecord.transactionDate,
+            vendor: txRecord.supplier?.name ?? null,
+            description: `Nhập vật tư ${txRecord.code}`,
+            receiptFileId: txRecord.invoiceFileId ?? null,
+            sourceType: "MATERIAL_PURCHASE",
+            sourceRefId: txRecord.id,
+            isAutoGenerated: true,
+            createdBy: actorUserId,
+          },
+          update: {
+            allocationId,
+            milestoneId: txRecord.milestoneId ?? null,
+            amount: totalAmount,
+            status: "PAID",
+            spentDate: txRecord.transactionDate,
+            vendor: txRecord.supplier?.name ?? null,
+            description: `Nhập vật tư ${txRecord.code}`,
+            receiptFileId: txRecord.invoiceFileId ?? null,
+            isAutoGenerated: true,
+          },
+        });
+      }
+    } else if (txType === "SITE_ISSUE") {
+      // Pre-validate aggregated stock across all items in this transaction
+      const neededByMaterial = new Map<
+        number,
+        { qty: number; material: any }
+      >();
+      for (const item of items) {
+        const prev = neededByMaterial.get(item.materialId) ?? {
+          qty: 0,
+          material: item.material,
+        };
+        prev.qty = round4(prev.qty + round4(Number(item.quantity ?? 0)));
+        neededByMaterial.set(item.materialId, prev);
+      }
+
+      for (const [materialId, req] of neededByMaterial.entries()) {
+        const bal = await getOrCreateBalance(materialId);
+        const available = round4(Number(bal.qtyOnHand ?? 0));
+        if (available < req.qty) {
+          const matName = req.material?.name || `#${materialId}`;
+          const matUnit = req.material?.unit || "";
+          throw new BadRequestException(
+            `Không đủ tồn kho cho vật tư "${matName}": tồn hiện tại ${available}${matUnit ? ` ${matUnit}` : ""}, yêu cầu xuất ${req.qty}${matUnit ? ` ${matUnit}` : ""}`,
+          );
+        }
+      }
+
+      let acc = 0;
+      for (const item of items) {
+        const qty = round4(Number(item.quantity ?? 0));
+        const bal = await getOrCreateBalance(item.materialId);
+        const avgCost = round2(Number(bal.avgUnitCost ?? 0));
+        const lineTotal = round2(qty * avgCost);
+        acc += lineTotal;
+
+        await db.materialTransactionItem.update({
+          where: { id: item.id },
+          data: { unitCost: avgCost, lineTotal },
+        });
+
+        await db.stockBalance.update({
+          where: { id: bal.id },
+          data: { qtyOnHand: round4(Number(bal.qtyOnHand ?? 0) - qty) },
+        });
+
+        const plan = planCache.get(item.materialId);
+        const updatedPlan = await db.projectMaterialPlan.update({
+          where: { id: plan.id },
+          data: { issuedQty: round4(Number(plan.issuedQty ?? 0) + qty) },
+        });
+        planCache.set(item.materialId, updatedPlan);
+      }
+
+      subtotalAmount = round2(acc);
+      totalAmount = subtotalAmount;
+
+      if (policy === "ON_SITE_ISSUE") {
+        const allocationId = await this.resolveExpenseAllocationId(
+          txRecord.projectId,
+          txRecord.allocationId,
+          items[0]?.material?.defaultBudgetCategoryCode,
+          db,
+        );
+        await db.projectExpense.upsert({
+          where: {
+            sourceType_sourceRefId: {
+              sourceType: "MATERIAL_ISSUE",
+              sourceRefId: txRecord.id,
+            },
+          },
+          create: {
+            projectId: txRecord.projectId,
+            allocationId,
+            milestoneId: txRecord.milestoneId ?? null,
+            amount: totalAmount,
+            status: "PAID",
+            spentDate: txRecord.transactionDate,
+            vendor: null,
+            description: `Xuất thi công ${txRecord.code}`,
+            receiptFileId: txRecord.invoiceFileId ?? null,
+            sourceType: "MATERIAL_ISSUE",
+            sourceRefId: txRecord.id,
+            isAutoGenerated: true,
+            createdBy: actorUserId,
+          },
+          update: {
+            allocationId,
+            milestoneId: txRecord.milestoneId ?? null,
+            amount: totalAmount,
+            status: "PAID",
+            spentDate: txRecord.transactionDate,
+            description: `Xuất thi công ${txRecord.code}`,
+            receiptFileId: txRecord.invoiceFileId ?? null,
+            isAutoGenerated: true,
+          },
+        });
+      }
+    } else if (txType === "SITE_RETURN") {
+      let acc = 0;
+      for (const item of items) {
+        const qty = round4(Number(item.quantity ?? 0));
+        const bal = await getOrCreateBalance(item.materialId);
+        const plan = planCache.get(item.materialId);
+        const rawCost = round2(Number(item.unitCost ?? 0));
+        const balAvg = round2(Number(bal.avgUnitCost ?? 0));
+        const planPrice = round2(Number(plan.plannedUnitPrice ?? 0));
+        const resolvedUnitCost =
+          rawCost > 0 ? rawCost : balAvg > 0 ? balAvg : planPrice;
+        const lineTotal = round2(qty * resolvedUnitCost);
+        acc += lineTotal;
+
+        await db.materialTransactionItem.update({
+          where: { id: item.id },
+          data: { unitCost: resolvedUnitCost, lineTotal },
+        });
+
+        const { newQty, newAvgUnitCost } = computeMovingWeightedAverage(
+          round4(Number(bal.qtyOnHand ?? 0)),
+          balAvg,
+          qty,
+          resolvedUnitCost,
+        );
+        await db.stockBalance.update({
+          where: { id: bal.id },
+          data: { qtyOnHand: newQty, avgUnitCost: newAvgUnitCost },
+        });
+
+        const updatedPlan = await db.projectMaterialPlan.update({
+          where: { id: plan.id },
+          data: { returnedQty: round4(Number(plan.returnedQty ?? 0) + qty) },
+        });
+        planCache.set(item.materialId, updatedPlan);
+      }
+
+      subtotalAmount = round2(acc);
+      totalAmount = subtotalAmount;
+
+      const allocationId = await this.resolveExpenseAllocationId(
+        txRecord.projectId,
+        txRecord.allocationId,
+        items[0]?.material?.defaultBudgetCategoryCode,
+        db,
+      );
+      const creditAmount = totalAmount > 0 ? round2(-totalAmount) : 0;
+      await db.projectExpense.upsert({
+        where: {
+          sourceType_sourceRefId: {
+            sourceType: "MATERIAL_ISSUE",
+            sourceRefId: txRecord.id,
+          },
+        },
+        create: {
+          projectId: txRecord.projectId,
+          allocationId,
+          milestoneId: txRecord.milestoneId ?? null,
+          amount: creditAmount,
+          status: "PAID",
+          spentDate: txRecord.transactionDate,
+          vendor: null,
+          description: `Hoàn kho vật tư ${txRecord.code}`,
+          receiptFileId: txRecord.invoiceFileId ?? null,
+          sourceType: "MATERIAL_ISSUE",
+          sourceRefId: txRecord.id,
+          isAutoGenerated: true,
+          createdBy: actorUserId,
+        },
+        update: {
+          allocationId,
+          milestoneId: txRecord.milestoneId ?? null,
+          amount: creditAmount,
+          status: "PAID",
+          spentDate: txRecord.transactionDate,
+          description: `Hoàn kho vật tư ${txRecord.code}`,
+          receiptFileId: txRecord.invoiceFileId ?? null,
+          isAutoGenerated: true,
+        },
+      });
+    } else if (txType === "ADJUSTMENT") {
+      let acc = 0;
+      for (const item of items) {
+        const qty = round4(Number(item.quantity ?? 0));
+        if (qty === 0) {
+          throw new BadRequestException(
+            "Adjustment item quantity must be non-zero",
+          );
+        }
+        const bal = await getOrCreateBalance(item.materialId);
+        const oldQty = round4(Number(bal.qtyOnHand ?? 0));
+        const oldAvg = round2(Number(bal.avgUnitCost ?? 0));
+        const nextQty = round4(oldQty + qty);
+        if (nextQty < 0) {
+          const matName = item.material?.name || `#${item.materialId}`;
+          throw new BadRequestException(
+            `Không thể điều chỉnh giảm âm tồn kho cho vật tư "${matName}" (tồn hiện tại ${oldQty}, điều chỉnh ${qty})`,
+          );
+        }
+
+        const rawCost = round2(Number(item.unitCost ?? 0));
+        const unitCost = rawCost > 0 ? rawCost : oldAvg;
+        const lineTotal = round2(qty * unitCost);
+        acc += lineTotal;
+
+        await db.materialTransactionItem.update({
+          where: { id: item.id },
+          data: { unitCost, lineTotal },
+        });
+
+        const nextAvg =
+          qty > 0
+            ? computeMovingWeightedAverage(oldQty, oldAvg, qty, unitCost)
+                .newAvgUnitCost
+            : oldAvg;
+        await db.stockBalance.update({
+          where: { id: bal.id },
+          data: { qtyOnHand: nextQty, avgUnitCost: nextAvg },
+        });
+      }
+
+      subtotalAmount = round2(acc);
+      totalAmount = subtotalAmount;
+    }
+
+    await db.materialTransaction.update({
+      where: { id: txRecord.id },
+      data: {
+        status: "POSTED",
+        subtotalAmount,
+        totalAmount,
+        approvedBy: actorUserId,
+        postedAt: new Date(),
+      },
+    });
+
+    return this.loadFullTransaction(txRecord.id, db);
+  }
+
+  public async createTransaction(
+    projectId: number,
+    data: CreateMaterialTransactionData,
+    actorUserId?: number,
+  ): Promise<MaterialTransactionData> {
+    const actor = await this.authz.loadActor(actorUserId);
+    this.assertPositiveInt(projectId, "Project ID");
+    const postImmediately = Boolean(data?.postImmediately);
+    await this.authz.assertProjectAccess(
+      actor,
+      projectId,
+      postImmediately ? "manage" : "write",
+    );
+
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new BadRequestException("Transaction data is required");
+    }
+    if (!MATERIAL_TX_TYPES.includes(data.type)) {
+      throw new BadRequestException("Invalid material transaction type");
+    }
+
+    const transactionDate = parseOptionalDate(
+      data.transactionDate,
+      "transactionDate",
+    );
+    if (!transactionDate) {
+      throw new BadRequestException("transactionDate is required");
+    }
+
+    const vatPct =
+      data.vatPct !== undefined
+        ? (() => {
+            const v = Number(data.vatPct);
+            if (!Number.isFinite(v) || v < 0 || v > 100) {
+              throw new BadRequestException("vatPct must be between 0 and 100");
+            }
+            return round2(v);
+          })()
+        : 0;
+    const freightCost =
+      data.freightCost !== undefined
+        ? this.parseNonNegativeMoney(data.freightCost, "freightCost")
+        : 0;
+
+    if (!Array.isArray(data.items) || data.items.length === 0) {
+      throw new BadRequestException(
+        "Transaction must contain at least one material item",
+      );
+    }
+
+    const normalizedItems = data.items.map((raw, idx) => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new BadRequestException(`Item at index ${idx} is invalid`);
+      }
+      const materialId = this.assertPositiveInt(
+        Number(raw.materialId),
+        `items[${idx}].materialId`,
+      );
+      const quantity = round4(Number(raw.quantity));
+      if (!Number.isFinite(quantity)) {
+        throw new BadRequestException(`items[${idx}].quantity must be a number`);
+      }
+      if (data.type === "ADJUSTMENT") {
+        if (quantity === 0) {
+          throw new BadRequestException(
+            `items[${idx}].quantity must be non-zero for ADJUSTMENT`,
+          );
+        }
+      } else if (quantity <= 0) {
+        throw new BadRequestException(
+          `items[${idx}].quantity must be greater than 0`,
+        );
+      }
+
+      const unitCost =
+        raw.unitCost !== undefined
+          ? this.parseNonNegativeMoney(raw.unitCost, `items[${idx}].unitCost`)
+          : 0;
+      const note =
+        this.parseOptionalString(raw.note, `items[${idx}].note`, 191) ?? null;
+
+      return {
+        materialId,
+        quantity,
+        unitCost,
+        lineTotal: round2(quantity * unitCost),
+        note,
+      };
+    });
+
+    const supplierId =
+      data.supplierId !== undefined && data.supplierId !== null
+        ? this.assertPositiveInt(Number(data.supplierId), "supplierId")
+        : null;
+    const milestoneId =
+      data.milestoneId !== undefined && data.milestoneId !== null
+        ? this.assertPositiveInt(Number(data.milestoneId), "milestoneId")
+        : null;
+    const allocationId =
+      data.allocationId !== undefined && data.allocationId !== null
+        ? this.assertPositiveInt(Number(data.allocationId), "allocationId")
+        : null;
+    const invoiceFileId =
+      data.invoiceFileId !== undefined && data.invoiceFileId !== null
+        ? this.assertPositiveInt(Number(data.invoiceFileId), "invoiceFileId")
+        : null;
+    const note = this.parseOptionalString(data.note, "note") ?? null;
+
+    let explicitCode: string | undefined;
+    if (data.code !== undefined && data.code !== "") {
+      if (typeof data.code !== "string" || data.code.trim().length > 80) {
+        throw new BadRequestException(
+          "Transaction code must be 1 to 80 characters",
+        );
+      }
+      explicitCode = data.code.trim();
+    }
+
+    try {
+      const saved = await (this.prisma as any).$transaction(async (tx: any) => {
+        // Validate materials exist
+        const uniqueMaterialIds = Array.from(
+          new Set(normalizedItems.map((i) => i.materialId)),
+        );
+        const existingMaterials = await tx.materialCatalog.findMany({
+          where: { id: { in: uniqueMaterialIds } },
+          select: { id: true },
+        });
+        if (existingMaterials.length !== uniqueMaterialIds.length) {
+          throw new BadRequestException(
+            "One or more materialId values do not exist in catalog",
+          );
+        }
+
+        if (supplierId != null) {
+          const sup = await tx.supplier.findUnique({
+            where: { id: supplierId },
+            select: { id: true },
+          });
+          if (!sup) {
+            throw new BadRequestException("Supplier not found");
+          }
+        }
+
+        if (milestoneId != null) {
+          const ms = await tx.projectMilestone.findUnique({
+            where: { id: milestoneId },
+            select: { id: true, projectId: true },
+          });
+          if (!ms || ms.projectId !== projectId) {
+            throw new BadRequestException(
+              "Milestone must belong to this project",
+            );
+          }
+        }
+
+        if (allocationId != null) {
+          const alloc = await tx.projectBudgetAllocation.findUnique({
+            where: { id: allocationId },
+            select: { id: true, projectId: true },
+          });
+          if (!alloc || alloc.projectId !== projectId) {
+            throw new BadRequestException(
+              "Budget allocation must belong to this project",
+            );
+          }
+        }
+
+        if (invoiceFileId != null) {
+          const file = await tx.file.findUnique({
+            where: { id: invoiceFileId },
+            select: { id: true, projectId: true },
+          });
+          if (!file) {
+            throw new BadRequestException("Invoice file not found");
+          }
+          if (file.projectId != null && file.projectId !== projectId) {
+            throw new BadRequestException(
+              "Invoice file must belong to this project",
+            );
+          }
+        }
+
+        let locationId: number;
+        if (data.locationId !== undefined) {
+          const requestedLocId = this.assertPositiveInt(
+            Number(data.locationId),
+            "locationId",
+          );
+          const loc = await tx.stockLocation.findUnique({
+            where: { id: requestedLocId },
+            select: { id: true, projectId: true, type: true },
+          });
+          if (!loc) {
+            throw new BadRequestException("Stock location not found");
+          }
+          if (
+            loc.type === "PROJECT_SITE" &&
+            loc.projectId != null &&
+            loc.projectId !== projectId
+          ) {
+            throw new BadRequestException(
+              "Stock location belongs to another project",
+            );
+          }
+          locationId = loc.id;
+        } else {
+          const siteLoc = await this.ensureProjectSiteLocation(projectId, tx);
+          locationId = siteLoc.id;
+        }
+
+        const code =
+          explicitCode ??
+          (await this.generateTransactionCode(projectId, data.type, tx));
+
+        let subtotalAmount = round2(
+          normalizedItems.reduce((sum, it) => sum + it.lineTotal, 0),
+        );
+        let totalAmount = subtotalAmount;
+        if (data.type === "PURCHASE_IMPORT") {
+          const calc = computePurchaseLandedCosts({
+            items: normalizedItems,
+            vatPct,
+            freightCost,
+          });
+          subtotalAmount = calc.subtotalAmount;
+          totalAmount = calc.totalAmount;
+        }
+
+        const created = await tx.materialTransaction.create({
+          data: {
+            code,
+            type: data.type,
+            status: "DRAFT",
+            projectId,
+            locationId,
+            supplierId,
+            milestoneId,
+            allocationId,
+            transactionDate,
+            vatPct,
+            freightCost,
+            subtotalAmount,
+            totalAmount,
+            invoiceFileId,
+            note,
+            createdBy: actor.userId,
+            items: {
+              create: normalizedItems.map((it) => ({
+                materialId: it.materialId,
+                quantity: it.quantity,
+                unitCost: it.unitCost,
+                lineTotal: it.lineTotal,
+                note: it.note,
+              })),
+            },
+          },
+        });
+
+        const fullDraft = await this.loadFullTransaction(created.id, tx);
+        if (postImmediately) {
+          return this.executePostInTx(tx, fullDraft, actor.userId);
+        }
+        return fullDraft;
+      });
+
+      return this.toTransactionData(saved);
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === "P2002"
+      ) {
+        throw new ConflictException("Material transaction code already exists");
+      }
+      throw error;
+    }
+  }
+
+  public async postTransaction(
+    txId: number,
+    actorUserId?: number,
+  ): Promise<MaterialTransactionData> {
+    const actor = await this.authz.loadActor(actorUserId);
+    this.assertPositiveInt(txId, "Transaction ID");
+
+    const existing = await this.loadFullTransaction(txId);
+    await this.authz.assertProjectAccess(actor, existing.projectId, "manage");
+
+    const posted = await (this.prisma as any).$transaction(async (tx: any) => {
+      const fresh = await this.loadFullTransaction(txId, tx);
+      return this.executePostInTx(tx, fresh, actor.userId);
+    });
+    return this.toTransactionData(posted);
+  }
+
+  public async cancelTransaction(
+    txId: number,
+    actorUserId?: number,
+  ): Promise<MaterialTransactionData> {
+    const actor = await this.authz.loadActor(actorUserId);
+    this.assertPositiveInt(txId, "Transaction ID");
+
+    const existing = await this.loadFullTransaction(txId);
+    await this.authz.assertProjectAccess(actor, existing.projectId, "manage");
+
+    if (existing.status === "CANCELLED") {
+      throw new BadRequestException("Phiếu vật tư đã được hủy trước đó");
+    }
+
+    const cancelled = await (this.prisma as any).$transaction(
+      async (tx: any) => {
+        const fresh = await this.loadFullTransaction(txId, tx);
+        if (fresh.status === "CANCELLED") {
+          throw new BadRequestException("Phiếu vật tư đã được hủy trước đó");
+        }
+
+        if (fresh.status === "DRAFT" || fresh.status === "APPROVED") {
+          await tx.materialTransaction.update({
+            where: { id: txId },
+            data: { status: "CANCELLED" },
+          });
+          return this.loadFullTransaction(txId, tx);
+        }
+
+        // Reverse POSTED transaction
+        const items: any[] = Array.isArray(fresh.items) ? fresh.items : [];
+        const txType: MaterialTxType = fresh.type;
+
+        // Aggregate net qty delta to reverse on StockBalance per material
+        const balanceDeltaByMaterial = new Map<
+          number,
+          { delta: number; material: any }
+        >();
+        for (const item of items) {
+          const qty = round4(Number(item.quantity ?? 0));
+          const stockDelta =
+            txType === "PURCHASE_IMPORT" || txType === "SITE_RETURN"
+              ? -qty
+              : txType === "SITE_ISSUE"
+                ? qty
+                : -qty; // ADJUSTMENT reversal
+          const prev = balanceDeltaByMaterial.get(item.materialId) ?? {
+            delta: 0,
+            material: item.material,
+          };
+          prev.delta = round4(prev.delta + stockDelta);
+          balanceDeltaByMaterial.set(item.materialId, prev);
+        }
+
+        // Validate reversal will not make qtyOnHand negative
+        for (const [materialId, info] of balanceDeltaByMaterial.entries()) {
+          if (info.delta < 0) {
+            const bal = await tx.stockBalance.findUnique({
+              where: {
+                locationId_materialId: {
+                  locationId: fresh.locationId,
+                  materialId,
+                },
+              },
+            });
+            const currentQty = round4(Number(bal?.qtyOnHand ?? 0));
+            if (round4(currentQty + info.delta) < 0) {
+              const matName = info.material?.name || `#${materialId}`;
+              throw new BadRequestException(
+                `Không thể hủy phiếu ${fresh.code} vì tồn kho "${matName}" hiện chỉ còn ${currentQty} (cần trừ ${Math.abs(info.delta)}) — vui lòng hủy hoặc hoàn các phiếu xuất liên quan trước`,
+              );
+            }
+          }
+        }
+
+        // Check whether PURCHASE_IMPORT posted an ON_PURCHASE_DIRECT expense (meaning it also incremented issuedQty)
+        const linkedExpenses: Array<{ id: number; sourceType: string }> =
+          await tx.projectExpense.findMany({
+            where: {
+              sourceRefId: fresh.id,
+              sourceType: { in: ["MATERIAL_PURCHASE", "MATERIAL_ISSUE"] },
+              isAutoGenerated: true,
+            },
+            select: { id: true, sourceType: true },
+          });
+        const hadDirectPurchaseExpense = linkedExpenses.some(
+          (e) => e.sourceType === "MATERIAL_PURCHASE",
+        );
+
+        // Apply stock balance reversals
+        for (const [materialId, info] of balanceDeltaByMaterial.entries()) {
+          const bal = await tx.stockBalance.findUnique({
+            where: {
+              locationId_materialId: {
+                locationId: fresh.locationId,
+                materialId,
+              },
+            },
+          });
+          if (bal) {
+            await tx.stockBalance.update({
+              where: { id: bal.id },
+              data: {
+                qtyOnHand: round4(
+                  Math.max(0, Number(bal.qtyOnHand ?? 0) + info.delta),
+                ),
+              },
+            });
+          } else if (info.delta > 0) {
+            await tx.stockBalance.create({
+              data: {
+                locationId: fresh.locationId,
+                materialId,
+                qtyOnHand: info.delta,
+                avgUnitCost: 0,
+              },
+            });
+          }
+        }
+
+        // Reverse ProjectMaterialPlan counters
+        for (const item of items) {
+          const qty = round4(Number(item.quantity ?? 0));
+          const plan = await tx.projectMaterialPlan.findUnique({
+            where: {
+              projectId_materialId: {
+                projectId: fresh.projectId,
+                materialId: item.materialId,
+              },
+            },
+          });
+          if (!plan) continue;
+
+          if (txType === "PURCHASE_IMPORT") {
+            await tx.projectMaterialPlan.update({
+              where: { id: plan.id },
+              data: {
+                purchasedQty: round4(
+                  Math.max(0, Number(plan.purchasedQty ?? 0) - qty),
+                ),
+                ...(hadDirectPurchaseExpense
+                  ? {
+                      issuedQty: round4(
+                        Math.max(0, Number(plan.issuedQty ?? 0) - qty),
+                      ),
+                    }
+                  : {}),
+              },
+            });
+          } else if (txType === "SITE_ISSUE") {
+            await tx.projectMaterialPlan.update({
+              where: { id: plan.id },
+              data: {
+                issuedQty: round4(
+                  Math.max(0, Number(plan.issuedQty ?? 0) - qty),
+                ),
+              },
+            });
+          } else if (txType === "SITE_RETURN") {
+            await tx.projectMaterialPlan.update({
+              where: { id: plan.id },
+              data: {
+                returnedQty: round4(
+                  Math.max(0, Number(plan.returnedQty ?? 0) - qty),
+                ),
+              },
+            });
+          }
+        }
+
+        // Delete linked auto-generated ProjectExpense rows
+        if (linkedExpenses.length > 0) {
+          await tx.projectExpense.deleteMany({
+            where: {
+              sourceRefId: fresh.id,
+              sourceType: { in: ["MATERIAL_PURCHASE", "MATERIAL_ISSUE"] },
+              isAutoGenerated: true,
+            },
+          });
+        }
+
+        await tx.materialTransaction.update({
+          where: { id: txId },
+          data: { status: "CANCELLED" },
+        });
+        return this.loadFullTransaction(txId, tx);
+      },
+    );
+
+    return this.toTransactionData(cancelled);
+  }
+}
