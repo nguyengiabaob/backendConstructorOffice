@@ -8,6 +8,7 @@ import type {
   ExpenseBreakdownBySourceData,
   OverviewMaterialSummaryData,
 } from "./IMaterialService";
+import type { OverviewLaborSummaryData } from "./ILaborService";
 
 export type MilestoneStatus = "UPCOMING" | "IN_PROGRESS" | "COMPLETED" | "DELAYED";
 export type MilestoneProgressMode = "AUTO_FROM_TASKS" | "MANUAL";
@@ -156,6 +157,154 @@ export interface TaskSummaryData {
   overdue: number;
 }
 
+export type ProjectHealthStatus = "HEALTHY" | "WATCH" | "AT_RISK" | "NO_DATA";
+
+export interface OverviewPnlSnapshotData {
+  actualCost: number;
+  committedCost: number;
+  earnedValue: number;
+  cpi: number | null;
+  eac: number | null;
+  projectedMargin: number | null;
+  healthStatus: ProjectHealthStatus;
+}
+
+export interface ProjectPnlAlert {
+  severity: "danger" | "warning" | "info";
+  code: string;
+  message: string;
+}
+
+export interface CostSourcePair {
+  paid: number;
+  approved: number;
+}
+
+export interface ProjectPnlCategoryVariance {
+  allocationId: number;
+  categoryCode: string;
+  name: string;
+  allocatedAmount: number;
+  spentAmount: number;
+  approvedAmount: number;
+  variance: number;
+  utilizationPct: number;
+  isOverBudget: boolean;
+}
+
+export interface ProjectPnlMilestoneCost {
+  milestoneId: number;
+  code: string;
+  title: string;
+  computedProgress: number;
+  derivedStatus: MilestoneStatus;
+  isOverdue: boolean;
+  spentAmount: number;
+  approvedAmount: number;
+}
+
+export interface ProjectPnlMonthlySpend {
+  month: string;
+  material: number;
+  labor: number;
+  subcontractor: number;
+  manual: number;
+  total: number;
+}
+
+export interface ProjectPnlData {
+  projectId: number;
+  projectName: string;
+  projectCode: string;
+  progress: number;
+  currency: string;
+  contractValue: number | null;
+  budgetBaseline: number;
+  actualCost: number;
+  committedCost: number;
+  subcontractRemaining: number;
+  totalExposure: number;
+  earnedValue: number;
+  cpi: number | null;
+  eac: number | null;
+  costVariance: number;
+  targetMargin: number | null;
+  targetMarginPct: number | null;
+  currentMargin: number | null;
+  projectedMargin: number | null;
+  projectedMarginPct: number | null;
+  healthStatus: ProjectHealthStatus;
+  alerts: ProjectPnlAlert[];
+  costBySource: {
+    material: CostSourcePair;
+    labor: CostSourcePair;
+    subcontractor: CostSourcePair;
+    manual: CostSourcePair;
+  };
+  categoryVariance: ProjectPnlCategoryVariance[];
+  milestoneCostBreakdown: ProjectPnlMilestoneCost[];
+  monthlySpendSeries: ProjectPnlMonthlySpend[];
+}
+
+export interface PortfolioSummaryKpis {
+  totalProjects: number;
+  activeProjects: number;
+  averageProgress: number;
+  totalContractValue: number;
+  totalBudgetBaseline: number;
+  totalActualCost: number;
+  totalCommittedCost: number;
+  totalProjectedMargin: number;
+  atRiskProjectsCount: number;
+  overBudgetProjectsCount: number;
+  totalActiveWorkers: number;
+  totalLowStockItems: number;
+  totalOverPlanMaterials: number;
+  pendingApprovalCount: number;
+}
+
+export interface PortfolioProjectRow {
+  id: number;
+  projectCode: string;
+  name: string;
+  location: string;
+  status: string;
+  progress: number;
+  contractValue: number | null;
+  budget: number;
+  actualCost: number;
+  committedCost: number;
+  cpi: number | null;
+  eac: number | null;
+  projectedMargin: number | null;
+  healthStatus: ProjectHealthStatus;
+  activeWorkersCount: number;
+  lowStockCount: number;
+  overPlanCount: number;
+  overdueTasksCount: number;
+}
+
+export interface PortfolioAlert {
+  projectId: number;
+  projectName: string;
+  severity: "danger" | "warning";
+  category: "BUDGET" | "EVM" | "MATERIAL" | "SCHEDULE";
+  message: string;
+}
+
+export interface PortfolioSummaryData {
+  kpis: PortfolioSummaryKpis;
+  costBySource: {
+    material: number;
+    labor: number;
+    subcontractor: number;
+    manual: number;
+  };
+  taskSummary: TaskSummaryData;
+  projects: PortfolioProjectRow[];
+  alerts: PortfolioAlert[];
+}
+
 export interface ProjectOverviewData {
   project: ProjectData;
   progressSource: ProgressSource;
@@ -166,4 +315,6 @@ export interface ProjectOverviewData {
   quotationSummary: OverviewQuotationSummaryData;
   expenseBreakdownBySource: ExpenseBreakdownBySourceData;
   materialSummary: OverviewMaterialSummaryData;
+  laborSummary: OverviewLaborSummaryData;
+  pnlSnapshot: OverviewPnlSnapshotData;
 }

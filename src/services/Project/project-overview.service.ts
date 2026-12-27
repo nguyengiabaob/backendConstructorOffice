@@ -20,13 +20,24 @@ import type {
   MilestoneItemData,
   MilestoneProgressMode,
   MilestoneStatus,
+  OverviewPnlSnapshotData,
+  PortfolioAlert,
+  PortfolioProjectRow,
+  PortfolioSummaryData,
+  ProjectHealthStatus,
   ProjectOverviewData,
+  ProjectPnlAlert,
+  ProjectPnlCategoryVariance,
+  ProjectPnlData,
+  ProjectPnlMilestoneCost,
+  ProjectPnlMonthlySpend,
   TaskSummaryData,
   UpdateBudgetAllocationData,
   UpdateExpenseData,
   UpdateMilestoneData,
 } from "../../IService/IProjectOverviewService";
 import { ResourceAuthzService } from "../Auth/resource-authz.service";
+import { computeOverviewLaborSummary } from "../Labor/labor.service";
 import {
   computeExpenseBreakdownBySource,
   computeProjectMaterialMetrics,
@@ -35,6 +46,7 @@ import {
   buildDefaultCostConfigData,
   computeQuotationOverviewSummary,
   mapCostConfigRow,
+  round1,
 } from "./project-quotation.service";
 
 const MAX_INT32 = 2147483647;
@@ -414,6 +426,355 @@ export function computeTaskSummary(
   };
 }
 
+export type ExpenseSourceBucket =
+  | "material"
+  | "labor"
+  | "subcontractor"
+  | "manual";
+
+export function classifyExpenseBucket(
+  sourceType?: string | null,
+): ExpenseSourceBucket {
+  if (sourceType === "MATERIAL_PURCHASE" || sourceType === "MATERIAL_ISSUE") {
+    return "material";
+  }
+  if (sourceType === "LABOR_TIMESHEET" || sourceType === "SALARY_ALLOCATION") {
+    return "labor";
+  }
+  if (sourceType === "SUBCONTRACT_PAYMENT") {
+    return "subcontractor";
+  }
+  return "manual";
+}
+
+export interface PnlExpenseCalcInput {
+  allocationId: number;
+  milestoneId?: number | null;
+  amount: unknown;
+  status: ExpenseStatus | string;
+  sourceType?: string | null;
+  spentDate?: Date | string | null;
+}
+
+export interface PnlSubcontractCalcInput {
+  status: string;
+  contractValue: unknown;
+  acceptances?: ReadonlyArray<{
+    status: string;
+    grossAmount: unknown;
+  }>;
+}
+
+export function computeProjectPnlMetrics(input: {
+  project: {
+    id: number;
+    name: string;
+    projectCode: string;
+    progress: number;
+    currency?: string | null;
+    contractValue?: unknown;
+    budget: unknown;
+  };
+  milestones: readonly MilestoneItemData[];
+  budgetSummary: BudgetSummaryData;
+  expenses: readonly PnlExpenseCalcInput[];
+  subcontracts: readonly PnlSubcontractCalcInput[];
+  overPlanMaterialCount?: number;
+}): ProjectPnlData {
+  const { project, milestones, budgetSummary, expenses, subcontracts } = input;
+  const currency = project.currency ?? "VND";
+  const contractValue =
+    project.contractValue != null
+      ? roundMoney(Number(project.contractValue))
+      : null;
+  const budgetBaseline = budgetSummary.totalBudget;
+  const progress = clampProgress(project.progress);
+
+  const costBySource = {
+    material: { paid: 0, approved: 0 },
+    labor: { paid: 0, approved: 0 },
+    subcontractor: { paid: 0, approved: 0 },
+    manual: { paid: 0, approved: 0 },
+  };
+  const milestoneCostMap = new Map<
+    number,
+    { paid: number; approved: number }
+  >();
+  const monthlyMap = new Map<
+    string,
+    { material: number; labor: number; subcontractor: number; manual: number }
+  >();
+
+  let actualCost = 0;
+  let committedCost = 0;
+
+  for (const exp of expenses) {
+    const amount = Number(exp.amount ?? 0);
+    const bucket = classifyExpenseBucket(exp.sourceType);
+    if (exp.status === "PAID") {
+      actualCost += amount;
+      costBySource[bucket].paid += amount;
+      if (exp.milestoneId != null) {
+        const mb = milestoneCostMap.get(exp.milestoneId) ?? {
+          paid: 0,
+          approved: 0,
+        };
+        mb.paid += amount;
+        milestoneCostMap.set(exp.milestoneId, mb);
+      }
+      if (exp.spentDate) {
+        const d =
+          exp.spentDate instanceof Date
+            ? exp.spentDate
+            : new Date(exp.spentDate);
+        if (Number.isFinite(d.getTime())) {
+          const monthKey = d.toISOString().slice(0, 7);
+          const mBucket = monthlyMap.get(monthKey) ?? {
+            material: 0,
+            labor: 0,
+            subcontractor: 0,
+            manual: 0,
+          };
+          mBucket[bucket] += amount;
+          monthlyMap.set(monthKey, mBucket);
+        }
+      }
+    } else if (exp.status === "APPROVED") {
+      committedCost += amount;
+      costBySource[bucket].approved += amount;
+      if (exp.milestoneId != null) {
+        const mb = milestoneCostMap.get(exp.milestoneId) ?? {
+          paid: 0,
+          approved: 0,
+        };
+        mb.approved += amount;
+        milestoneCostMap.set(exp.milestoneId, mb);
+      }
+    }
+  }
+
+  actualCost = roundMoney(actualCost);
+  committedCost = roundMoney(committedCost);
+  for (const key of [
+    "material",
+    "labor",
+    "subcontractor",
+    "manual",
+  ] as const) {
+    costBySource[key].paid = roundMoney(costBySource[key].paid);
+    costBySource[key].approved = roundMoney(costBySource[key].approved);
+  }
+
+  let subcontractRemaining = 0;
+  for (const sub of subcontracts) {
+    if (sub.status !== "ACTIVE") continue;
+    const subVal = Number(sub.contractValue ?? 0);
+    const acceptedGross = (sub.acceptances ?? []).reduce(
+      (sum, acc) =>
+        acc.status === "APPROVED" || acc.status === "PAID"
+          ? sum + Number(acc.grossAmount ?? 0)
+          : sum,
+      0,
+    );
+    subcontractRemaining += Math.max(0, subVal - acceptedGross);
+  }
+  subcontractRemaining = roundMoney(subcontractRemaining);
+
+  const totalExposure = roundMoney(
+    actualCost + committedCost + subcontractRemaining,
+  );
+  const earnedValue = roundMoney(budgetBaseline * (progress / 100));
+  const cpi = actualCost > 0 ? roundMoney(earnedValue / actualCost) : null;
+  const eac =
+    cpi && cpi > 0
+      ? roundMoney(budgetBaseline / cpi)
+      : actualCost > 0
+        ? actualCost
+        : null;
+  const costVariance = roundMoney(earnedValue - actualCost);
+
+  const targetMargin =
+    contractValue != null ? roundMoney(contractValue - budgetBaseline) : null;
+  const targetMarginPct =
+    contractValue && contractValue > 0 && targetMargin != null
+      ? round1((targetMargin / contractValue) * 100)
+      : null;
+  const currentMargin =
+    contractValue != null ? roundMoney(contractValue - actualCost) : null;
+  const projectedMargin =
+    contractValue != null && eac != null
+      ? roundMoney(contractValue - eac)
+      : contractValue != null
+        ? roundMoney(contractValue - budgetBaseline)
+        : null;
+  const projectedMarginPct =
+    contractValue && contractValue > 0 && projectedMargin != null
+      ? round1((projectedMargin / contractValue) * 100)
+      : null;
+
+  let healthStatus: ProjectHealthStatus;
+  if (budgetBaseline <= 0 && actualCost <= 0) {
+    healthStatus = "NO_DATA";
+  } else if (
+    (cpi != null && cpi < 0.9) ||
+    (contractValue != null && eac != null && eac > contractValue) ||
+    (budgetBaseline > 0 && actualCost > budgetBaseline)
+  ) {
+    healthStatus = "AT_RISK";
+  } else if (
+    (cpi != null && cpi < 1.0) ||
+    (budgetBaseline > 0 && totalExposure > budgetBaseline)
+  ) {
+    healthStatus = "WATCH";
+  } else {
+    healthStatus = "HEALTHY";
+  }
+
+  const categoryVariance: ProjectPnlCategoryVariance[] =
+    budgetSummary.allocations.map((a) => ({
+      allocationId: a.id,
+      categoryCode: a.categoryCode,
+      name: a.name,
+      allocatedAmount: a.allocatedAmount,
+      spentAmount: a.spentAmount,
+      approvedAmount: a.approvedAmount,
+      variance: roundMoney(a.allocatedAmount - a.spentAmount),
+      utilizationPct: a.utilizationPct,
+      isOverBudget: a.isOverBudget,
+    }));
+
+  const milestoneCostBreakdown: ProjectPnlMilestoneCost[] = milestones.map(
+    (m) => {
+      const mb = milestoneCostMap.get(m.id) ?? { paid: 0, approved: 0 };
+      return {
+        milestoneId: m.id,
+        code: m.code,
+        title: m.title,
+        computedProgress: m.computedProgress,
+        derivedStatus: m.derivedStatus,
+        isOverdue: m.isOverdue,
+        spentAmount: roundMoney(mb.paid),
+        approvedAmount: roundMoney(mb.approved),
+      };
+    },
+  );
+
+  const monthlySpendSeries: ProjectPnlMonthlySpend[] = Array.from(
+    monthlyMap.entries(),
+  )
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([month, v]) => {
+      const material = roundMoney(v.material);
+      const labor = roundMoney(v.labor);
+      const subcontractor = roundMoney(v.subcontractor);
+      const manual = roundMoney(v.manual);
+      return {
+        month,
+        material,
+        labor,
+        subcontractor,
+        manual,
+        total: roundMoney(material + labor + subcontractor + manual),
+      };
+    });
+
+  const alerts: ProjectPnlAlert[] = [];
+  if (cpi != null && cpi < 0.9) {
+    alerts.push({
+      severity: "danger",
+      code: "CPI_CRITICAL",
+      message: `Chỉ số hiệu quả chi phí CPI ở mức rủi ro cao (${cpi}) — chi phí thực tế đang vượt đáng kể giá trị hoàn thành.`,
+    });
+  } else if (cpi != null && cpi < 1.0) {
+    alerts.push({
+      severity: "warning",
+      code: "CPI_WARNING",
+      message: `Chỉ số hiệu quả chi phí CPI dưới 1.0 (${cpi}) — cần rà soát định mức và kiểm soát chi phí.`,
+    });
+  }
+
+  if (projectedMargin != null && projectedMargin < 0) {
+    alerts.push({
+      severity: "danger",
+      code: "NEGATIVE_PROJECTED_MARGIN",
+      message: `Lợi nhuận dự phóng đang âm (${projectedMargin.toLocaleString("en-US")} ${currency}) — dự án có nguy cơ lỗ khi hoàn thành.`,
+    });
+  }
+
+  if (budgetBaseline > 0 && actualCost > budgetBaseline) {
+    alerts.push({
+      severity: "danger",
+      code: "OVER_BUDGET",
+      message: "Chi phí thực chi đã vượt ngân sách dự toán tổng của dự án.",
+    });
+  } else if (budgetBaseline > 0 && totalExposure > budgetBaseline) {
+    alerts.push({
+      severity: "warning",
+      code: "EXPOSURE_OVER_BUDGET",
+      message:
+        "Tổng cam kết chi phí (thực chi + chờ thanh toán + khoán còn lại) đã vượt ngân sách dự toán.",
+    });
+  }
+
+  const overBudgetCategories = categoryVariance.filter((c) => c.isOverBudget);
+  if (overBudgetCategories.length > 0) {
+    const names = overBudgetCategories.map((c) => c.name).join(", ");
+    alerts.push({
+      severity: "warning",
+      code: "OVER_BUDGET_CATEGORIES",
+      message: `Có ${overBudgetCategories.length} hạng mục vượt dự toán phân bổ: ${names}.`,
+    });
+  }
+
+  const overdueMilestones = milestones.filter((m) => m.isOverdue);
+  if (overdueMilestones.length > 0) {
+    const codes = overdueMilestones.map((m) => m.code).join(", ");
+    alerts.push({
+      severity: "warning",
+      code: "OVERDUE_MILESTONES",
+      message: `Có ${overdueMilestones.length} mốc tiến độ bị trễ hạn (${codes}).`,
+    });
+  }
+
+  const overPlanCount = input.overPlanMaterialCount ?? 0;
+  if (overPlanCount > 0) {
+    alerts.push({
+      severity: "warning",
+      code: "OVER_PLAN_MATERIALS",
+      message: `Có ${overPlanCount} vật tư xuất dùng vượt định mức kế hoạch.`,
+    });
+  }
+
+  return {
+    projectId: project.id,
+    projectName: project.name,
+    projectCode: project.projectCode,
+    progress,
+    currency,
+    contractValue,
+    budgetBaseline,
+    actualCost,
+    committedCost,
+    subcontractRemaining,
+    totalExposure,
+    earnedValue,
+    cpi,
+    eac,
+    costVariance,
+    targetMargin,
+    targetMarginPct,
+    currentMargin,
+    projectedMargin,
+    projectedMarginPct,
+    healthStatus,
+    alerts,
+    costBySource,
+    categoryVariance,
+    milestoneCostBreakdown,
+    monthlySpendSeries,
+  };
+}
+
 @Injectable()
 export class ProjectOverviewService {
   private readonly authz: ResourceAuthzService;
@@ -765,6 +1126,9 @@ export class ProjectOverviewService {
       quotations,
       materialPlans,
       siteLocation,
+      laborAssignments,
+      laborSettlements,
+      subcontracts,
     ] = await Promise.all([
       this.prisma.project.findUnique({
         where: { id: projectId, isDelete: false },
@@ -801,9 +1165,11 @@ export class ProjectOverviewService {
         where: { projectId },
         select: {
           allocationId: true,
+          milestoneId: true,
           amount: true,
           status: true,
           sourceType: true,
+          spentDate: true,
         },
       }),
       this.prisma.task.findMany({
@@ -850,6 +1216,34 @@ export class ProjectOverviewService {
             select: { id: true },
           })
         : Promise.resolve(null),
+      (this.prisma as any).projectLaborAssignment?.findMany
+        ? (this.prisma as any).projectLaborAssignment.findMany({
+            where: { projectId },
+            select: {
+              workerId: true,
+              isActive: true,
+              worker: { select: { workerType: true } },
+            },
+          })
+        : Promise.resolve([]),
+      (this.prisma as any).laborSettlement?.findMany
+        ? (this.prisma as any).laborSettlement.findMany({
+            where: { projectId },
+            select: { status: true, totalAmount: true },
+          })
+        : Promise.resolve([]),
+      (this.prisma as any).subcontract?.findMany
+        ? (this.prisma as any).subcontract.findMany({
+            where: { projectId },
+            select: {
+              status: true,
+              contractValue: true,
+              acceptances: {
+                select: { status: true, grossAmount: true, netPayable: true },
+              },
+            },
+          })
+        : Promise.resolve([]),
     ]);
 
     if (!project) {
@@ -911,6 +1305,37 @@ export class ProjectOverviewService {
       materialPlans ?? [],
       balancesByMaterialId,
     );
+    const laborSummary = computeOverviewLaborSummary(
+      laborAssignments ?? [],
+      laborSettlements ?? [],
+      subcontracts ?? [],
+    );
+    const effectiveProgress = weightedProgress ?? project.progress;
+    const pnl = computeProjectPnlMetrics({
+      project: {
+        id: project.id,
+        name: project.name,
+        projectCode: project.projectCode,
+        progress: effectiveProgress,
+        currency,
+        contractValue,
+        budget: project.budget,
+      },
+      milestones: computedMilestones,
+      budgetSummary,
+      expenses: expenses as PnlExpenseCalcInput[],
+      subcontracts: (subcontracts ?? []) as PnlSubcontractCalcInput[],
+      overPlanMaterialCount: materialSummary.overPlanCount,
+    });
+    const pnlSnapshot: OverviewPnlSnapshotData = {
+      actualCost: pnl.actualCost,
+      committedCost: pnl.committedCost,
+      earnedValue: pnl.earnedValue,
+      cpi: pnl.cpi,
+      eac: pnl.eac,
+      projectedMargin: pnl.projectedMargin,
+      healthStatus: pnl.healthStatus,
+    };
 
     const projectData: ProjectData = {
       id: project.id,
@@ -918,7 +1343,7 @@ export class ProjectOverviewService {
       projectCode: project.projectCode,
       location: project.location,
       status: project.status,
-      progress: weightedProgress ?? project.progress,
+      progress: effectiveProgress,
       budget: Number(project.budget),
       contractValue,
       currency,
@@ -943,6 +1368,568 @@ export class ProjectOverviewService {
       quotationSummary,
       expenseBreakdownBySource,
       materialSummary,
+      laborSummary,
+      pnlSnapshot,
+    };
+  }
+
+  public async getProjectPnl(
+    projectId: number,
+    actorUserId?: number,
+  ): Promise<ProjectPnlData> {
+    const actor = await this.authz.loadActor(actorUserId);
+    this.assertPositiveInt(projectId, "Project ID");
+    await this.authz.assertProjectAccess(actor, projectId, "read");
+
+    const [
+      project,
+      milestones,
+      allocations,
+      expenses,
+      tasks,
+      subcontracts,
+      materialPlans,
+      siteLocation,
+    ] = await Promise.all([
+      this.prisma.project.findUnique({
+        where: { id: projectId, isDelete: false },
+        select: {
+          id: true,
+          name: true,
+          projectCode: true,
+          progress: true,
+          budget: true,
+          contractValue: true,
+          currency: true,
+        },
+      }),
+      this.prisma.projectMilestone.findMany({
+        where: { projectId },
+        orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
+      }),
+      this.prisma.projectBudgetAllocation.findMany({
+        where: { projectId },
+        orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
+      }),
+      this.prisma.projectExpense.findMany({
+        where: { projectId },
+        select: {
+          allocationId: true,
+          milestoneId: true,
+          amount: true,
+          status: true,
+          sourceType: true,
+          spentDate: true,
+        },
+      }),
+      this.prisma.task.findMany({
+        where: { projectId },
+        select: {
+          id: true,
+          milestoneId: true,
+          status: true,
+          storyPoints: true,
+          dueDate: true,
+        },
+      }),
+      (this.prisma as any).subcontract?.findMany
+        ? (this.prisma as any).subcontract.findMany({
+            where: { projectId },
+            select: {
+              status: true,
+              contractValue: true,
+              acceptances: { select: { status: true, grossAmount: true } },
+            },
+          })
+        : Promise.resolve([]),
+      (this.prisma as any).projectMaterialPlan?.findMany
+        ? (this.prisma as any).projectMaterialPlan.findMany({
+            where: { projectId },
+            include: {
+              material: {
+                select: { code: true, name: true, category: true, unit: true },
+              },
+            },
+          })
+        : Promise.resolve([]),
+      (this.prisma as any).stockLocation?.findUnique
+        ? (this.prisma as any).stockLocation.findUnique({
+            where: { projectId },
+            select: { id: true },
+          })
+        : Promise.resolve(null),
+    ]);
+
+    if (!project) {
+      throw new NotFoundException("Project not found");
+    }
+
+    const stockBalances: Array<{
+      materialId: number;
+      qtyOnHand: unknown;
+      avgUnitCost: unknown;
+    }> =
+      siteLocation?.id != null && (this.prisma as any).stockBalance?.findMany
+        ? await (this.prisma as any).stockBalance.findMany({
+            where: { locationId: siteLocation.id },
+            select: { materialId: true, qtyOnHand: true, avgUnitCost: true },
+          })
+        : [];
+    const balancesByMaterialId = new Map<
+      number,
+      { qtyOnHand: unknown; avgUnitCost: unknown }
+    >();
+    for (const bal of stockBalances) {
+      balancesByMaterialId.set(bal.materialId, bal);
+    }
+
+    const now = new Date();
+    const computedMilestones = milestones.map((m) =>
+      computeMilestoneMetrics(m as MilestoneCalcInput, tasks, now),
+    );
+    const weightedProgress = computeWeightedProjectProgress(computedMilestones);
+    const budgetSummary = computeBudgetSummary(
+      project.budget,
+      allocations,
+      expenses as ExpenseCalcInput[],
+    );
+    const { overviewSummary: materialSummary } = computeProjectMaterialMetrics(
+      materialPlans ?? [],
+      balancesByMaterialId,
+    );
+
+    return computeProjectPnlMetrics({
+      project: {
+        id: project.id,
+        name: project.name,
+        projectCode: project.projectCode,
+        progress: weightedProgress ?? project.progress,
+        currency: project.currency ?? "VND",
+        contractValue: project.contractValue,
+        budget: project.budget,
+      },
+      milestones: computedMilestones,
+      budgetSummary,
+      expenses: expenses as PnlExpenseCalcInput[],
+      subcontracts: (subcontracts ?? []) as PnlSubcontractCalcInput[],
+      overPlanMaterialCount: materialSummary.overPlanCount,
+    });
+  }
+
+  public async getPortfolioSummary(
+    actorUserId?: number,
+  ): Promise<PortfolioSummaryData> {
+    const actor = await this.authz.loadActor(actorUserId);
+    const accessFilter = await this.authz.getProjectAccessFilter(actor);
+
+    const projects = await this.prisma.project.findMany({
+      where: accessFilter,
+      select: {
+        id: true,
+        projectCode: true,
+        name: true,
+        location: true,
+        status: true,
+        progress: true,
+        budget: true,
+        contractValue: true,
+        currency: true,
+      },
+      orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
+    });
+
+    if (projects.length === 0) {
+      return {
+        kpis: {
+          totalProjects: 0,
+          activeProjects: 0,
+          averageProgress: 0,
+          totalContractValue: 0,
+          totalBudgetBaseline: 0,
+          totalActualCost: 0,
+          totalCommittedCost: 0,
+          totalProjectedMargin: 0,
+          atRiskProjectsCount: 0,
+          overBudgetProjectsCount: 0,
+          totalActiveWorkers: 0,
+          totalLowStockItems: 0,
+          totalOverPlanMaterials: 0,
+          pendingApprovalCount: 0,
+        },
+        costBySource: { material: 0, labor: 0, subcontractor: 0, manual: 0 },
+        taskSummary: {
+          total: 0,
+          todo: 0,
+          inProgress: 0,
+          inReview: 0,
+          done: 0,
+          overdue: 0,
+        },
+        projects: [],
+        alerts: [],
+      };
+    }
+
+    const projectIds = projects.map((p) => p.id);
+
+    const [
+      allMilestones,
+      allAllocations,
+      allExpenses,
+      allTasks,
+      allAssignments,
+      allSettlements,
+      allSubcontracts,
+      allMaterialPlans,
+      allSiteLocations,
+      pendingMaterialTxs,
+    ] = await Promise.all([
+      this.prisma.projectMilestone.findMany({
+        where: { projectId: { in: projectIds } },
+        orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
+      }),
+      this.prisma.projectBudgetAllocation.findMany({
+        where: { projectId: { in: projectIds } },
+        orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
+      }),
+      this.prisma.projectExpense.findMany({
+        where: { projectId: { in: projectIds } },
+        select: {
+          projectId: true,
+          allocationId: true,
+          milestoneId: true,
+          amount: true,
+          status: true,
+          sourceType: true,
+          spentDate: true,
+        },
+      }),
+      this.prisma.task.findMany({
+        where: { projectId: { in: projectIds } },
+        select: {
+          id: true,
+          projectId: true,
+          milestoneId: true,
+          status: true,
+          storyPoints: true,
+          dueDate: true,
+        },
+      }),
+      (this.prisma as any).projectLaborAssignment?.findMany
+        ? (this.prisma as any).projectLaborAssignment.findMany({
+            where: { projectId: { in: projectIds }, isActive: true },
+            select: { projectId: true, workerId: true, isActive: true },
+          })
+        : Promise.resolve([]),
+      (this.prisma as any).laborSettlement?.findMany
+        ? (this.prisma as any).laborSettlement.findMany({
+            where: { projectId: { in: projectIds }, status: "DRAFT" },
+            select: { id: true, projectId: true, status: true },
+          })
+        : Promise.resolve([]),
+      (this.prisma as any).subcontract?.findMany
+        ? (this.prisma as any).subcontract.findMany({
+            where: { projectId: { in: projectIds } },
+            select: {
+              projectId: true,
+              status: true,
+              contractValue: true,
+              acceptances: { select: { status: true, grossAmount: true } },
+            },
+          })
+        : Promise.resolve([]),
+      (this.prisma as any).projectMaterialPlan?.findMany
+        ? (this.prisma as any).projectMaterialPlan.findMany({
+            where: { projectId: { in: projectIds } },
+            include: {
+              material: {
+                select: { code: true, name: true, category: true, unit: true },
+              },
+            },
+          })
+        : Promise.resolve([]),
+      (this.prisma as any).stockLocation?.findMany
+        ? (this.prisma as any).stockLocation.findMany({
+            where: { projectId: { in: projectIds } },
+            select: { id: true, projectId: true },
+          })
+        : Promise.resolve([]),
+      (this.prisma as any).materialTransaction?.findMany
+        ? (this.prisma as any).materialTransaction.findMany({
+            where: {
+              projectId: { in: projectIds },
+              status: { in: ["DRAFT", "APPROVED"] },
+            },
+            select: { id: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const locationIds = (allSiteLocations ?? []).map((l: any) => l.id);
+    const allBalances: Array<{
+      locationId: number;
+      materialId: number;
+      qtyOnHand: unknown;
+      avgUnitCost: unknown;
+    }> =
+      locationIds.length > 0 && (this.prisma as any).stockBalance?.findMany
+        ? await (this.prisma as any).stockBalance.findMany({
+            where: { locationId: { in: locationIds } },
+            select: {
+              locationId: true,
+              materialId: true,
+              qtyOnHand: true,
+              avgUnitCost: true,
+            },
+          })
+        : [];
+
+    const groupByProject = <T extends { projectId: number }>(
+      rows: readonly T[],
+    ) => {
+      const map = new Map<number, T[]>();
+      for (const r of rows) {
+        const list = map.get(r.projectId) ?? [];
+        list.push(r);
+        map.set(r.projectId, list);
+      }
+      return map;
+    };
+
+    const milestonesByProj = groupByProject(allMilestones as any[]);
+    const allocationsByProj = groupByProject(allAllocations as any[]);
+    const expensesByProj = groupByProject(allExpenses as any[]);
+    const tasksByProj = groupByProject(allTasks as any[]);
+    const assignmentsByProj = groupByProject(allAssignments as any[]);
+    const subcontractsByProj = groupByProject(allSubcontracts as any[]);
+    const plansByProj = groupByProject(allMaterialPlans as any[]);
+
+    const locationIdByProj = new Map<number, number>();
+    for (const loc of allSiteLocations ?? []) {
+      if (loc.projectId != null) locationIdByProj.set(loc.projectId, loc.id);
+    }
+    const balancesByLocation = new Map<
+      number,
+      Map<number, { qtyOnHand: unknown; avgUnitCost: unknown }>
+    >();
+    for (const bal of allBalances) {
+      let matMap = balancesByLocation.get(bal.locationId);
+      if (!matMap) {
+        matMap = new Map();
+        balancesByLocation.set(bal.locationId, matMap);
+      }
+      matMap.set(bal.materialId, bal);
+    }
+
+    const now = new Date();
+    const taskSummary = computeTaskSummary(allTasks, now);
+    const globalCostBySource = computeExpenseBreakdownBySource(
+      allExpenses as Array<{
+        amount: unknown;
+        status: string;
+        sourceType?: string | null;
+      }>,
+    );
+
+    const uniqueActiveWorkerIds = new Set<number>();
+    let activeProjects = 0;
+    let progressSum = 0;
+    let totalContractValue = 0;
+    let totalBudgetBaseline = 0;
+    let totalActualCost = 0;
+    let totalCommittedCost = 0;
+    let totalProjectedMargin = 0;
+    let atRiskProjectsCount = 0;
+    let overBudgetProjectsCount = 0;
+    let totalLowStockItems = 0;
+    let totalOverPlanMaterials = 0;
+
+    let pendingApprovalCount =
+      (allSettlements?.length ?? 0) + (pendingMaterialTxs?.length ?? 0);
+    for (const exp of allExpenses) {
+      if (exp.status === "DRAFT") pendingApprovalCount += 1;
+    }
+    for (const sub of allSubcontracts ?? []) {
+      for (const acc of sub.acceptances ?? []) {
+        if (acc.status === "DRAFT") pendingApprovalCount += 1;
+      }
+    }
+
+    const projectRows: PortfolioProjectRow[] = [];
+    const alerts: PortfolioAlert[] = [];
+
+    for (const p of projects) {
+      const pMilestones = milestonesByProj.get(p.id) ?? [];
+      const pAllocations = allocationsByProj.get(p.id) ?? [];
+      const pExpenses = expensesByProj.get(p.id) ?? [];
+      const pTasks = tasksByProj.get(p.id) ?? [];
+      const pAssignments = assignmentsByProj.get(p.id) ?? [];
+      const pSubcontracts = subcontractsByProj.get(p.id) ?? [];
+      const pPlans = plansByProj.get(p.id) ?? [];
+      const locId = locationIdByProj.get(p.id);
+      const pBalances =
+        (locId != null ? balancesByLocation.get(locId) : undefined) ??
+        new Map<number, { qtyOnHand: unknown; avgUnitCost: unknown }>();
+
+      const computedMilestones = pMilestones.map((m) =>
+        computeMilestoneMetrics(m as MilestoneCalcInput, pTasks, now),
+      );
+      const effectiveProgress =
+        computeWeightedProjectProgress(computedMilestones) ?? p.progress;
+      const budgetSummary = computeBudgetSummary(
+        p.budget,
+        pAllocations,
+        pExpenses as ExpenseCalcInput[],
+      );
+      const pTaskSummary = computeTaskSummary(pTasks, now);
+      const { overviewSummary: pMatSummary } = computeProjectMaterialMetrics(
+        pPlans,
+        pBalances,
+      );
+      const pnl = computeProjectPnlMetrics({
+        project: {
+          id: p.id,
+          name: p.name,
+          projectCode: p.projectCode,
+          progress: effectiveProgress,
+          currency: p.currency ?? "VND",
+          contractValue: p.contractValue,
+          budget: p.budget,
+        },
+        milestones: computedMilestones,
+        budgetSummary,
+        expenses: pExpenses as PnlExpenseCalcInput[],
+        subcontracts: pSubcontracts as PnlSubcontractCalcInput[],
+        overPlanMaterialCount: pMatSummary.overPlanCount,
+      });
+
+      const projWorkerIds = new Set<number>();
+      for (const a of pAssignments) {
+        if (a.isActive) {
+          projWorkerIds.add(a.workerId);
+          uniqueActiveWorkerIds.add(a.workerId);
+        }
+      }
+
+      if (p.status !== "COMPLETED" && p.status !== "CANCELLED") {
+        activeProjects += 1;
+      }
+      progressSum += effectiveProgress;
+      if (pnl.contractValue != null) totalContractValue += pnl.contractValue;
+      totalBudgetBaseline += pnl.budgetBaseline;
+      totalActualCost += pnl.actualCost;
+      totalCommittedCost += pnl.committedCost;
+      if (pnl.projectedMargin != null) {
+        totalProjectedMargin += pnl.projectedMargin;
+      }
+      if (pnl.healthStatus === "AT_RISK") atRiskProjectsCount += 1;
+      if (pnl.budgetBaseline > 0 && pnl.actualCost > pnl.budgetBaseline) {
+        overBudgetProjectsCount += 1;
+      }
+      totalLowStockItems += pMatSummary.lowStockCount;
+      totalOverPlanMaterials += pMatSummary.overPlanCount;
+
+      projectRows.push({
+        id: p.id,
+        projectCode: p.projectCode,
+        name: p.name,
+        location: p.location,
+        status: p.status,
+        progress: effectiveProgress,
+        contractValue: pnl.contractValue,
+        budget: pnl.budgetBaseline,
+        actualCost: pnl.actualCost,
+        committedCost: pnl.committedCost,
+        cpi: pnl.cpi,
+        eac: pnl.eac,
+        projectedMargin: pnl.projectedMargin,
+        healthStatus: pnl.healthStatus,
+        activeWorkersCount: projWorkerIds.size,
+        lowStockCount: pMatSummary.lowStockCount,
+        overPlanCount: pMatSummary.overPlanCount,
+        overdueTasksCount: pTaskSummary.overdue,
+      });
+
+      if (pnl.budgetBaseline > 0 && pnl.actualCost > pnl.budgetBaseline) {
+        alerts.push({
+          projectId: p.id,
+          projectName: p.name,
+          severity: "danger",
+          category: "BUDGET",
+          message: `Dự án ${p.name} vượt ngân sách dự toán.`,
+        });
+      }
+      if (pnl.cpi != null && pnl.cpi < 0.9) {
+        alerts.push({
+          projectId: p.id,
+          projectName: p.name,
+          severity: "danger",
+          category: "EVM",
+          message: `Dự án ${p.name} có CPI báo động (${pnl.cpi}).`,
+        });
+      } else if (pnl.cpi != null && pnl.cpi < 1.0) {
+        alerts.push({
+          projectId: p.id,
+          projectName: p.name,
+          severity: "warning",
+          category: "EVM",
+          message: `Dự án ${p.name} có CPI dưới chuẩn (${pnl.cpi}).`,
+        });
+      }
+      if (pMatSummary.overPlanCount > 0 || pMatSummary.lowStockCount > 0) {
+        alerts.push({
+          projectId: p.id,
+          projectName: p.name,
+          severity: pMatSummary.overPlanCount > 0 ? "warning" : "warning",
+          category: "MATERIAL",
+          message: `Dự án ${p.name}: ${pMatSummary.lowStockCount} vật tư sắp hết tồn, ${pMatSummary.overPlanCount} vượt định mức.`,
+        });
+      }
+      const overdueMilestonesCount = computedMilestones.filter(
+        (m) => m.isOverdue,
+      ).length;
+      if (overdueMilestonesCount > 0 || pTaskSummary.overdue > 0) {
+        alerts.push({
+          projectId: p.id,
+          projectName: p.name,
+          severity: overdueMilestonesCount > 0 ? "danger" : "warning",
+          category: "SCHEDULE",
+          message: `Dự án ${p.name}: ${overdueMilestonesCount} mốc tiến độ trễ hạn, ${pTaskSummary.overdue} công việc quá hạn.`,
+        });
+      }
+    }
+
+    alerts.sort((a, b) => {
+      if (a.severity === b.severity) return 0;
+      return a.severity === "danger" ? -1 : 1;
+    });
+
+    return {
+      kpis: {
+        totalProjects: projects.length,
+        activeProjects,
+        averageProgress: Math.round(progressSum / projects.length),
+        totalContractValue: roundMoney(totalContractValue),
+        totalBudgetBaseline: roundMoney(totalBudgetBaseline),
+        totalActualCost: roundMoney(totalActualCost),
+        totalCommittedCost: roundMoney(totalCommittedCost),
+        totalProjectedMargin: roundMoney(totalProjectedMargin),
+        atRiskProjectsCount,
+        overBudgetProjectsCount,
+        totalActiveWorkers: uniqueActiveWorkerIds.size,
+        totalLowStockItems,
+        totalOverPlanMaterials,
+        pendingApprovalCount,
+      },
+      costBySource: {
+        material: globalCostBySource.material,
+        labor: globalCostBySource.labor,
+        subcontractor: globalCostBySource.subcontractor,
+        manual: globalCostBySource.manual,
+      },
+      taskSummary,
+      projects: projectRows,
+      alerts,
     };
   }
 

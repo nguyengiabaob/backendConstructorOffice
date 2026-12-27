@@ -359,6 +359,17 @@ export class ProjectController {
     );
   }
 
+  @Get(":id/pnl")
+  async getProjectPnl(
+    @Param("id", ParseIntPipe) id: number,
+    @Req() req?: Request,
+  ) {
+    return this.projectOverview.getProjectPnl(
+      id,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
   @Get(":id/milestones")
   async getMilestones(
     @Param("id", ParseIntPipe) id: number,
