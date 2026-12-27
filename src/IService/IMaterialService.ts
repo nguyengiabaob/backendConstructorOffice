@@ -23,7 +23,7 @@ export interface MaterialCatalogItem {
 }
 
 export interface CreateMaterialCatalogData {
-  code: string;
+  code?: string;
   name: string;
   category: string;
   unit: string;
@@ -50,7 +50,7 @@ export interface SupplierItem {
 }
 
 export interface CreateSupplierData {
-  code: string;
+  code?: string;
   name: string;
   taxCode?: string | null;
   contactName?: string | null;

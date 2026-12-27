@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   BadRequestException,
   Injectable,
@@ -36,7 +37,10 @@ import type {
   UpdateExpenseData,
   UpdateMilestoneData,
 } from "../../IService/IProjectOverviewService";
-import { ResourceAuthzService } from "../Auth/resource-authz.service";
+import {
+  type AuthzActor,
+  ResourceAuthzService,
+} from "../Auth/resource-authz.service";
 import { computeOverviewLaborSummary } from "../Labor/labor.service";
 import {
   computeExpenseBreakdownBySource,
@@ -50,6 +54,68 @@ import {
 } from "./project-quotation.service";
 
 const MAX_INT32 = 2147483647;
+export const MAX_DECIMAL_18_2 = 999_999_999_999_999;
+export const MAX_DECIMAL_14_4 = 999_999_999;
+
+export function parseStrictNumber(value: unknown, label: string): number {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new BadRequestException(`${label} must be a finite number`);
+    }
+    return value;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      throw new BadRequestException(`${label} must be a valid number`);
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) {
+      throw new BadRequestException(`${label} must be a finite number`);
+    }
+    return parsed;
+  }
+  throw new BadRequestException(`${label} must be a valid number`);
+}
+
+export function parseStrictPositiveInt(value: unknown, label: string): number {
+  const parsed = parseStrictNumber(value, label);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_INT32) {
+    throw new BadRequestException(`${label} must be a positive integer`);
+  }
+  return parsed;
+}
+
+export function parseStrictOptionalString(
+  value: unknown,
+  label: string,
+  maxLen?: number,
+): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "string") {
+    throw new BadRequestException(`${label} must be a string`);
+  }
+  if (value === "") return null;
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new BadRequestException(`${label} cannot be whitespace-only`);
+  }
+  if (maxLen && trimmed.length > maxLen) {
+    throw new BadRequestException(
+      `${label} must be at most ${maxLen} characters`,
+    );
+  }
+  return trimmed;
+}
+
+export function generateDateStampedCode(prefix: string, now: Date = new Date()): string {
+  const y = now.getUTCFullYear();
+  const m = String(now.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(now.getUTCDate()).padStart(2, "0");
+  const suffix = randomBytes(2).toString("hex").toUpperCase();
+  return `${prefix}-${y}${m}${d}-${suffix}`;
+}
 const MILESTONE_STATUSES: readonly MilestoneStatus[] = [
   "UPCOMING",
   "IN_PROGRESS",
@@ -584,13 +650,20 @@ export function computeProjectPnlMetrics(input: {
     actualCost + committedCost + subcontractRemaining,
   );
   const earnedValue = roundMoney(budgetBaseline * (progress / 100));
-  const cpi = actualCost > 0 ? roundMoney(earnedValue / actualCost) : null;
-  const eac =
-    cpi && cpi > 0
-      ? roundMoney(budgetBaseline / cpi)
-      : actualCost > 0
-        ? actualCost
-        : null;
+  const rawCpi =
+    actualCost > 0 && budgetBaseline > 0 ? earnedValue / actualCost : null;
+  const cpi = rawCpi != null ? roundMoney(rawCpi) : null;
+  let eac: number | null;
+  if (budgetBaseline <= 0) {
+    eac = actualCost > 0 ? actualCost : null;
+  } else if (rawCpi != null && rawCpi > 0) {
+    eac = roundMoney(budgetBaseline / rawCpi);
+  } else if (actualCost > 0) {
+    // Budgeted project with 0% progress and non-zero spend: additive forecast (BAC + AC)
+    eac = roundMoney(budgetBaseline + actualCost);
+  } else {
+    eac = null;
+  }
   const costVariance = roundMoney(earnedValue - actualCost);
 
   const targetMargin =
@@ -926,7 +999,7 @@ export class ProjectOverviewService {
 
     let sortOrder: number | undefined;
     if (data.sortOrder !== undefined) {
-      const parsed = Number(data.sortOrder);
+      const parsed = parseStrictNumber(data.sortOrder, "sortOrder");
       if (!Number.isInteger(parsed) || parsed < 0 || parsed > MAX_INT32) {
         throw new BadRequestException("sortOrder must be a non-negative integer");
       }
@@ -935,10 +1008,10 @@ export class ProjectOverviewService {
 
     let allocatedAmount: number | undefined;
     if (data.allocatedAmount !== undefined) {
-      const parsed = Number(data.allocatedAmount);
-      if (!Number.isFinite(parsed) || parsed < 0) {
+      const parsed = parseStrictNumber(data.allocatedAmount, "allocatedAmount");
+      if (parsed < 0 || parsed > MAX_DECIMAL_18_2) {
         throw new BadRequestException(
-          "allocatedAmount must be a non-negative number",
+          `allocatedAmount must be between 0 and ${MAX_DECIMAL_18_2}`,
         );
       }
       allocatedAmount = roundMoney(parsed);
@@ -946,10 +1019,7 @@ export class ProjectOverviewService {
 
     let note: string | null | undefined;
     if (data.note !== undefined) {
-      if (data.note !== null && typeof data.note !== "string") {
-        throw new BadRequestException("note must be a string");
-      }
-      note = data.note === null ? null : data.note.trim() || null;
+      note = parseStrictOptionalString(data.note, "note");
     }
 
     return {
@@ -971,10 +1041,7 @@ export class ProjectOverviewService {
 
     let allocationId: number | undefined;
     if (data.allocationId !== undefined || requireCore) {
-      allocationId = this.assertPositiveInt(
-        Number(data.allocationId),
-        "allocationId",
-      );
+      allocationId = parseStrictPositiveInt(data.allocationId, "allocationId");
     }
 
     let milestoneId: number | null | undefined;
@@ -982,14 +1049,16 @@ export class ProjectOverviewService {
       milestoneId =
         data.milestoneId === null
           ? null
-          : this.assertPositiveInt(Number(data.milestoneId), "milestoneId");
+          : parseStrictPositiveInt(data.milestoneId, "milestoneId");
     }
 
     let amount: number | undefined;
     if (data.amount !== undefined || requireCore) {
-      const parsed = Number(data.amount);
-      if (!Number.isFinite(parsed) || parsed <= 0) {
-        throw new BadRequestException("Expense amount must be greater than 0");
+      const parsed = parseStrictNumber(data.amount, "amount");
+      if (parsed <= 0 || parsed > MAX_DECIMAL_18_2) {
+        throw new BadRequestException(
+          `Expense amount must be greater than 0 and at most ${MAX_DECIMAL_18_2}`,
+        );
       }
       amount = roundMoney(parsed);
     }
@@ -1009,22 +1078,12 @@ export class ProjectOverviewService {
 
     let vendor: string | null | undefined;
     if (data.vendor !== undefined) {
-      if (data.vendor !== null && typeof data.vendor !== "string") {
-        throw new BadRequestException("vendor must be a string");
-      }
-      if (data.vendor && data.vendor.trim().length > 191) {
-        throw new BadRequestException("vendor must be at most 191 characters");
-      }
-      vendor = data.vendor === null ? null : data.vendor.trim() || null;
+      vendor = parseStrictOptionalString(data.vendor, "vendor", 191);
     }
 
     let description: string | null | undefined;
     if (data.description !== undefined) {
-      if (data.description !== null && typeof data.description !== "string") {
-        throw new BadRequestException("description must be a string");
-      }
-      description =
-        data.description === null ? null : data.description.trim() || null;
+      description = parseStrictOptionalString(data.description, "description");
     }
 
     let receiptFileId: number | null | undefined;
@@ -1032,7 +1091,7 @@ export class ProjectOverviewService {
       receiptFileId =
         data.receiptFileId === null
           ? null
-          : this.assertPositiveInt(Number(data.receiptFileId), "receiptFileId");
+          : parseStrictPositiveInt(data.receiptFileId, "receiptFileId");
     }
 
     return {
@@ -1222,7 +1281,7 @@ export class ProjectOverviewService {
             select: {
               workerId: true,
               isActive: true,
-              worker: { select: { workerType: true } },
+              worker: { select: { workerType: true, isActive: true } },
             },
           })
         : Promise.resolve([]),
@@ -1618,7 +1677,12 @@ export class ProjectOverviewService {
       (this.prisma as any).projectLaborAssignment?.findMany
         ? (this.prisma as any).projectLaborAssignment.findMany({
             where: { projectId: { in: projectIds }, isActive: true },
-            select: { projectId: true, workerId: true, isActive: true },
+            select: {
+              projectId: true,
+              workerId: true,
+              isActive: true,
+              worker: { select: { isActive: true } },
+            },
           })
         : Promise.resolve([]),
       (this.prisma as any).laborSettlement?.findMany
@@ -1805,7 +1869,7 @@ export class ProjectOverviewService {
 
       const projWorkerIds = new Set<number>();
       for (const a of pAssignments) {
-        if (a.isActive) {
+        if (a.isActive && a.worker?.isActive !== false) {
           projWorkerIds.add(a.workerId);
           uniqueActiveWorkerIds.add(a.workerId);
         }
@@ -1853,6 +1917,7 @@ export class ProjectOverviewService {
       if (pnl.budgetBaseline > 0 && pnl.actualCost > pnl.budgetBaseline) {
         alerts.push({
           projectId: p.id,
+          projectCode: p.projectCode,
           projectName: p.name,
           severity: "danger",
           category: "BUDGET",
@@ -1862,6 +1927,7 @@ export class ProjectOverviewService {
       if (pnl.cpi != null && pnl.cpi < 0.9) {
         alerts.push({
           projectId: p.id,
+          projectCode: p.projectCode,
           projectName: p.name,
           severity: "danger",
           category: "EVM",
@@ -1870,6 +1936,7 @@ export class ProjectOverviewService {
       } else if (pnl.cpi != null && pnl.cpi < 1.0) {
         alerts.push({
           projectId: p.id,
+          projectCode: p.projectCode,
           projectName: p.name,
           severity: "warning",
           category: "EVM",
@@ -1879,6 +1946,7 @@ export class ProjectOverviewService {
       if (pMatSummary.overPlanCount > 0 || pMatSummary.lowStockCount > 0) {
         alerts.push({
           projectId: p.id,
+          projectCode: p.projectCode,
           projectName: p.name,
           severity: pMatSummary.overPlanCount > 0 ? "warning" : "warning",
           category: "MATERIAL",
@@ -1891,6 +1959,7 @@ export class ProjectOverviewService {
       if (overdueMilestonesCount > 0 || pTaskSummary.overdue > 0) {
         alerts.push({
           projectId: p.id,
+          projectCode: p.projectCode,
           projectName: p.name,
           severity: overdueMilestonesCount > 0 ? "danger" : "warning",
           category: "SCHEDULE",
@@ -2280,12 +2349,25 @@ export class ProjectOverviewService {
     }
     await this.authz.assertProjectAccess(actor, existing.projectId, "manage");
 
-    const linkedExpenses = await this.prisma.projectExpense.count({
-      where: { allocationId },
-    });
-    if (linkedExpenses > 0) {
+    const [linkedExpenses, linkedSettlements, linkedSubcontracts] =
+      await Promise.all([
+        this.prisma.projectExpense.count({ where: { allocationId } }),
+        (this.prisma as any).laborSettlement?.count
+          ? (this.prisma as any).laborSettlement.count({
+              where: { allocationId },
+            })
+          : Promise.resolve(0),
+        (this.prisma as any).subcontract?.count
+          ? (this.prisma as any).subcontract.count({ where: { allocationId } })
+          : Promise.resolve(0),
+      ]);
+    if (
+      linkedExpenses > 0 ||
+      linkedSettlements > 0 ||
+      linkedSubcontracts > 0
+    ) {
       throw new BadRequestException(
-        "Cannot delete budget allocation while expenses reference it",
+        "Cannot delete budget allocation while expenses, labor settlements, or subcontracts reference it",
       );
     }
 
@@ -2296,6 +2378,7 @@ export class ProjectOverviewService {
   }
 
   private async validateExpenseRelations(
+    actor: AuthzActor,
     projectId: number,
     allocationId: number | undefined,
     milestoneId: number | null | undefined,
@@ -2324,18 +2407,13 @@ export class ProjectOverviewService {
     }
 
     if (receiptFileId != null) {
-      const file = await this.prisma.file.findUnique({
-        where: { id: receiptFileId },
-        select: { id: true, projectId: true },
-      });
-      if (!file) {
-        throw new BadRequestException("Receipt file not found");
-      }
-      if (file.projectId != null && file.projectId !== projectId) {
-        throw new BadRequestException(
-          "Receipt file must belong to this project",
-        );
-      }
+      await this.authz.assertProjectFileAccess(
+        actor,
+        projectId,
+        receiptFileId,
+        this.prisma,
+        "Receipt file",
+      );
     }
   }
 
@@ -2417,6 +2495,7 @@ export class ProjectOverviewService {
 
     const values = this.normalizeExpensePayload(data, true);
     await this.validateExpenseRelations(
+      actor,
       projectId,
       values.allocationId,
       values.milestoneId,
@@ -2469,6 +2548,7 @@ export class ProjectOverviewService {
     }
 
     await this.validateExpenseRelations(
+      actor,
       existing.projectId,
       values.allocationId,
       values.milestoneId,

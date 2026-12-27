@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
   Optional,
@@ -38,7 +39,14 @@ import type {
 import type { ProjectCostConfigData } from "../../IService/IProjectQuotationService";
 import { ResourceAuthzService } from "../Auth/resource-authz.service";
 import { round4 } from "../Material/material.service";
-import { parseOptionalDate } from "../Project/project-overview.service";
+import {
+  MAX_DECIMAL_14_4,
+  MAX_DECIMAL_18_2,
+  parseOptionalDate,
+  parseStrictNumber,
+  parseStrictOptionalString,
+  parseStrictPositiveInt,
+} from "../Project/project-overview.service";
 import {
   buildDefaultCostConfigData,
   mapCostConfigRow,
@@ -212,6 +220,14 @@ export function computeMonthlyPeriodFraction(
   return daysInPeriod / 30;
 }
 
+function getAllowedSettlementFromStatuses(
+  target: Exclude<SettlementStatus, "DRAFT">,
+): SettlementStatus[] {
+  if (target === "APPROVED") return ["DRAFT"];
+  if (target === "PAID") return ["APPROVED"];
+  return ["DRAFT", "APPROVED", "PAID"];
+}
+
 export function computeSubcontractAcceptanceAmounts(input: {
   pricingType: SubcontractPricingType;
   contractValue: number;
@@ -232,38 +248,52 @@ export function computeSubcontractAcceptanceAmounts(input: {
   let acceptedPct: number | null = null;
 
   if (input.pricingType === "UNIT_RATE") {
-    const qty = Number(input.acceptedQty);
-    if (!Number.isFinite(qty) || qty <= 0) {
+    const qty = parseStrictNumber(input.acceptedQty, "acceptedQty");
+    if (qty <= 0 || qty > MAX_DECIMAL_14_4) {
       throw new BadRequestException(
-        "acceptedQty must be greater than 0 for UNIT_RATE subcontract",
+        `acceptedQty must be greater than 0 and at most ${MAX_DECIMAL_14_4} for UNIT_RATE subcontract`,
       );
     }
     const unitPrice = Number(input.unitPrice);
-    if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+    if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
       throw new BadRequestException(
-        "Subcontract unitPrice is required for UNIT_RATE acceptance",
+        "Subcontract unitPrice > 0 is required for UNIT_RATE acceptance",
       );
     }
     acceptedQty = round4(qty);
     grossAmount = round2(acceptedQty * unitPrice);
+    if (grossAmount > MAX_DECIMAL_18_2) {
+      throw new BadRequestException(
+        `grossAmount must be at most ${MAX_DECIMAL_18_2}`,
+      );
+    }
+    if (input.contractValue > 0) {
+      acceptedPct = Math.min(
+        100,
+        round2((grossAmount / input.contractValue) * 100),
+      );
+    }
   } else {
     if (input.acceptedPct !== undefined && input.acceptedPct !== null) {
-      const pct = Number(input.acceptedPct);
-      if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+      const pct = parseStrictNumber(input.acceptedPct, "acceptedPct");
+      if (pct <= 0 || pct > 100) {
         throw new BadRequestException("acceptedPct must be between 0 and 100");
       }
       acceptedPct = round2(pct);
       grossAmount = round2(input.contractValue * (acceptedPct / 100));
     } else {
-      const gross = Number(input.grossAmount);
-      if (!Number.isFinite(gross) || gross <= 0) {
+      const gross = parseStrictNumber(input.grossAmount, "grossAmount");
+      if (gross <= 0 || gross > MAX_DECIMAL_18_2) {
         throw new BadRequestException(
           "grossAmount or acceptedPct must be greater than 0 for LUMP_SUM subcontract",
         );
       }
       grossAmount = round2(gross);
       if (input.contractValue > 0) {
-        acceptedPct = round2((grossAmount / input.contractValue) * 100);
+        acceptedPct = Math.min(
+          100,
+          round2((grossAmount / input.contractValue) * 100),
+        );
       }
     }
   }
@@ -334,7 +364,7 @@ export function computeOverviewLaborSummary(
   assignments: ReadonlyArray<{
     workerId: number;
     isActive: boolean;
-    worker?: { workerType?: string | null } | null;
+    worker?: { workerType?: string | null; isActive?: boolean } | null;
   }>,
   settlements: ReadonlyArray<{
     status: string;
@@ -353,7 +383,7 @@ export function computeOverviewLaborSummary(
   const dailyIds = new Set<number>();
 
   for (const a of assignments) {
-    if (!a.isActive) continue;
+    if (!a.isActive || a.worker?.isActive === false) continue;
     activeWorkerIds.add(a.workerId);
     const wt = a.worker?.workerType;
     if (wt === "INTERNAL_STAFF") internalIds.add(a.workerId);
@@ -399,11 +429,8 @@ export class LaborService {
     this.authz = authz ?? new ResourceAuthzService(prisma);
   }
 
-  private assertPositiveInt(value: number, label: string): number {
-    if (!Number.isSafeInteger(value) || value < 1 || value > MAX_INT32) {
-      throw new BadRequestException(`${label} must be a positive integer`);
-    }
-    return value;
+  private assertPositiveInt(value: unknown, label: string): number {
+    return parseStrictPositiveInt(value, label);
   }
 
   private parseRequiredString(
@@ -426,32 +453,32 @@ export class LaborService {
     label: string,
     maxLen?: number,
   ): string | null | undefined {
-    if (value === undefined) return undefined;
-    if (value === null || value === "") return null;
-    if (typeof value !== "string") {
-      throw new BadRequestException(`${label} must be a string`);
-    }
-    const trimmed = value.trim();
-    if (!trimmed) return null;
-    if (maxLen && trimmed.length > maxLen) {
-      throw new BadRequestException(`${label} must be at most ${maxLen} characters`);
-    }
-    return trimmed;
+    return parseStrictOptionalString(value, label, maxLen);
   }
 
   private parseNonNegativeNumber(
     value: unknown,
     label: string,
-    max?: number,
+    max = MAX_DECIMAL_18_2,
   ): number {
-    const parsed = Number(value);
-    if (!Number.isFinite(parsed) || parsed < 0) {
+    const parsed = parseStrictNumber(value, label);
+    if (parsed < 0) {
       throw new BadRequestException(`${label} must be a non-negative number`);
     }
-    if (max !== undefined && parsed > max) {
+    if (parsed > max) {
       throw new BadRequestException(`${label} must be at most ${max}`);
     }
     return round2(parsed);
+  }
+
+  private parseNonNegativeQty(value: unknown, label: string): number {
+    const parsed = parseStrictNumber(value, label);
+    if (parsed < 0 || parsed > MAX_DECIMAL_14_4) {
+      throw new BadRequestException(
+        `${label} must be between 0 and ${MAX_DECIMAL_14_4}`,
+      );
+    }
+    return round4(parsed);
   }
 
   private async getProjectCostConfig(
@@ -472,10 +499,7 @@ export class LaborService {
     db: any,
   ): Promise<number> {
     if (providedAllocationId !== undefined && providedAllocationId !== null) {
-      const id = this.assertPositiveInt(
-        Number(providedAllocationId),
-        "allocationId",
-      );
+      const id = this.assertPositiveInt(providedAllocationId, "allocationId");
       const found = await db.projectBudgetAllocation.findUnique({
         where: { id },
         select: { id: true, projectId: true },
@@ -521,7 +545,7 @@ export class LaborService {
     db: any = this.prisma,
   ): Promise<number | null> {
     if (milestoneId === undefined || milestoneId === null) return null;
-    const id = this.assertPositiveInt(Number(milestoneId), "milestoneId");
+    const id = this.assertPositiveInt(milestoneId, "milestoneId");
     const ms = await db.projectMilestone.findUnique({
       where: { id },
       select: { id: true, projectId: true },
@@ -532,26 +556,33 @@ export class LaborService {
     return id;
   }
 
-  private async assertFileExists(
+  private async assertProjectFile(
+    actor: { userId: number; role: "USER" | "ADMIN" },
+    projectId: number,
     fileId: number | null | undefined,
+    label: string,
     db: any = this.prisma,
   ): Promise<number | null> {
     if (fileId === undefined || fileId === null) return null;
-    const id = this.assertPositiveInt(Number(fileId), "fileId");
-    const file = await db.file.findUnique({
-      where: { id },
-      select: { id: true },
-    });
-    if (!file) {
-      throw new BadRequestException("Referenced file not found");
-    }
+    const id = this.assertPositiveInt(fileId, label);
+    await this.authz.assertProjectFileAccess(actor, projectId, id, db, label);
     return id;
   }
 
-  private mapWorker(row: any): WorkerItem {
+  private mapWorker(
+    row: any,
+    options?: { accessibleProjectIds?: Set<number> | null; maskSalary?: boolean },
+  ): WorkerItem {
+    const accessible = options?.accessibleProjectIds ?? null;
+    const maskSalary = options?.maskSalary ?? false;
     const projectMap = new Map<number, string>();
     for (const a of row.assignments ?? []) {
-      if (a.isActive && a.project && !a.project.isDelete) {
+      if (
+        a.isActive &&
+        a.project &&
+        !a.project.isDelete &&
+        (accessible === null || accessible.has(a.project.id))
+      ) {
         projectMap.set(a.project.id, a.project.name);
       }
     }
@@ -564,7 +595,7 @@ export class LaborService {
       department: row.department ?? null,
       workerType: row.workerType,
       defaultDailyRate: round2(Number(row.defaultDailyRate ?? 0)),
-      monthlySalary: round2(Number(row.monthlySalary ?? 0)),
+      monthlySalary: maskSalary ? 0 : round2(Number(row.monthlySalary ?? 0)),
       userId: row.userId ?? null,
       isActive: Boolean(row.isActive),
       note: row.note ?? null,
@@ -753,7 +784,7 @@ export class LaborService {
     query: WorkerListQuery,
     actorUserId?: number,
   ): Promise<{ data: WorkerItem[] }> {
-    await this.authz.loadActor(actorUserId);
+    const actor = await this.authz.loadActor(actorUserId);
     if (
       query?.workerType !== undefined &&
       !WORKER_TYPES.includes(query.workerType)
@@ -776,36 +807,67 @@ export class LaborService {
       ];
     }
 
-    const rows = await this.prisma.worker.findMany({
-      where,
-      include: {
-        assignments: {
-          where: { isActive: true },
-          include: {
-            project: { select: { id: true, name: true, isDelete: true } },
+    const [accessibleProjects, canSeeSalary, rows] = await Promise.all([
+      this.authz.getAccessibleProjectIds(actor),
+      this.authz.hasAnyManagedProject(actor),
+      this.prisma.worker.findMany({
+        where,
+        include: {
+          assignments: {
+            where: { isActive: true },
+            include: {
+              project: { select: { id: true, name: true, isDelete: true } },
+            },
           },
         },
-      },
-      orderBy: [{ isActive: "desc" }, { fullName: "asc" }, { id: "asc" }],
-    });
+        orderBy: [{ isActive: "desc" }, { fullName: "asc" }, { id: "asc" }],
+      }),
+    ]);
 
-    return { data: rows.map((r) => this.mapWorker(r)) };
+    const accessibleProjectIds =
+      accessibleProjects === "ALL" ? null : new Set(accessibleProjects);
+    return {
+      data: rows.map((r) =>
+        this.mapWorker(r, {
+          accessibleProjectIds,
+          maskSalary: !canSeeSalary,
+        }),
+      ),
+    };
   }
 
   public async createWorker(
     data: CreateWorkerData,
     actorUserId?: number,
   ): Promise<WorkerItem> {
-    await this.authz.loadActor(actorUserId);
+    const actor = await this.authz.loadActor(actorUserId);
+    await this.authz.assertManagerOrAdmin(actor);
     if (!data || typeof data !== "object" || Array.isArray(data)) {
       throw new BadRequestException("Worker data is required");
+    }
+    if (data.isActive !== undefined) {
+      if (typeof data.isActive !== "boolean") {
+        throw new BadRequestException("isActive must be a boolean");
+      }
+      if (data.isActive === false && actor.role !== "ADMIN") {
+        throw new ForbiddenException(
+          "Admin role required to deactivate workers",
+        );
+      }
     }
 
     const fullName = this.parseRequiredString(data.fullName, "fullName");
     const code =
-      data.code !== undefined && data.code.trim()
+      data.code !== undefined &&
+      data.code !== null &&
+      typeof data.code === "string" &&
+      data.code.trim()
         ? this.parseRequiredString(data.code, "code", 64)
-        : this.generateCode("WKR");
+        : data.code !== undefined &&
+            data.code !== null &&
+            typeof data.code !== "string"
+          ? this.parseRequiredString(data.code, "code", 64)
+          : this.generateCode("WKR");
 
     const workerType: WorkerType = data.workerType ?? "DAILY_WORKER";
     if (!WORKER_TYPES.includes(workerType)) {
@@ -823,7 +885,7 @@ export class LaborService {
 
     let userId: number | null = null;
     if (data.userId !== undefined && data.userId !== null) {
-      userId = this.assertPositiveInt(Number(data.userId), "userId");
+      userId = this.assertPositiveInt(data.userId, "userId");
       const user = await this.prisma.user.findUnique({
         where: { id: userId },
         select: { id: true },
@@ -870,7 +932,8 @@ export class LaborService {
     data: UpdateWorkerData,
     actorUserId?: number,
   ): Promise<WorkerItem> {
-    await this.authz.loadActor(actorUserId);
+    const actor = await this.authz.loadActor(actorUserId);
+    await this.authz.assertManagerOrAdmin(actor);
     this.assertPositiveInt(id, "Worker ID");
     if (!data || typeof data !== "object" || Array.isArray(data)) {
       throw new BadRequestException("Worker update data is required");
@@ -923,7 +986,7 @@ export class LaborService {
       if (data.userId === null) {
         patch.userId = null;
       } else {
-        const uid = this.assertPositiveInt(Number(data.userId), "userId");
+        const uid = this.assertPositiveInt(data.userId, "userId");
         const user = await this.prisma.user.findUnique({
           where: { id: uid },
           select: { id: true },
@@ -935,24 +998,40 @@ export class LaborService {
       }
     }
     if (data.isActive !== undefined) {
-      patch.isActive = Boolean(data.isActive);
+      if (typeof data.isActive !== "boolean") {
+        throw new BadRequestException("isActive must be a boolean");
+      }
+      if (data.isActive === false && actor.role !== "ADMIN") {
+        throw new ForbiddenException(
+          "Admin role required to deactivate workers",
+        );
+      }
+      patch.isActive = data.isActive;
     }
     if (data.note !== undefined) {
       patch.note = this.parseOptionalString(data.note, "note");
     }
 
     try {
-      const updated = await this.prisma.worker.update({
-        where: { id },
-        data: patch,
-        include: {
-          assignments: {
-            where: { isActive: true },
-            include: {
-              project: { select: { id: true, name: true, isDelete: true } },
+      const updated = await this.prisma.$transaction(async (tx) => {
+        if (patch.isActive === false) {
+          await tx.projectLaborAssignment.updateMany({
+            where: { workerId: id, isActive: true },
+            data: { isActive: false },
+          });
+        }
+        return tx.worker.update({
+          where: { id },
+          data: patch,
+          include: {
+            assignments: {
+              where: { isActive: true },
+              include: {
+                project: { select: { id: true, name: true, isDelete: true } },
+              },
             },
           },
-        },
+        });
       });
       return this.mapWorker(updated);
     } catch (err) {
@@ -979,9 +1058,15 @@ export class LaborService {
     ]);
 
     if (assignmentCount > 0 || subcontractCount > 0) {
-      await this.prisma.worker.update({
-        where: { id },
-        data: { isActive: false },
+      await this.prisma.$transaction(async (tx) => {
+        await tx.projectLaborAssignment.updateMany({
+          where: { workerId: id, isActive: true },
+          data: { isActive: false },
+        });
+        await tx.worker.update({
+          where: { id },
+          data: { isActive: false },
+        });
       });
       return { deleted: true, id, deactivated: true };
     }
@@ -1131,12 +1216,15 @@ export class LaborService {
       throw new BadRequestException("Assignment data is required");
     }
 
-    const workerId = this.assertPositiveInt(Number(data.workerId), "workerId");
+    const workerId = this.assertPositiveInt(data.workerId, "workerId");
     const worker = await this.prisma.worker.findUnique({
       where: { id: workerId },
     });
     if (!worker) {
       throw new NotFoundException("Worker not found");
+    }
+    if (worker.isActive === false) {
+      throw new BadRequestException("Cannot assign an inactive worker");
     }
 
     const payModel: LaborPayModel =
@@ -1167,6 +1255,29 @@ export class LaborService {
 
     const startDate = parseOptionalDate(data.startDate, "startDate") ?? null;
     const endDate = parseOptionalDate(data.endDate, "endDate") ?? null;
+    if (
+      startDate &&
+      endDate &&
+      toUtcDateOnly(endDate).getTime() < toUtcDateOnly(startDate).getTime()
+    ) {
+      throw new BadRequestException("endDate must be on or after startDate");
+    }
+    if (data.isActive !== undefined && typeof data.isActive !== "boolean") {
+      throw new BadRequestException("isActive must be a boolean");
+    }
+    const isActive = data.isActive ?? true;
+
+    if (isActive) {
+      const existingActive = await this.prisma.projectLaborAssignment.findMany({
+        where: { projectId, workerId, payModel, isActive: true },
+        select: { id: true },
+      });
+      if (existingActive.length > 0) {
+        throw new BadRequestException(
+          "Nhân sự này đã có phân công đang hoạt động với cùng hình thức tính lương trong dự án",
+        );
+      }
+    }
 
     const created = await this.prisma.projectLaborAssignment.create({
       data: {
@@ -1183,7 +1294,7 @@ export class LaborService {
         monthlyAllocationPct,
         startDate,
         endDate,
-        isActive: data.isActive ?? true,
+        isActive,
       },
       include: { worker: true },
     });
@@ -1253,7 +1364,43 @@ export class LaborService {
       patch.endDate = parseOptionalDate(data.endDate, "endDate");
     }
     if (data.isActive !== undefined) {
-      patch.isActive = Boolean(data.isActive);
+      if (typeof data.isActive !== "boolean") {
+        throw new BadRequestException("isActive must be a boolean");
+      }
+      patch.isActive = data.isActive;
+    }
+
+    const nextStart =
+      patch.startDate !== undefined ? patch.startDate : existing.startDate;
+    const nextEnd =
+      patch.endDate !== undefined ? patch.endDate : existing.endDate;
+    if (
+      nextStart &&
+      nextEnd &&
+      toUtcDateOnly(new Date(nextEnd)).getTime() <
+        toUtcDateOnly(new Date(nextStart)).getTime()
+    ) {
+      throw new BadRequestException("endDate must be on or after startDate");
+    }
+
+    const nextIsActive =
+      patch.isActive !== undefined ? patch.isActive : existing.isActive;
+    const nextPayModel = patch.payModel ?? existing.payModel;
+    if (nextIsActive) {
+      const duplicates = await this.prisma.projectLaborAssignment.findMany({
+        where: {
+          projectId: existing.projectId,
+          workerId: existing.workerId,
+          payModel: nextPayModel,
+          isActive: true,
+        },
+        select: { id: true },
+      });
+      if (duplicates.some((d) => d.id !== assignmentId)) {
+        throw new BadRequestException(
+          "Nhân sự này đã có phân công đang hoạt động với cùng hình thức tính lương trong dự án",
+        );
+      }
     }
 
     const updated = await this.prisma.projectLaborAssignment.update({
@@ -1366,7 +1513,7 @@ export class LaborService {
         }
 
         const assignmentId = this.assertPositiveInt(
-          Number(rec.assignmentId),
+          rec.assignmentId,
           `records[${i}].assignmentId`,
         );
         const assignment = await tx.projectLaborAssignment.findUnique({
@@ -1387,6 +1534,25 @@ export class LaborService {
           throw new BadRequestException(`records[${i}].workDate is required`);
         }
         const workDate = toUtcDateOnly(parsedDate);
+
+        if (
+          assignment.startDate &&
+          workDate.getTime() <
+            toUtcDateOnly(new Date(assignment.startDate)).getTime()
+        ) {
+          throw new BadRequestException(
+            `Ngày chấm công nằm trước ngày bắt đầu phân công của nhân sự #${assignmentId}`,
+          );
+        }
+        if (
+          assignment.endDate &&
+          workDate.getTime() >
+            toUtcDateOnly(new Date(assignment.endDate)).getTime()
+        ) {
+          throw new BadRequestException(
+            `Ngày chấm công vượt quá ngày kết thúc phân công của nhân sự #${assignmentId}`,
+          );
+        }
 
         const status: AttendanceStatus = rec.status ?? "PRESENT";
         if (!ATTENDANCE_STATUSES.includes(status)) {
@@ -1580,7 +1746,7 @@ export class LaborService {
     const assignmentIds =
       Array.isArray(data.assignmentIds) && data.assignmentIds.length > 0
         ? data.assignmentIds.map((id, idx) =>
-            this.assertPositiveInt(Number(id), `assignmentIds[${idx}]`),
+            this.assertPositiveInt(id, `assignmentIds[${idx}]`),
           )
         : undefined;
 
@@ -1607,14 +1773,24 @@ export class LaborService {
             projectId,
             settlementId: null,
             workDate: { gte: periodStart, lte: periodEnd },
+            assignment: { payModel: "DAILY_WAGE" },
           };
           if (assignmentIds) {
             whereAtt.assignmentId = { in: assignmentIds };
           }
-          const attendances = await tx.dailyAttendance.findMany({
+          const rawAttendances = await tx.dailyAttendance.findMany({
             where: whereAtt,
-            select: { id: true, workUnits: true, computedCost: true },
+            select: {
+              id: true,
+              workUnits: true,
+              computedCost: true,
+              assignment: { select: { payModel: true } },
+            },
           });
+          const attendances = rawAttendances.filter(
+            (a: any) =>
+              !a.assignment || a.assignment.payModel === "DAILY_WAGE",
+          );
           if (attendances.length === 0) {
             throw new BadRequestException(
               "Không có ngày công chưa chốt nào trong kỳ đã chọn",
@@ -1653,41 +1829,101 @@ export class LaborService {
             },
           });
 
-          await tx.dailyAttendance.updateMany({
-            where: { id: { in: attendances.map((a) => a.id) } },
+          const ids = attendances.map((a) => a.id);
+          const locked = await tx.dailyAttendance.updateMany({
+            where: { id: { in: ids }, settlementId: null },
             data: { settlementId: settlement.id },
           });
+          if (locked.count !== ids.length) {
+            throw new BadRequestException(
+              "Một số ngày công đã được chốt bởi bảng lương khác, vui lòng thử lại",
+            );
+          }
 
           return settlement;
         }
 
-        // MONTHLY_ALLOCATED
+        // MONTHLY_ALLOCATED: reject overlapping non-cancelled payroll periods on the same project
+        const existingMonthlySettlements = await tx.laborSettlement.findMany({
+          where: {
+            projectId,
+            settlementType: "MONTHLY_ALLOCATED",
+            status: { not: "CANCELLED" },
+            periodStart: { lte: periodEnd },
+            periodEnd: { gte: periodStart },
+          },
+          select: {
+            id: true,
+            settlementType: true,
+            status: true,
+            periodStart: true,
+            periodEnd: true,
+          },
+        });
+        const hasOverlap = existingMonthlySettlements.some((s: any) => {
+          if (s.settlementType !== "MONTHLY_ALLOCATED") return false;
+          if (s.status === "CANCELLED") return false;
+          const sStart = toUtcDateOnly(new Date(s.periodStart)).getTime();
+          const sEnd = toUtcDateOnly(new Date(s.periodEnd)).getTime();
+          return sStart <= periodEnd.getTime() && sEnd >= periodStart.getTime();
+        });
+        if (hasOverlap) {
+          throw new BadRequestException(
+            "Đã tồn tại bảng phân bổ lương tháng trùng kỳ trên dự án này",
+          );
+        }
+
         const whereAssign: any = {
           projectId,
           isActive: true,
           payModel: "MONTHLY_ALLOCATED",
+          worker: { isActive: true },
         };
         if (assignmentIds) {
           whereAssign.id = { in: assignmentIds };
         }
-        const assignments = await tx.projectLaborAssignment.findMany({
+        const rawAssignments = await tx.projectLaborAssignment.findMany({
           where: whereAssign,
           include: { worker: true },
         });
-        if (assignments.length === 0) {
+        const eligibleAssignments = rawAssignments.filter((a: any) => {
+          if (a.worker?.isActive === false) return false;
+          const aStart = a.startDate
+            ? toUtcDateOnly(new Date(a.startDate)).getTime()
+            : null;
+          const aEnd = a.endDate
+            ? toUtcDateOnly(new Date(a.endDate)).getTime()
+            : null;
+          if (aStart !== null && aStart > periodEnd.getTime()) return false;
+          if (aEnd !== null && aEnd < periodStart.getTime()) return false;
+          return true;
+        });
+        if (eligibleAssignments.length === 0) {
           throw new BadRequestException(
-            "Không có nhân sự hưởng lương tháng đang hoạt động trong dự án",
+            "Không có nhân sự hưởng lương tháng đủ điều kiện trong kỳ đã chọn",
           );
         }
 
-        const periodFraction = computeMonthlyPeriodFraction(
-          periodStart,
-          periodEnd,
-        );
         const totalAmount = round2(
-          assignments.reduce((sum, a) => {
+          eligibleAssignments.reduce((sum, a) => {
             const salary = Number(a.worker?.monthlySalary ?? 0);
             const pct = Number(a.monthlyAllocationPct ?? 100);
+            const effStartMs = a.startDate
+              ? Math.max(
+                  periodStart.getTime(),
+                  toUtcDateOnly(new Date(a.startDate)).getTime(),
+                )
+              : periodStart.getTime();
+            const effEndMs = a.endDate
+              ? Math.min(
+                  periodEnd.getTime(),
+                  toUtcDateOnly(new Date(a.endDate)).getTime(),
+                )
+              : periodEnd.getTime();
+            const periodFraction = computeMonthlyPeriodFraction(
+              new Date(effStartMs),
+              new Date(effEndMs),
+            );
             return sum + salary * (pct / 100) * periodFraction;
           }, 0),
         );
@@ -1700,7 +1936,7 @@ export class LaborService {
             settlementType,
             periodStart,
             periodEnd,
-            totalWorkUnits: assignments.length,
+            totalWorkUnits: eligibleAssignments.length,
             totalAmount,
             status: "DRAFT",
             note,
@@ -1739,22 +1975,47 @@ export class LaborService {
     }
     await this.authz.assertProjectAccess(actor, existing.projectId, "manage");
 
+    const costConfig = await this.getProjectCostConfig(existing.projectId);
+    const totalAmount = round2(Number(existing.totalAmount ?? 0));
     if (
-      existing.status === "CANCELLED" &&
-      (status === "APPROVED" || status === "PAID")
+      (status === "APPROVED" || status === "PAID") &&
+      costConfig.approvalRequiredAbove != null &&
+      totalAmount >= costConfig.approvalRequiredAbove &&
+      actor.role !== "ADMIN"
     ) {
-      throw new BadRequestException(
-        "Cannot transition a CANCELLED settlement back to APPROVED or PAID",
+      throw new ForbiddenException(
+        "Bảng chốt công vượt ngưỡng phê duyệt — yêu cầu quyền Giám đốc (ADMIN) để duyệt hoặc thanh toán",
       );
     }
 
-    const costConfig = await this.getProjectCostConfig(existing.projectId);
+    const allowedFrom = getAllowedSettlementFromStatuses(status);
+    if (!allowedFrom.includes(existing.status as SettlementStatus)) {
+      throw new BadRequestException(
+        `Không thể chuyển trạng thái bảng chốt công từ ${existing.status} sang ${status}`,
+      );
+    }
+
     const sourceType =
       existing.settlementType === "MONTHLY_ALLOCATED"
         ? "SALARY_ALLOCATION"
         : "LABOR_TIMESHEET";
 
     const updated = await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.laborSettlement.updateMany({
+        where: { id: existing.id, status: { in: allowedFrom } },
+        data: {
+          status,
+          ...(status === "APPROVED" || status === "PAID"
+            ? { approvedBy: existing.approvedBy ?? actor.userId }
+            : {}),
+        },
+      });
+      if (claimed.count !== 1) {
+        throw new BadRequestException(
+          `Không thể chuyển trạng thái bảng chốt công sang ${status}`,
+        );
+      }
+
       if (status === "CANCELLED") {
         await tx.projectExpense.deleteMany({
           where: {
@@ -1767,9 +2028,8 @@ export class LaborService {
           where: { settlementId: existing.id },
           data: { settlementId: null },
         });
-        return tx.laborSettlement.update({
+        return tx.laborSettlement.findUnique({
           where: { id: existing.id },
-          data: { status: "CANCELLED" },
           include: {
             allocation: { select: { name: true, categoryCode: true } },
           },
@@ -1780,7 +2040,6 @@ export class LaborService {
         (existing.settlementType === "MONTHLY_ALLOCATED"
           ? "Phân bổ lương "
           : "Chốt bảng công ") + existing.code;
-      const totalAmount = round2(Number(existing.totalAmount ?? 0));
 
       await tx.projectExpense.upsert({
         where: {
@@ -1814,12 +2073,8 @@ export class LaborService {
         },
       });
 
-      return tx.laborSettlement.update({
+      return tx.laborSettlement.findUnique({
         where: { id: existing.id },
-        data: {
-          status,
-          approvedBy: existing.approvedBy ?? actor.userId,
-        },
         include: {
           allocation: { select: { name: true, categoryCode: true } },
         },
@@ -1896,11 +2151,7 @@ export class LaborService {
 
     let contractQty: number | null = null;
     if (data.contractQty !== undefined && data.contractQty !== null) {
-      const q = Number(data.contractQty);
-      if (!Number.isFinite(q) || q < 0) {
-        throw new BadRequestException("contractQty must be non-negative");
-      }
-      contractQty = round4(q);
+      contractQty = this.parseNonNegativeQty(data.contractQty, "contractQty");
     }
 
     let unitPrice: number | null = null;
@@ -1909,19 +2160,36 @@ export class LaborService {
     }
 
     let contractValue: number;
-    if (pricingType === "UNIT_RATE" && contractQty != null && unitPrice != null) {
+    if (pricingType === "UNIT_RATE") {
+      if (
+        contractQty == null ||
+        contractQty <= 0 ||
+        unitPrice == null ||
+        unitPrice <= 0
+      ) {
+        throw new BadRequestException(
+          "UNIT_RATE subcontract requires contractQty > 0 and unitPrice > 0",
+        );
+      }
       contractValue = round2(contractQty * unitPrice);
+      if (contractValue > MAX_DECIMAL_18_2) {
+        throw new BadRequestException(
+          `contractValue must be at most ${MAX_DECIMAL_18_2}`,
+        );
+      }
     } else {
-      const val = Number(data.contractValue);
-      if (!Number.isFinite(val) || val <= 0) {
-        throw new BadRequestException("contractValue must be greater than 0");
+      const val = parseStrictNumber(data.contractValue, "contractValue");
+      if (val <= 0 || val > MAX_DECIMAL_18_2) {
+        throw new BadRequestException(
+          `contractValue must be greater than 0 and at most ${MAX_DECIMAL_18_2}`,
+        );
       }
       contractValue = round2(val);
     }
 
     let workerId: number | null = null;
     if (data.workerId !== undefined && data.workerId !== null) {
-      workerId = this.assertPositiveInt(Number(data.workerId), "workerId");
+      workerId = this.assertPositiveInt(data.workerId, "workerId");
       const worker = await this.prisma.worker.findUnique({
         where: { id: workerId },
         select: { id: true },
@@ -1932,9 +2200,16 @@ export class LaborService {
     }
 
     const code =
-      data.code !== undefined && data.code.trim()
+      data.code !== undefined &&
+      data.code !== null &&
+      typeof data.code === "string" &&
+      data.code.trim()
         ? this.parseRequiredString(data.code, "code", 64)
-        : this.generateCode(`SUB-${projectId}`);
+        : data.code !== undefined &&
+            data.code !== null &&
+            typeof data.code !== "string"
+          ? this.parseRequiredString(data.code, "code", 64)
+          : this.generateCode(`SUB-${projectId}`);
 
     const costConfig = await this.getProjectCostConfig(projectId);
 
@@ -1950,8 +2225,11 @@ export class LaborService {
           data.milestoneId,
           tx,
         );
-        const contractFileId = await this.assertFileExists(
+        const contractFileId = await this.assertProjectFile(
+          actor,
+          projectId,
           data.contractFileId,
+          "contractFileId",
           tx,
         );
 
@@ -2033,7 +2311,7 @@ export class LaborService {
       if (data.workerId === null) {
         patch.workerId = null;
       } else {
-        const wid = this.assertPositiveInt(Number(data.workerId), "workerId");
+        const wid = this.assertPositiveInt(data.workerId, "workerId");
         const w = await this.prisma.worker.findUnique({
           where: { id: wid },
           select: { id: true },
@@ -2056,7 +2334,12 @@ export class LaborService {
       );
     }
     if (data.contractFileId !== undefined) {
-      patch.contractFileId = await this.assertFileExists(data.contractFileId);
+      patch.contractFileId = await this.assertProjectFile(
+        actor,
+        existing.projectId,
+        data.contractFileId,
+        "contractFileId",
+      );
     }
     if (data.pricingType !== undefined) {
       if (!SUBCONTRACT_PRICING_TYPES.includes(data.pricingType)) {
@@ -2068,15 +2351,10 @@ export class LaborService {
       patch.unit = this.parseOptionalString(data.unit, "unit", 50);
     }
     if (data.contractQty !== undefined) {
-      if (data.contractQty === null) {
-        patch.contractQty = null;
-      } else {
-        const q = Number(data.contractQty);
-        if (!Number.isFinite(q) || q < 0) {
-          throw new BadRequestException("contractQty must be non-negative");
-        }
-        patch.contractQty = round4(q);
-      }
+      patch.contractQty =
+        data.contractQty === null
+          ? null
+          : this.parseNonNegativeQty(data.contractQty, "contractQty");
     }
     if (data.unitPrice !== undefined) {
       patch.unitPrice =
@@ -2116,16 +2394,30 @@ export class LaborService {
           ? Number(existing.unitPrice)
           : null;
 
-    if (
-      nextPricingType === "UNIT_RATE" &&
-      nextQty != null &&
-      nextUnitPrice != null
-    ) {
-      patch.contractValue = round2(nextQty * nextUnitPrice);
+    if (nextPricingType === "UNIT_RATE") {
+      if (
+        nextQty == null ||
+        nextQty <= 0 ||
+        nextUnitPrice == null ||
+        nextUnitPrice <= 0
+      ) {
+        throw new BadRequestException(
+          "UNIT_RATE subcontract requires contractQty > 0 and unitPrice > 0",
+        );
+      }
+      const nextVal = round2(nextQty * nextUnitPrice);
+      if (nextVal > MAX_DECIMAL_18_2) {
+        throw new BadRequestException(
+          `contractValue must be at most ${MAX_DECIMAL_18_2}`,
+        );
+      }
+      patch.contractValue = nextVal;
     } else if (data.contractValue !== undefined) {
-      const val = Number(data.contractValue);
-      if (!Number.isFinite(val) || val <= 0) {
-        throw new BadRequestException("contractValue must be greater than 0");
+      const val = parseStrictNumber(data.contractValue, "contractValue");
+      if (val <= 0 || val > MAX_DECIMAL_18_2) {
+        throw new BadRequestException(
+          `contractValue must be greater than 0 and at most ${MAX_DECIMAL_18_2}`,
+        );
       }
       patch.contractValue = round2(val);
     }
@@ -2196,11 +2488,20 @@ export class LaborService {
 
     const subcontract = await this.prisma.subcontract.findUnique({
       where: { id: subcontractId },
+      include: {
+        acceptances: { select: { id: true, status: true, grossAmount: true } },
+      },
     });
     if (!subcontract) {
       throw new NotFoundException("Subcontract not found");
     }
     await this.authz.assertProjectAccess(actor, subcontract.projectId, "write");
+
+    if (subcontract.status !== "ACTIVE") {
+      throw new BadRequestException(
+        "Chỉ có thể tạo đợt nghiệm thu cho hợp đồng khoán đang hoạt động (ACTIVE)",
+      );
+    }
 
     const rawDate = parseOptionalDate(data.acceptanceDate, "acceptanceDate");
     if (!rawDate) {
@@ -2212,11 +2513,17 @@ export class LaborService {
       subcontract.projectId,
       data.milestoneId,
     );
-    const acceptanceFileId = await this.assertFileExists(data.acceptanceFileId);
+    const acceptanceFileId = await this.assertProjectFile(
+      actor,
+      subcontract.projectId,
+      data.acceptanceFileId,
+      "acceptanceFileId",
+    );
 
+    const contractValue = round2(Number(subcontract.contractValue ?? 0));
     const calc = computeSubcontractAcceptanceAmounts({
       pricingType: subcontract.pricingType as SubcontractPricingType,
-      contractValue: round2(Number(subcontract.contractValue ?? 0)),
+      contractValue,
       unitPrice:
         subcontract.unitPrice != null ? Number(subcontract.unitPrice) : null,
       retentionPct: round2(Number(subcontract.retentionPct ?? 0)),
@@ -2224,6 +2531,21 @@ export class LaborService {
       acceptedPct: data.acceptedPct,
       grossAmount: data.grossAmount,
     });
+
+    const existingApprovedOrPaidGross = round2(
+      (subcontract.acceptances ?? []).reduce(
+        (sum, acc) =>
+          acc.status === "APPROVED" || acc.status === "PAID"
+            ? sum + Number(acc.grossAmount ?? 0)
+            : sum,
+        0,
+      ),
+    );
+    if (existingApprovedOrPaidGross + calc.grossAmount > contractValue + 0.01) {
+      throw new BadRequestException(
+        `Tổng giá trị nghiệm thu vượt quá giá trị hợp đồng khoán (${contractValue})`,
+      );
+    }
 
     const costConfig = await this.getProjectCostConfig(subcontract.projectId);
 
@@ -2265,7 +2587,15 @@ export class LaborService {
 
     const existing = await this.prisma.subcontractAcceptance.findUnique({
       where: { id: acceptanceId },
-      include: { subcontract: true },
+      include: {
+        subcontract: {
+          include: {
+            acceptances: {
+              select: { id: true, status: true, grossAmount: true },
+            },
+          },
+        },
+      },
     });
     if (!existing || !existing.subcontract) {
       throw new NotFoundException("Subcontract acceptance not found");
@@ -2278,18 +2608,62 @@ export class LaborService {
       "manage",
     );
 
+    const costConfig = await this.getProjectCostConfig(subcontract.projectId);
+    const netPayable = round2(Number(existing.netPayable ?? 0));
     if (
-      existing.status === "CANCELLED" &&
-      (status === "APPROVED" || status === "PAID")
+      (status === "APPROVED" || status === "PAID") &&
+      costConfig.approvalRequiredAbove != null &&
+      netPayable >= costConfig.approvalRequiredAbove &&
+      actor.role !== "ADMIN"
     ) {
-      throw new BadRequestException(
-        "Cannot transition a CANCELLED acceptance back to APPROVED or PAID",
+      throw new ForbiddenException(
+        "Đợt nghiệm thu vượt ngưỡng phê duyệt — yêu cầu quyền Giám đốc (ADMIN) để duyệt hoặc thanh toán",
       );
     }
 
-    const costConfig = await this.getProjectCostConfig(subcontract.projectId);
+    const allowedFrom = getAllowedSettlementFromStatuses(status);
+    if (!allowedFrom.includes(existing.status as SettlementStatus)) {
+      throw new BadRequestException(
+        `Không thể chuyển trạng thái nghiệm thu từ ${existing.status} sang ${status}`,
+      );
+    }
 
     const updated = await this.prisma.$transaction(async (tx) => {
+      if (status === "APPROVED") {
+        const contractValue = round2(Number(subcontract.contractValue ?? 0));
+        const otherApprovedOrPaidGross = round2(
+          (subcontract.acceptances ?? []).reduce(
+            (sum, acc) =>
+              acc.id !== existing.id &&
+              (acc.status === "APPROVED" || acc.status === "PAID")
+                ? sum + Number(acc.grossAmount ?? 0)
+                : sum,
+            0,
+          ),
+        );
+        const currentGross = round2(Number(existing.grossAmount ?? 0));
+        if (otherApprovedOrPaidGross + currentGross > contractValue + 0.01) {
+          throw new BadRequestException(
+            `Tổng giá trị nghiệm thu vượt quá giá trị hợp đồng khoán (${contractValue})`,
+          );
+        }
+      }
+
+      const claimed = await tx.subcontractAcceptance.updateMany({
+        where: { id: existing.id, status: { in: allowedFrom } },
+        data: {
+          status,
+          ...(status === "APPROVED" || status === "PAID"
+            ? { approvedBy: existing.approvedBy ?? actor.userId }
+            : {}),
+        },
+      });
+      if (claimed.count !== 1) {
+        throw new BadRequestException(
+          `Không thể chuyển trạng thái nghiệm thu sang ${status}`,
+        );
+      }
+
       if (status === "CANCELLED") {
         await tx.projectExpense.deleteMany({
           where: {
@@ -2298,16 +2672,14 @@ export class LaborService {
             isAutoGenerated: true,
           },
         });
-        return tx.subcontractAcceptance.update({
+        return tx.subcontractAcceptance.findUnique({
           where: { id: existing.id },
-          data: { status: "CANCELLED" },
           include: {
             milestone: { select: { code: true, title: true } },
           },
         });
       }
 
-      const netPayable = round2(Number(existing.netPayable ?? 0));
       const description = `Nghiệm thu khoán ${subcontract.code}`;
       const milestoneId = existing.milestoneId ?? subcontract.milestoneId ?? null;
 
@@ -2346,12 +2718,8 @@ export class LaborService {
         },
       });
 
-      return tx.subcontractAcceptance.update({
+      return tx.subcontractAcceptance.findUnique({
         where: { id: existing.id },
-        data: {
-          status,
-          approvedBy: existing.approvedBy ?? actor.userId,
-        },
         include: {
           milestone: { select: { code: true, title: true } },
         },

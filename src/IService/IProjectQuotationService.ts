@@ -90,7 +90,7 @@ export interface QuotationItemInput {
 }
 
 export interface QuotationSectionInput {
-  code: string;
+  code?: string;
   title: string;
   pricingMode?: QuotationPricingMode | null;
   milestoneId?: number | null;
@@ -122,7 +122,7 @@ export interface QuotationTemplateData {
 }
 
 export interface CreateQuotationTemplateData {
-  code: string;
+  code?: string;
   name: string;
   profileCode?: ProjectProfileCode;
   pricingMode?: QuotationPricingMode;

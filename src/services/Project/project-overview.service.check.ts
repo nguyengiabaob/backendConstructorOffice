@@ -221,6 +221,14 @@ async function checkServiceWorkflowsAndTaskSync() {
   const allocations: any[] = [];
   const expenses: any[] = [];
   const tasks: any[] = [];
+  const laborSettlements: any[] = [];
+  const subcontracts: any[] = [];
+  const files: any[] = [
+    { id: 101, projectId: 10, uploadedBy: 7 },
+    { id: 102, projectId: 99, uploadedBy: 7 }, // another project
+    { id: 103, projectId: null, uploadedBy: 7 }, // actor's own private file
+    { id: 104, projectId: null, uploadedBy: 99 }, // another user's private file
+  ];
   let nextMilestoneId = 1;
   let nextAllocationId = 1;
   let nextExpenseId = 1;
@@ -429,7 +437,17 @@ async function checkServiceWorkflowsAndTaskSync() {
       },
     },
     file: {
-      findUnique: async () => null,
+      findUnique: async ({ where }: any) =>
+        files.find((f) => f.id === where.id) ?? null,
+    },
+    laborSettlement: {
+      count: async ({ where }: any) =>
+        laborSettlements.filter((s) => s.allocationId === where.allocationId)
+          .length,
+    },
+    subcontract: {
+      count: async ({ where }: any) =>
+        subcontracts.filter((s) => s.allocationId === where.allocationId).length,
     },
     $transaction: async (cb: any) => cb(prisma),
   };
@@ -524,6 +542,109 @@ async function checkServiceWorkflowsAndTaskSync() {
   assert.equal(exp.milestoneCode, "01");
   await assert.rejects(
     overviewService.deleteBudgetAllocation(defaultAllocs[0].id, 7),
+    BadRequestException,
+  );
+
+  // P1-2: deleteBudgetAllocation MUST reject when referenced by LaborSettlement or Subcontract
+  laborSettlements.push({ id: 1, allocationId: defaultAllocs[1].id });
+  await assert.rejects(
+    overviewService.deleteBudgetAllocation(defaultAllocs[1].id, 7),
+    BadRequestException,
+  );
+  subcontracts.push({ id: 1, allocationId: defaultAllocs[2].id });
+  await assert.rejects(
+    overviewService.deleteBudgetAllocation(defaultAllocs[2].id, 7),
+    BadRequestException,
+  );
+
+  // P1-8: receiptFileId IDOR protection (cross-project & other user's private file rejected; own private & same-project allowed)
+  await assert.rejects(
+    overviewService.createExpense(
+      10,
+      {
+        allocationId: defaultAllocs[0].id,
+        amount: 100000,
+        spentDate: "2026-06-11",
+        receiptFileId: 102, // belongs to project 99
+      },
+      7,
+    ),
+    ForbiddenException,
+  );
+  await assert.rejects(
+    overviewService.createExpense(
+      10,
+      {
+        allocationId: defaultAllocs[0].id,
+        amount: 100000,
+        spentDate: "2026-06-11",
+        receiptFileId: 104, // private file uploaded by user 99
+      },
+      7,
+    ),
+    ForbiddenException,
+  );
+  const expSameProjFile = await overviewService.createExpense(
+    10,
+    {
+      allocationId: defaultAllocs[0].id,
+      amount: 100000,
+      status: "DRAFT",
+      spentDate: "2026-06-11",
+      receiptFileId: 101,
+    },
+    7,
+  );
+  assert.equal(expSameProjFile.receiptFileId, 101);
+  const expOwnPrivateFile = await overviewService.createExpense(
+    10,
+    {
+      allocationId: defaultAllocs[0].id,
+      amount: 100000,
+      status: "DRAFT",
+      spentDate: "2026-06-11",
+      receiptFileId: 103,
+    },
+    7,
+  );
+  assert.equal(expOwnPrivateFile.receiptFileId, 103);
+
+  // P1-3: strict numeric/string guards on allocations & expenses
+  await assert.rejects(
+    overviewService.createExpense(
+      10,
+      {
+        allocationId: defaultAllocs[0].id,
+        amount: true as any,
+        spentDate: "2026-06-11",
+      },
+      7,
+    ),
+    BadRequestException,
+  );
+  await assert.rejects(
+    overviewService.createExpense(
+      10,
+      {
+        allocationId: defaultAllocs[0].id,
+        amount: 100000,
+        spentDate: "2026-06-11",
+        vendor: "   ",
+      },
+      7,
+    ),
+    BadRequestException,
+  );
+  await assert.rejects(
+    overviewService.createBudgetAllocation(
+      10,
+      {
+        categoryCode: "EXTRA",
+        name: "Overflow",
+        allocatedAmount: 1e16,
+      },
+      7,
+    ),
     BadRequestException,
   );
 

@@ -286,6 +286,7 @@ export interface PortfolioProjectRow {
 
 export interface PortfolioAlert {
   projectId: number;
+  projectCode: string;
   projectName: string;
   severity: "danger" | "warning";
   category: "BUDGET" | "EVM" | "MATERIAL" | "SCHEDULE";

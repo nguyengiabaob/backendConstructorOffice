@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -452,6 +453,64 @@ export class ResourceAuthzService {
   assertAdmin(actor: AuthzActor): void {
     if (actor.role !== "ADMIN") {
       throw new ForbiddenException("Admin role required");
+    }
+  }
+
+  async hasAnyManagedProject(
+    actor: AuthzActor,
+    db: any = this.prisma,
+  ): Promise<boolean> {
+    if (actor.role === "ADMIN") return true;
+    if (!db.project?.findMany) return false;
+    const projects = await db.project.findMany({
+      where: { isDelete: false },
+      select: { id: true, createdBy: true, managerIds: true },
+    });
+    return projects.some(
+      (p: any) =>
+        p.createdBy === actor.userId ||
+        this.parseMemberIds(p.managerIds).includes(actor.userId),
+    );
+  }
+
+  async assertManagerOrAdmin(
+    actor: AuthzActor,
+    db: any = this.prisma,
+  ): Promise<void> {
+    const allowed = await this.hasAnyManagedProject(actor, db);
+    if (!allowed) {
+      throw new ForbiddenException(
+        "Admin or project manager role required for this action",
+      );
+    }
+  }
+
+  async assertProjectFileAccess(
+    actor: AuthzActor,
+    projectId: number,
+    fileId: number,
+    db: any = this.prisma,
+    label = "File",
+  ): Promise<void> {
+    const file = await db.file.findUnique({
+      where: { id: fileId },
+      select: { id: true, projectId: true, uploadedBy: true },
+    });
+    if (!file) {
+      throw new BadRequestException(`${label} not found`);
+    }
+    if (file.projectId != null) {
+      if (file.projectId !== projectId) {
+        throw new ForbiddenException(
+          `${label} does not belong to this project`,
+        );
+      }
+      return;
+    }
+    if (actor.role !== "ADMIN" && file.uploadedBy !== actor.userId) {
+      throw new ForbiddenException(
+        `You do not have permission to attach this private ${label.toLowerCase()}`,
+      );
     }
   }
 }

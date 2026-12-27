@@ -137,7 +137,8 @@ function checkEvmAndHealthMath() {
   assert.equal(healthyPnl.earnedValue, 500000000);
   assert.equal(healthyPnl.cpi, 1.11);
   assert.equal(healthyPnl.costVariance, 50000000);
-  assert.equal(healthyPnl.eac, Math.round((1000000000 / 1.11) * 100) / 100);
+  // P1-17: EAC uses unrounded rawCpi = 500M / 450M => 1B / (500/450) = 900,000,000
+  assert.equal(healthyPnl.eac, 900000000);
   assert.equal(healthyPnl.targetMargin, 200000000);
   assert.equal(healthyPnl.targetMarginPct, 16.7);
   assert.equal(healthyPnl.currentMargin, 750000000);
@@ -215,6 +216,85 @@ function checkEvmAndHealthMath() {
   assert.ok(riskPnl.alerts.some((a) => a.code === "OVER_BUDGET_CATEGORIES"));
   assert.ok(riskPnl.alerts.some((a) => a.code === "OVERDUE_MILESTONES"));
   assert.ok(riskPnl.alerts.some((a) => a.code === "OVER_PLAN_MATERIALS"));
+
+  // 5. P1-18: progress=0 with budgetBaseline > 0 and actualCost > 0 -> cpi=0, eac=BAC+AC (additive), AT_RISK
+  const zeroProgExpenses = [
+    {
+      allocationId: 1,
+      amount: 200000000,
+      status: "PAID" as const,
+      sourceType: "MATERIAL_PURCHASE",
+      spentDate: new Date("2026-07-10T00:00:00.000Z"),
+    },
+  ];
+  const zeroProgPnl = computeProjectPnlMetrics({
+    project: {
+      id: 13,
+      name: "Zero Progress Site",
+      projectCode: "ZP",
+      progress: 0,
+      contractValue: 1100000000,
+      budget: 1000000000,
+    },
+    milestones: [],
+    budgetSummary: computeBudgetSummary(1000000000, healthyAllocs, zeroProgExpenses),
+    expenses: zeroProgExpenses,
+    subcontracts: [],
+  });
+  assert.equal(zeroProgPnl.cpi, 0);
+  assert.equal(zeroProgPnl.eac, 1200000000);
+  assert.equal(zeroProgPnl.healthStatus, "AT_RISK");
+  assert.ok(zeroProgPnl.alerts.some((a) => a.code === "CPI_CRITICAL"));
+
+  // 6. P1-17: Very low rawCpi (progress=1%, budget=1B -> EV=10M, actual=5B -> rawCpi=0.002, cpi=0) still computes EAC from rawCpi
+  const lowCpiExpenses = [
+    {
+      allocationId: 1,
+      amount: 5000000000,
+      status: "PAID" as const,
+      sourceType: "MANUAL",
+      spentDate: new Date("2026-07-10T00:00:00.000Z"),
+    },
+  ];
+  const lowCpiPnl = computeProjectPnlMetrics({
+    project: {
+      id: 14,
+      name: "Low CPI Site",
+      projectCode: "LC",
+      progress: 1,
+      contractValue: 2000000000,
+      budget: 1000000000,
+    },
+    milestones: [],
+    budgetSummary: computeBudgetSummary(1000000000, healthyAllocs, lowCpiExpenses),
+    expenses: lowCpiExpenses,
+    subcontracts: [],
+  });
+  assert.equal(lowCpiPnl.cpi, 0);
+  assert.equal(lowCpiPnl.eac, 500000000000);
+  assert.equal(lowCpiPnl.healthStatus, "AT_RISK");
+
+  // 7. P1-18: budgetBaseline === 0 with actualCost > 0 -> cpi=null, eac=actualCost, NO false CPI_CRITICAL alert
+  const zeroBudgetPnl = computeProjectPnlMetrics({
+    project: {
+      id: 15,
+      name: "Unbudgeted Site",
+      projectCode: "UB",
+      progress: 0,
+      contractValue: null,
+      budget: 0,
+    },
+    milestones: [],
+    budgetSummary: computeBudgetSummary(0, [], zeroProgExpenses),
+    expenses: zeroProgExpenses,
+    subcontracts: [],
+  });
+  assert.equal(zeroBudgetPnl.cpi, null);
+  assert.equal(zeroBudgetPnl.eac, 200000000);
+  assert.equal(
+    zeroBudgetPnl.alerts.some((a) => a.code === "CPI_CRITICAL"),
+    false,
+  );
 }
 
 async function checkPortfolioRbacAndOverviewExtensions() {
@@ -355,13 +435,19 @@ async function checkPortfolioRbacAndOverviewExtensions() {
             projectId: 10,
             workerId: 101,
             isActive: true,
-            worker: { workerType: "DAILY_WORKER" },
+            worker: { workerType: "DAILY_WORKER", isActive: true },
+          },
+          {
+            projectId: 10,
+            workerId: 103,
+            isActive: true,
+            worker: { workerType: "DAILY_WORKER", isActive: false }, // inactive worker must be excluded!
           },
           {
             projectId: 20,
             workerId: 102,
             isActive: true,
-            worker: { workerType: "INTERNAL_STAFF" },
+            worker: { workerType: "INTERNAL_STAFF", isActive: true },
           },
         ];
         return all.filter((a) =>
@@ -448,7 +534,22 @@ async function checkPortfolioRbacAndOverviewExtensions() {
   assert.equal(adminPortfolio.kpis.atRiskProjectsCount, 1);
   assert.equal(adminPortfolio.costBySource.labor, 400000000);
   assert.equal(adminPortfolio.costBySource.material, 600000000);
-  assert.ok(adminPortfolio.alerts.some((a) => a.projectId === 20 && a.category === "BUDGET"));
+  assert.ok(
+    adminPortfolio.alerts.some(
+      (a) =>
+        a.projectId === 20 &&
+        a.projectCode === "P20" &&
+        a.category === "BUDGET",
+    ),
+  );
+  // P1-19: Every PortfolioAlert must include projectCode
+  assert.ok(adminPortfolio.alerts.length > 0);
+  for (const alert of adminPortfolio.alerts) {
+    assert.ok(
+      typeof alert.projectCode === "string" && alert.projectCode.length > 0,
+      `Expected non-empty projectCode on alert: ${JSON.stringify(alert)}`,
+    );
+  }
 }
 
 function checkControllerRoutes() {

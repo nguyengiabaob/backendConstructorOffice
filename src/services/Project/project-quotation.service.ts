@@ -40,7 +40,15 @@ import type {
 } from "../../IService/IProjectQuotationService";
 import { FILE_SERVICE } from "../../TokenServices/Project.Token";
 import { ResourceAuthzService } from "../Auth/resource-authz.service";
-import { parseOptionalDate } from "./project-overview.service";
+import {
+  generateDateStampedCode,
+  MAX_DECIMAL_14_4,
+  MAX_DECIMAL_18_2,
+  parseOptionalDate,
+  parseStrictNumber,
+  parseStrictOptionalString,
+  parseStrictPositiveInt,
+} from "./project-overview.service";
 import {
   BUILT_IN_QUOTATION_TEMPLATES,
   findBuiltInTemplate,
@@ -136,7 +144,7 @@ export function computeQuotationTotals(input: {
   profitPct: number;
   vatPct: number;
   sections: ReadonlyArray<{
-    code: string;
+    code?: string;
     title: string;
     pricingMode?: QuotationPricingMode | null;
     milestoneId?: number | null;
@@ -227,8 +235,11 @@ export function computeQuotationTotals(input: {
       );
 
       const sectionTotal = round2(sectionTotalAcc);
+      const sectionCode =
+        (section.code ?? "").trim() ||
+        String(sectionIndex + 1).padStart(2, "0");
       return {
-        code: section.code.trim(),
+        code: sectionCode,
         title: section.title.trim(),
         pricingMode: section.pricingMode ?? null,
         milestoneId: section.milestoneId ?? null,
@@ -394,27 +405,36 @@ export async function buildQuotationWorkbookBuffer(params: {
     views: [{ state: "frozen", ySplit: 9 }],
   });
 
+  const effectiveModes = quotation.sections.map(
+    (s) => s.pricingMode ?? quotation.pricingMode,
+  );
   const hasDetailed =
-    quotation.pricingMode === "DETAILED_BREAKDOWN" ||
-    quotation.sections.some((s) => s.pricingMode === "DETAILED_BREAKDOWN");
+    effectiveModes.length > 0
+      ? effectiveModes.includes("DETAILED_BREAKDOWN")
+      : quotation.pricingMode === "DETAILED_BREAKDOWN";
   const hasArea =
-    quotation.pricingMode === "AREA_PACKAGE" ||
-    quotation.sections.some((s) => s.pricingMode === "AREA_PACKAGE");
+    effectiveModes.length > 0
+      ? effectiveModes.includes("AREA_PACKAGE")
+      : quotation.pricingMode === "AREA_PACKAGE";
 
-  const tableLayout: "DETAILED" | "AREA" | "UNIT" = hasDetailed
-    ? "DETAILED"
-    : hasArea
-      ? "AREA"
-      : "UNIT";
+  const tableLayout: "DETAILED_AREA" | "DETAILED" | "AREA" | "UNIT" =
+    hasDetailed && hasArea
+      ? "DETAILED_AREA"
+      : hasDetailed
+        ? "DETAILED"
+        : hasArea
+          ? "AREA"
+          : "UNIT";
 
   const headers =
-    tableLayout === "DETAILED"
+    tableLayout === "DETAILED_AREA"
       ? [
           "STT",
           "Mã hiệu",
           "Nội dung công việc",
           "ĐVT",
           "Khối lượng",
+          "Hệ số",
           "ĐG Vật tư",
           "ĐG Nhân công",
           "ĐG Máy TC",
@@ -423,34 +443,55 @@ export async function buildQuotationWorkbookBuffer(params: {
           "Nhóm NS",
           "Ghi chú",
         ]
-      : tableLayout === "AREA"
+      : tableLayout === "DETAILED"
         ? [
-            "STT",
-            "Mã hiệu",
-            "Hạng mục / Khu vực",
-            "ĐVT",
-            "Diện tích / KL",
-            "Hệ số",
-            "Đơn giá",
-            "Thành tiền",
-            "Nhóm NS",
-            "Ghi chú",
-          ]
-        : [
             "STT",
             "Mã hiệu",
             "Nội dung công việc",
             "ĐVT",
             "Khối lượng",
-            "Đơn giá",
+            "ĐG Vật tư",
+            "ĐG Nhân công",
+            "ĐG Máy TC",
+            "Đơn giá tổng",
             "Thành tiền",
             "Nhóm NS",
             "Ghi chú",
-          ];
+          ]
+        : tableLayout === "AREA"
+          ? [
+              "STT",
+              "Mã hiệu",
+              "Hạng mục / Khu vực",
+              "ĐVT",
+              "Diện tích / KL",
+              "Hệ số",
+              "Đơn giá",
+              "Thành tiền",
+              "Nhóm NS",
+              "Ghi chú",
+            ]
+          : [
+              "STT",
+              "Mã hiệu",
+              "Nội dung công việc",
+              "ĐVT",
+              "Khối lượng",
+              "Đơn giá",
+              "Thành tiền",
+              "Nhóm NS",
+              "Ghi chú",
+            ];
 
   const colCount = headers.length;
   const amountColIndex =
-    tableLayout === "DETAILED" ? 10 : tableLayout === "AREA" ? 8 : 7;
+    tableLayout === "DETAILED_AREA"
+      ? 11
+      : tableLayout === "DETAILED"
+        ? 10
+        : tableLayout === "AREA"
+          ? 8
+          : 7;
 
   // Title banner
   sheet.mergeCells(1, 1, 1, colCount);
@@ -573,8 +614,32 @@ export async function buildQuotationWorkbookBuffer(params: {
       const categoryLabel = getBudgetCategoryName(
         item.budgetCategoryCode || section.budgetCategoryCode || "GENERAL",
       );
+      const effectiveMode = section.pricingMode ?? quotation.pricingMode;
+      const displayedAreaFactor =
+        effectiveMode === "AREA_PACKAGE" ? item.areaFactor : 1;
 
-      if (tableLayout === "DETAILED") {
+      if (tableLayout === "DETAILED_AREA") {
+        row.values = [
+          itemIdx + 1,
+          item.code || "",
+          item.name,
+          item.unit,
+          item.quantity,
+          displayedAreaFactor,
+          item.materialUnitPrice,
+          item.laborUnitPrice,
+          item.machineUnitPrice,
+          item.unitPrice,
+          item.lineTotal,
+          categoryLabel,
+          item.note || "",
+        ];
+        row.getCell(5).numFmt = "#,##0.####";
+        row.getCell(6).numFmt = "0.00";
+        for (const col of [7, 8, 9, 10, 11]) {
+          row.getCell(col).numFmt = "#,##0";
+        }
+      } else if (tableLayout === "DETAILED") {
         row.values = [
           itemIdx + 1,
           item.code || "",
@@ -600,7 +665,7 @@ export async function buildQuotationWorkbookBuffer(params: {
           item.name,
           item.unit,
           item.quantity,
-          item.areaFactor,
+          displayedAreaFactor,
           item.unitPrice,
           item.lineTotal,
           categoryLabel,
@@ -697,11 +762,13 @@ export async function buildQuotationWorkbookBuffer(params: {
 
   // Column widths
   const widths =
-    tableLayout === "DETAILED"
-      ? [7, 12, 42, 10, 13, 15, 15, 15, 16, 18, 26, 22]
-      : tableLayout === "AREA"
-        ? [7, 12, 42, 10, 14, 10, 16, 18, 26, 22]
-        : [7, 12, 44, 10, 13, 16, 18, 26, 22];
+    tableLayout === "DETAILED_AREA"
+      ? [7, 12, 40, 10, 13, 10, 15, 15, 15, 16, 18, 26, 22]
+      : tableLayout === "DETAILED"
+        ? [7, 12, 42, 10, 13, 15, 15, 15, 16, 18, 26, 22]
+        : tableLayout === "AREA"
+          ? [7, 12, 42, 10, 14, 10, 16, 18, 26, 22]
+          : [7, 12, 44, 10, 13, 16, 18, 26, 22];
   widths.forEach((w, idx) => {
     sheet.getColumn(idx + 1).width = w;
   });
@@ -724,41 +791,50 @@ export class ProjectQuotationService {
     this.authz = authz ?? new ResourceAuthzService(prisma);
   }
 
-  private assertPositiveInt(value: number, label: string): number {
-    if (!Number.isSafeInteger(value) || value < 1 || value > MAX_INT32) {
-      throw new BadRequestException(`${label} must be a positive integer`);
-    }
-    return value;
+  private assertPositiveInt(value: unknown, label: string): number {
+    return parseStrictPositiveInt(value, label);
   }
 
   private parsePct(value: unknown, label: string, max = 100): number {
-    const parsed = Number(value);
-    if (!Number.isFinite(parsed) || parsed < 0 || parsed > max) {
+    const parsed = parseStrictNumber(value, label);
+    if (parsed < 0 || parsed > max) {
       throw new BadRequestException(`${label} must be between 0 and ${max}`);
     }
     return round2(parsed);
   }
 
   private parseMultiplier(value: unknown, label: string): number {
-    const parsed = Number(value);
-    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 10) {
+    const parsed = parseStrictNumber(value, label);
+    if (parsed < 1 || parsed > 10) {
       throw new BadRequestException(`${label} must be between 1 and 10`);
     }
     return round2(parsed);
   }
 
   private parseNonNegativeMoney(value: unknown, label: string): number {
-    const parsed = Number(value);
-    if (!Number.isFinite(parsed) || parsed < 0) {
-      throw new BadRequestException(`${label} must be a non-negative number`);
+    const parsed = parseStrictNumber(value, label);
+    if (parsed < 0 || parsed > MAX_DECIMAL_18_2) {
+      throw new BadRequestException(
+        `${label} must be between 0 and ${MAX_DECIMAL_18_2}`,
+      );
     }
     return round2(parsed);
   }
 
   private parseNonNegativeDecimal4(value: unknown, label: string): number {
-    const parsed = Number(value);
-    if (!Number.isFinite(parsed) || parsed < 0) {
-      throw new BadRequestException(`${label} must be a non-negative number`);
+    const parsed = parseStrictNumber(value, label);
+    if (parsed < 0 || parsed > MAX_DECIMAL_14_4) {
+      throw new BadRequestException(
+        `${label} must be between 0 and ${MAX_DECIMAL_14_4}`,
+      );
+    }
+    return round4(parsed);
+  }
+
+  private parseAreaFactor(value: unknown, label: string): number {
+    const parsed = parseStrictNumber(value, label);
+    if (parsed < 0.0001 || parsed > 999) {
+      throw new BadRequestException(`${label} must be between 0.0001 and 999`);
     }
     return round4(parsed);
   }
@@ -814,10 +890,19 @@ export class ProjectQuotationService {
         throw new BadRequestException(`Section at index ${sIdx} is invalid`);
       }
       const s = rawSection as QuotationSectionInput;
-      if (typeof s.code !== "string" || !s.code.trim() || s.code.trim().length > 50) {
+      let sectionCode: string;
+      if (
+        s.code === undefined ||
+        s.code === null ||
+        (typeof s.code === "string" && !s.code.trim())
+      ) {
+        sectionCode = String(sIdx + 1).padStart(2, "0");
+      } else if (typeof s.code !== "string" || s.code.trim().length > 50) {
         throw new BadRequestException(
           `Section code at index ${sIdx} must be 1 to 50 characters`,
         );
+      } else {
+        sectionCode = s.code.trim();
       }
       if (typeof s.title !== "string" || !s.title.trim() || s.title.trim().length > 191) {
         throw new BadRequestException(
@@ -831,25 +916,20 @@ export class ProjectQuotationService {
 
       let milestoneId: number | null = null;
       if (s.milestoneId !== undefined && s.milestoneId !== null) {
-        milestoneId = this.assertPositiveInt(Number(s.milestoneId), "milestoneId");
+        milestoneId = this.assertPositiveInt(s.milestoneId, "milestoneId");
       }
 
-      let budgetCategoryCode: string | null = null;
-      if (s.budgetCategoryCode !== undefined && s.budgetCategoryCode !== null) {
-        if (typeof s.budgetCategoryCode !== "string") {
-          throw new BadRequestException("budgetCategoryCode must be a string");
-        }
-        const trimmed = s.budgetCategoryCode.trim();
-        if (trimmed.length > 50) {
-          throw new BadRequestException("budgetCategoryCode must be at most 50 characters");
-        }
-        budgetCategoryCode = trimmed || null;
-      }
+      const budgetCategoryCode =
+        parseStrictOptionalString(
+          s.budgetCategoryCode,
+          "budgetCategoryCode",
+          50,
+        ) ?? null;
 
       const sortOrder =
         s.sortOrder !== undefined
           ? (() => {
-              const n = Number(s.sortOrder);
+              const n = parseStrictNumber(s.sortOrder, "Section sortOrder");
               if (!Number.isInteger(n) || n < 0 || n > MAX_INT32) {
                 throw new BadRequestException("Section sortOrder must be a non-negative integer");
               }
@@ -886,48 +966,30 @@ export class ProjectQuotationService {
             `Item unit at section ${sIdx}, index ${iIdx} must be 1 to 50 characters`,
           );
         }
-        let itemCode: string | null = null;
-        if (item.code !== undefined && item.code !== null) {
-          if (typeof item.code !== "string") {
-            throw new BadRequestException("Item code must be a string");
-          }
-          if (item.code.trim().length > 50) {
-            throw new BadRequestException("Item code must be at most 50 characters");
-          }
-          itemCode = item.code.trim() || null;
-        }
-        let itemCategory: string | null = null;
-        if (item.budgetCategoryCode !== undefined && item.budgetCategoryCode !== null) {
-          if (typeof item.budgetCategoryCode !== "string") {
-            throw new BadRequestException("Item budgetCategoryCode must be a string");
-          }
-          if (item.budgetCategoryCode.trim().length > 50) {
-            throw new BadRequestException("Item budgetCategoryCode must be at most 50 characters");
-          }
-          itemCategory = item.budgetCategoryCode.trim() || null;
-        }
+        const itemCode =
+          parseStrictOptionalString(item.code, "Item code", 50) ?? null;
+        const itemCategory =
+          parseStrictOptionalString(
+            item.budgetCategoryCode,
+            "Item budgetCategoryCode",
+            50,
+          ) ?? null;
         let materialCatalogId: number | null = null;
         if (
           item.materialCatalogId !== undefined &&
           item.materialCatalogId !== null
         ) {
           materialCatalogId = this.assertPositiveInt(
-            Number(item.materialCatalogId),
+            item.materialCatalogId,
             "materialCatalogId",
           );
         }
-        let note: string | null = null;
-        if (item.note !== undefined && item.note !== null) {
-          if (typeof item.note !== "string") {
-            throw new BadRequestException("Item note must be a string");
-          }
-          note = item.note.trim() || null;
-        }
+        const note = parseStrictOptionalString(item.note, "Item note") ?? null;
 
         const itemSortOrder =
           item.sortOrder !== undefined
             ? (() => {
-                const n = Number(item.sortOrder);
+                const n = parseStrictNumber(item.sortOrder, "Item sortOrder");
                 if (!Number.isInteger(n) || n < 0 || n > MAX_INT32) {
                   throw new BadRequestException("Item sortOrder must be a non-negative integer");
                 }
@@ -940,33 +1002,35 @@ export class ProjectQuotationService {
           name: item.name.trim(),
           unit: item.unit.trim(),
           quantity:
-            item.quantity !== undefined
+            item.quantity !== undefined && item.quantity !== null
               ? this.parseNonNegativeDecimal4(item.quantity, "quantity")
               : 0,
           areaFactor:
-            item.areaFactor !== undefined
-              ? this.parseNonNegativeDecimal4(item.areaFactor, "areaFactor")
+            item.areaFactor !== undefined && item.areaFactor !== null
+              ? this.parseAreaFactor(item.areaFactor, "areaFactor")
               : 1,
           materialUnitPrice:
-            item.materialUnitPrice !== undefined
+            item.materialUnitPrice !== undefined &&
+            item.materialUnitPrice !== null
               ? this.parseNonNegativeMoney(
                   item.materialUnitPrice,
                   "materialUnitPrice",
                 )
               : 0,
           laborUnitPrice:
-            item.laborUnitPrice !== undefined
+            item.laborUnitPrice !== undefined && item.laborUnitPrice !== null
               ? this.parseNonNegativeMoney(item.laborUnitPrice, "laborUnitPrice")
               : 0,
           machineUnitPrice:
-            item.machineUnitPrice !== undefined
+            item.machineUnitPrice !== undefined &&
+            item.machineUnitPrice !== null
               ? this.parseNonNegativeMoney(
                   item.machineUnitPrice,
                   "machineUnitPrice",
                 )
               : 0,
           unitPrice:
-            item.unitPrice !== undefined
+            item.unitPrice !== undefined && item.unitPrice !== null
               ? this.parseNonNegativeMoney(item.unitPrice, "unitPrice")
               : 0,
           budgetCategoryCode: itemCategory,
@@ -977,7 +1041,7 @@ export class ProjectQuotationService {
       });
 
       return {
-        code: s.code.trim(),
+        code: sectionCode,
         title: s.title.trim(),
         pricingMode,
         milestoneId,
@@ -1346,6 +1410,19 @@ export class ProjectQuotationService {
     return { data: [...builtIns, ...dbTemplates] };
   }
 
+  private async generateTemplateCode(): Promise<string> {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const candidate = generateDateStampedCode("TPL");
+      if (findBuiltInTemplate(candidate)) continue;
+      const exists = await (this.prisma as any).quotationTemplate.findUnique({
+        where: { code: candidate },
+        select: { id: true },
+      });
+      if (!exists) return candidate;
+    }
+    return generateDateStampedCode("TPL");
+  }
+
   public async createQuotationTemplate(
     data: CreateQuotationTemplateData,
     actorUserId?: number,
@@ -1354,12 +1431,17 @@ export class ProjectQuotationService {
     if (!data || typeof data !== "object" || Array.isArray(data)) {
       throw new BadRequestException("Quotation template data is required");
     }
+    let code: string;
     if (
-      typeof data.code !== "string" ||
-      !data.code.trim() ||
-      data.code.trim().length > 80
+      data.code === undefined ||
+      data.code === null ||
+      (typeof data.code === "string" && !data.code.trim())
     ) {
+      code = await this.generateTemplateCode();
+    } else if (typeof data.code !== "string" || data.code.trim().length > 80) {
       throw new BadRequestException("Template code must be 1 to 80 characters");
+    } else {
+      code = data.code.trim();
     }
     if (
       typeof data.name !== "string" ||
@@ -1368,7 +1450,6 @@ export class ProjectQuotationService {
     ) {
       throw new BadRequestException("Template name must be 1 to 191 characters");
     }
-    const code = data.code.trim();
     if (findBuiltInTemplate(code)) {
       throw new ConflictException("Template code conflicts with a system template");
     }
@@ -1382,13 +1463,8 @@ export class ProjectQuotationService {
         ? this.assertPricingMode(data.pricingMode)
         : "DETAILED_BREAKDOWN";
 
-    let description: string | null = null;
-    if (data.description !== undefined && data.description !== null) {
-      if (typeof data.description !== "string") {
-        throw new BadRequestException("description must be a string");
-      }
-      description = data.description.trim() || null;
-    }
+    const description =
+      parseStrictOptionalString(data.description, "description") ?? null;
 
     if (
       !data.templateData ||
@@ -1659,30 +1735,14 @@ export class ProjectQuotationService {
       sections: rawSections,
     });
 
-    const normalizeOptionalText = (
-      val: unknown,
-      label: string,
-      maxLen?: number,
-    ): string | null => {
-      if (val === undefined || val === null) return null;
-      if (typeof val !== "string") {
-        throw new BadRequestException(`${label} must be a string`);
-      }
-      const trimmed = val.trim();
-      if (maxLen && trimmed.length > maxLen) {
-        throw new BadRequestException(`${label} must be at most ${maxLen} characters`);
-      }
-      return trimmed || null;
-    };
-
-    const clientName = normalizeOptionalText(data.clientName, "clientName", 191);
-    const clientPhone = normalizeOptionalText(data.clientPhone, "clientPhone", 50);
-    const clientAddress = normalizeOptionalText(
-      data.clientAddress,
-      "clientAddress",
-      191,
-    );
-    const note = normalizeOptionalText(data.note, "note");
+    const clientName =
+      parseStrictOptionalString(data.clientName, "clientName", 191) ?? null;
+    const clientPhone =
+      parseStrictOptionalString(data.clientPhone, "clientPhone", 50) ?? null;
+    const clientAddress =
+      parseStrictOptionalString(data.clientAddress, "clientAddress", 191) ??
+      null;
+    const note = parseStrictOptionalString(data.note, "note") ?? null;
 
     let explicitCode: string | undefined;
     if (data.code !== undefined && data.code !== "") {
@@ -1791,6 +1851,12 @@ export class ProjectQuotationService {
     const existing = await this.loadQuotationWithSections(quotationId);
     await this.authz.assertProjectAccess(actor, existing.projectId, "manage");
 
+    if (existing.status === "APPROVED" || existing.appliedToBudgetAt != null) {
+      throw new BadRequestException(
+        "Không thể chỉnh sửa báo giá đã duyệt hoặc đã áp dụng vào ngân sách dự án",
+      );
+    }
+
     let title = existing.title;
     if (data.title !== undefined) {
       if (
@@ -1805,43 +1871,26 @@ export class ProjectQuotationService {
       title = data.title.trim();
     }
 
-    const normalizePatchText = (
-      val: unknown,
-      fallback: string | null,
-      label: string,
-      maxLen?: number,
-    ): string | null => {
-      if (val === undefined) return fallback;
-      if (val === null) return null;
-      if (typeof val !== "string") {
-        throw new BadRequestException(`${label} must be a string`);
-      }
-      const trimmed = val.trim();
-      if (maxLen && trimmed.length > maxLen) {
-        throw new BadRequestException(`${label} must be at most ${maxLen} characters`);
-      }
-      return trimmed || null;
-    };
-
-    const clientName = normalizePatchText(
-      data.clientName,
-      existing.clientName ?? null,
-      "clientName",
-      191,
-    );
-    const clientPhone = normalizePatchText(
-      data.clientPhone,
-      existing.clientPhone ?? null,
-      "clientPhone",
-      50,
-    );
-    const clientAddress = normalizePatchText(
-      data.clientAddress,
-      existing.clientAddress ?? null,
-      "clientAddress",
-      191,
-    );
-    const note = normalizePatchText(data.note, existing.note ?? null, "note");
+    const clientName =
+      data.clientName !== undefined
+        ? (parseStrictOptionalString(data.clientName, "clientName", 191) ?? null)
+        : (existing.clientName ?? null);
+    const clientPhone =
+      data.clientPhone !== undefined
+        ? (parseStrictOptionalString(data.clientPhone, "clientPhone", 50) ?? null)
+        : (existing.clientPhone ?? null);
+    const clientAddress =
+      data.clientAddress !== undefined
+        ? (parseStrictOptionalString(
+            data.clientAddress,
+            "clientAddress",
+            191,
+          ) ?? null)
+        : (existing.clientAddress ?? null);
+    const note =
+      data.note !== undefined
+        ? (parseStrictOptionalString(data.note, "note") ?? null)
+        : (existing.note ?? null);
 
     const pricingMode: QuotationPricingMode =
       data.pricingMode !== undefined
@@ -2014,6 +2063,12 @@ export class ProjectQuotationService {
 
     const existing = await this.loadQuotationWithSections(quotationId);
     await this.authz.assertProjectAccess(actor, existing.projectId, "manage");
+
+    if (existing.appliedToBudgetAt != null) {
+      throw new BadRequestException(
+        "Không thể thay đổi trạng thái báo giá đã áp dụng vào ngân sách dự án",
+      );
+    }
 
     const updated = await (this.prisma as any).projectQuotation.update({
       where: { id: quotationId },
@@ -2222,17 +2277,37 @@ export class ProjectQuotationService {
       categoryAmounts.set(bucket.categoryCode, round2(bucket.amount));
     }
 
-    const indirectTotal = round2(
-      computed.overheadAmount + computed.contingencyAmount,
-    );
-    if (budgetBasis === "SUBTOTAL_BEFORE_VAT" && indirectTotal > 0) {
-      categoryAmounts.set(
-        "CONTINGENCY",
-        round2((categoryAmounts.get("CONTINGENCY") ?? 0) + indirectTotal),
+    if (budgetBasis === "SUBTOTAL_BEFORE_VAT") {
+      // Include overhead + contingency + profit so allocations sum transparently to Project.budget (unallocatedBudget === 0)
+      const indirectAndMarginTotal = round2(
+        computed.subtotalBeforeVat - computed.directCostTotal,
       );
+      if (indirectAndMarginTotal > 0) {
+        categoryAmounts.set(
+          "CONTINGENCY",
+          round2(
+            (categoryAmounts.get("CONTINGENCY") ?? 0) + indirectAndMarginTotal,
+          ),
+        );
+      }
     }
 
     const result = await (this.prisma as any).$transaction(async (tx: any) => {
+      const appliedAt = new Date();
+      const claimed = await tx.projectQuotation.updateMany({
+        where: {
+          id: quotationId,
+          status: "APPROVED",
+          appliedToBudgetAt: null,
+        },
+        data: { appliedToBudgetAt: appliedAt },
+      });
+      if (claimed.count !== 1) {
+        throw new BadRequestException(
+          "This quotation is not APPROVED or has already been applied to the project budget baseline",
+        );
+      }
+
       const project = await tx.project.findUnique({
         where: { id: quotation.projectId, isDelete: false },
         select: {
@@ -2275,17 +2350,34 @@ export class ProjectQuotationService {
           orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
         });
 
-      const existingExpenses: Array<{ allocationId: number }> =
-        await tx.projectExpense.findMany({
-          where: { projectId: project.id },
-          select: { allocationId: true },
-        });
-      const expenseCountByAllocationId = new Map<number, number>();
+      const [existingExpenses, existingSettlements, existingSubcontracts] =
+        await Promise.all([
+          tx.projectExpense.findMany({
+            where: { projectId: project.id },
+            select: { allocationId: true },
+          }),
+          tx.laborSettlement?.findMany
+            ? tx.laborSettlement.findMany({
+                where: { projectId: project.id },
+                select: { allocationId: true },
+              })
+            : Promise.resolve([]),
+          tx.subcontract?.findMany
+            ? tx.subcontract.findMany({
+                where: { projectId: project.id },
+                select: { allocationId: true },
+              })
+            : Promise.resolve([]),
+        ]);
+      const protectedAllocationIds = new Set<number>();
       for (const exp of existingExpenses) {
-        expenseCountByAllocationId.set(
-          exp.allocationId,
-          (expenseCountByAllocationId.get(exp.allocationId) ?? 0) + 1,
-        );
+        protectedAllocationIds.add(exp.allocationId);
+      }
+      for (const stl of existingSettlements) {
+        protectedAllocationIds.add(stl.allocationId);
+      }
+      for (const sub of existingSubcontracts) {
+        protectedAllocationIds.add(sub.allocationId);
       }
 
       const existingByCode = new Map<string, any>();
@@ -2300,14 +2392,13 @@ export class ProjectQuotationService {
 
       if (allocationMode === "REPLACE" && !isVO) {
         for (const alloc of existingAllocations) {
-          if (!categoryAmounts.has(alloc.categoryCode)) {
-            const linkedExpenses =
-              expenseCountByAllocationId.get(alloc.id) ?? 0;
-            if (linkedExpenses === 0) {
-              await tx.projectBudgetAllocation.delete({
-                where: { id: alloc.id },
-              });
-            }
+          if (
+            !categoryAmounts.has(alloc.categoryCode) &&
+            !protectedAllocationIds.has(alloc.id)
+          ) {
+            await tx.projectBudgetAllocation.delete({
+              where: { id: alloc.id },
+            });
           }
         }
       }
@@ -2432,7 +2523,7 @@ export class ProjectQuotationService {
       const updatedQuotation = await tx.projectQuotation.update({
         where: { id: quotation.id },
         data: {
-          appliedToBudgetAt: new Date(),
+          appliedToBudgetAt: appliedAt,
           directCostTotal: computed.directCostTotal,
           subtotalBeforeVat: computed.subtotalBeforeVat,
           vatAmount: computed.vatAmount,

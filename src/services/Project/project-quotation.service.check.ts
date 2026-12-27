@@ -298,8 +298,10 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
 
   // Pre-seed allocations:
   // - id 1: STRUCTURE (has 1 linked expense -> must NEVER be deleted, must be updated)
-  // - id 2: LEGACY_ZERO (has 0 linked expenses -> must be deleted in REPLACE mode)
+  // - id 2: LEGACY_ZERO (has 0 linked dependents -> must be deleted in REPLACE mode)
   // - id 3: LEGACY_HAS_EXP (has 1 linked expense -> must NEVER be deleted even in REPLACE mode)
+  // - id 4: LEGACY_HAS_STL (has 1 linked labor settlement -> must NEVER be deleted even in REPLACE mode)
+  // - id 5: LEGACY_HAS_SUB (has 1 linked subcontract -> must NEVER be deleted even in REPLACE mode)
   const allocations: any[] = [
     {
       id: 1,
@@ -328,11 +330,31 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
       allocatedAmount: 20_000_000,
       note: null,
     },
+    {
+      id: 4,
+      projectId: 10,
+      categoryCode: "LEGACY_HAS_STL",
+      name: "Hạng mục cũ có bảng công",
+      sortOrder: 4,
+      allocatedAmount: 5_000_000,
+      note: null,
+    },
+    {
+      id: 5,
+      projectId: 10,
+      categoryCode: "LEGACY_HAS_SUB",
+      name: "Hạng mục cũ có hợp đồng khoán",
+      sortOrder: 5,
+      allocatedAmount: 5_000_000,
+      note: null,
+    },
   ];
   const expenses = [
     { id: 1, projectId: 10, allocationId: 1 },
     { id: 2, projectId: 10, allocationId: 3 },
   ];
+  const laborSettlements = [{ id: 1, projectId: 10, allocationId: 4 }];
+  const subcontracts = [{ id: 1, projectId: 10, allocationId: 5 }];
 
   const createQuotationInStore = (data: any) => {
     const id = nextQuotationId++;
@@ -496,6 +518,22 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
         }
         return target;
       },
+      updateMany: async ({ where, data }: any) => {
+        let count = 0;
+        for (const q of quotations) {
+          if (where.id !== undefined && q.id !== where.id) continue;
+          if (where.status !== undefined && q.status !== where.status) continue;
+          if (
+            where.appliedToBudgetAt !== undefined &&
+            q.appliedToBudgetAt !== where.appliedToBudgetAt
+          ) {
+            continue;
+          }
+          Object.assign(q, data, { updatedAt: new Date() });
+          count++;
+        }
+        return { count };
+      },
       delete: async ({ where }: any) => {
         const idx = quotations.findIndex((q) => q.id === where.id);
         if (idx >= 0) quotations.splice(idx, 1);
@@ -528,6 +566,14 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
     projectExpense: {
       findMany: async ({ where }: any) =>
         expenses.filter((e) => e.projectId === where.projectId),
+    },
+    laborSettlement: {
+      findMany: async ({ where }: any) =>
+        laborSettlements.filter((s) => s.projectId === where.projectId),
+    },
+    subcontract: {
+      findMany: async ({ where }: any) =>
+        subcontracts.filter((s) => s.projectId === where.projectId),
     },
     $transaction: async (fn: (tx: any) => Promise<any>) => fn(prisma),
   };
@@ -614,6 +660,145 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
   );
   const delTplRes = await service.deleteQuotationTemplate(customTpl.id, 7);
   assert.equal(delTplRes.deleted, true);
+
+  // P0-W1/W4: QuotationTemplate auto-code TPL-YYYYMMDD-XXXX & QuotationSection default code '01','02'
+  const autoCodeTpl = await service.createQuotationTemplate(
+    {
+      name: "Mẫu tự sinh mã",
+      pricingMode: "UNIT_RATE",
+      templateData: {
+        sections: [
+          { title: "Phần 1", items: [] },
+          { code: "   ", title: "Phần 2", items: [] },
+        ],
+      },
+    },
+    7,
+  );
+  assert.match(autoCodeTpl.code, /^TPL-\d{8}-[A-Z0-9]{4}$/);
+  assert.equal(autoCodeTpl.templateData.sections[0].code, "01");
+  assert.equal(autoCodeTpl.templateData.sections[1].code, "02");
+
+  // P1-3: Strict numeric & DECIMAL bounds, areaFactor null->1, reject boolean/empty/whitespace/overflow
+  const areaNullQ = await service.createQuotation(
+    10,
+    {
+      title: "Kiểm tra areaFactor null",
+      pricingMode: "AREA_PACKAGE",
+      sections: [
+        {
+          title: "Sàn",
+          items: [
+            {
+              name: "Sàn trệt",
+              unit: "m2",
+              quantity: 100,
+              areaFactor: null as any,
+              unitPrice: 5_000_000,
+            },
+          ],
+        },
+      ],
+    },
+    7,
+  );
+  assert.equal(areaNullQ.sections[0].code, "01");
+  assert.equal(areaNullQ.sections[0].items[0].areaFactor, 1);
+  assert.equal(areaNullQ.directCostTotal, 500_000_000);
+  await service.deleteQuotation(areaNullQ.id, 7);
+
+  await assert.rejects(
+    service.createQuotation(
+      10,
+      {
+        title: "Bad bool qty",
+        sections: [
+          {
+            title: "S1",
+            items: [{ name: "Item", unit: "m2", quantity: true as any, unitPrice: 100 }],
+          },
+        ],
+      },
+      7,
+    ),
+    BadRequestException,
+  );
+  await assert.rejects(
+    service.createQuotation(
+      10,
+      {
+        title: "Bad empty price",
+        sections: [
+          {
+            title: "S1",
+            items: [{ name: "Item", unit: "m2", quantity: 1, unitPrice: "" as any }],
+          },
+        ],
+      },
+      7,
+    ),
+    BadRequestException,
+  );
+  await assert.rejects(
+    service.createQuotation(
+      10,
+      {
+        title: "Bad whitespace note",
+        note: "   ",
+        sections: [],
+      },
+      7,
+    ),
+    BadRequestException,
+  );
+  await assert.rejects(
+    service.createQuotation(
+      10,
+      {
+        title: "Bad areaFactor 0",
+        sections: [
+          {
+            title: "S1",
+            items: [{ name: "Item", unit: "m2", quantity: 1, areaFactor: 0, unitPrice: 100 }],
+          },
+        ],
+      },
+      7,
+    ),
+    BadRequestException,
+  );
+  await assert.rejects(
+    service.createQuotation(
+      10,
+      {
+        title: "Bad overflow price",
+        sections: [
+          {
+            title: "S1",
+            items: [{ name: "Item", unit: "m2", quantity: 1, unitPrice: 1e16 }],
+          },
+        ],
+      },
+      7,
+    ),
+    BadRequestException,
+  );
+  await assert.rejects(
+    service.createQuotation(
+      10,
+      {
+        title: "Bad overflow qty",
+        sections: [
+          {
+            title: "S1",
+            items: [{ name: "Item", unit: "m2", quantity: 1e10, unitPrice: 10 }],
+          },
+        ],
+      },
+      7,
+    ),
+    BadRequestException,
+  );
 
   // 3. Create quotation from built-in template
   const q1 = await service.createQuotation(
@@ -712,10 +897,14 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
     BadRequestException,
   );
 
-  // Approve v2 and apply baseline with SUBTOTAL_BEFORE_VAT + REPLACE
+  // Approve v2 -> P0-B1: APPROVED quotation cannot be edited!
   const q2Approved = await service.updateQuotationStatus(q2.id, "APPROVED", 7);
   assert.equal(q2Approved.status, "APPROVED");
   assert.equal(q2Approved.approvedBy, 7);
+  await assert.rejects(
+    service.updateQuotation(q2.id, { title: "Tamper approved" }, 7),
+    BadRequestException,
+  );
 
   const baselineRes = await service.applyBaseline(
     q2.id,
@@ -728,13 +917,32 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
   assert.equal(baselineRes.allocationsCreated, 2); // ME_FIRE + CONTINGENCY created
   assert.ok(baselineRes.quotation.appliedToBudgetAt != null);
 
-  // Verify LEGACY_ZERO deleted, LEGACY_HAS_EXP preserved, STRUCTURE updated, ME_FIRE & CONTINGENCY created
+  // P1-1 & P1-2: Verify LEGACY_ZERO deleted; LEGACY_HAS_EXP, LEGACY_HAS_STL, LEGACY_HAS_SUB preserved;
+  // CONTINGENCY includes overhead (7.5M) + contingency (7.5M) + profit (16.5M) = 31.5M -> baseline buckets sum exactly to Project.budget (181.5M)
   const byCode = new Map(allocations.map((a) => [a.categoryCode, a]));
   assert.equal(byCode.has("LEGACY_ZERO"), false);
   assert.equal(byCode.has("LEGACY_HAS_EXP"), true);
+  assert.equal(byCode.has("LEGACY_HAS_STL"), true);
+  assert.equal(byCode.has("LEGACY_HAS_SUB"), true);
   assert.equal(byCode.get("STRUCTURE").allocatedAmount, 100_000_000);
   assert.equal(byCode.get("ME_FIRE").allocatedAmount, 50_000_000);
-  assert.equal(byCode.get("CONTINGENCY").allocatedAmount, 15_000_000);
+  assert.equal(byCode.get("CONTINGENCY").allocatedAmount, 31_500_000);
+  assert.equal(
+    byCode.get("STRUCTURE").allocatedAmount +
+      byCode.get("ME_FIRE").allocatedAmount +
+      byCode.get("CONTINGENCY").allocatedAmount,
+    baselineRes.project.budget,
+  );
+
+  // P0-B1: Applied quotation cannot be edited OR have its status changed
+  await assert.rejects(
+    service.updateQuotation(q2.id, { note: "After apply" }, 7),
+    BadRequestException,
+  );
+  await assert.rejects(
+    service.updateQuotationStatus(q2.id, "DRAFT", 7),
+    BadRequestException,
+  );
 
   // Rejects double-applying baseline & deleting an applied quotation
   await assert.rejects(
@@ -743,7 +951,7 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
   );
   await assert.rejects(service.deleteQuotation(q2.id, 7), BadRequestException);
 
-  // 7. Variation Order adds delta to contractValue, budget, and existing allocation
+  // 7. Variation Order + P0-B2 atomic concurrent double-apply race test
   const vo = await service.createQuotation(
     10,
     {
@@ -773,12 +981,25 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
     7,
   );
   await service.updateQuotationStatus(vo.id, "APPROVED", 7);
-  const voRes = await service.applyBaseline(
-    vo.id,
-    { budgetBasis: "DIRECT_COST", allocationMode: "REPLACE" },
-    7,
-  );
-  // VO direct=20M, grand=21.6M
+  const raceResults = await Promise.allSettled([
+    service.applyBaseline(
+      vo.id,
+      { budgetBasis: "DIRECT_COST", allocationMode: "REPLACE" },
+      7,
+    ),
+    service.applyBaseline(
+      vo.id,
+      { budgetBasis: "DIRECT_COST", allocationMode: "REPLACE" },
+      7,
+    ),
+  ]);
+  const fulfilled = raceResults.filter((r) => r.status === "fulfilled");
+  const rejected = raceResults.filter((r) => r.status === "rejected");
+  assert.equal(fulfilled.length, 1, "Exactly one concurrent applyBaseline must succeed");
+  assert.equal(rejected.length, 1, "Second concurrent applyBaseline must reject");
+  assert.ok((rejected[0] as PromiseRejectedResult).reason instanceof BadRequestException);
+  const voRes = (fulfilled[0] as PromiseFulfilledResult<any>).value;
+  // VO direct=20M, grand=21.6M (applied ONCE, never double-added!)
   assert.equal(voRes.project.contractValue, 196_020_000 + 21_600_000);
   assert.equal(voRes.project.budget, 181_500_000 + 20_000_000);
   assert.equal(byCode.get("STRUCTURE").allocatedAmount, 120_000_000);
@@ -810,7 +1031,7 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
   assert.ok(allValues.includes(196_020_000), "Expected grandTotal in Excel workbook");
   assert.ok(allValues.includes("Kết cấu thô"), "Expected line item in Excel workbook");
 
-  // Also test AREA_PACKAGE & DETAILED_BREAKDOWN workbook generation directly
+  // Also test AREA_PACKAGE & mixed DETAILED_BREAKDOWN + AREA_PACKAGE workbook generation (P1-4)
   const areaBuffer = await buildQuotationWorkbookBuffer({
     project: {
       name: projectRecord.name,
@@ -822,6 +1043,66 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
   });
   assert.equal(areaBuffer[0], 0x50);
   assert.equal(areaBuffer[1], 0x4b);
+
+  const mixedQ = await service.createQuotation(
+    10,
+    {
+      title: "Báo giá hỗn hợp chi tiết + diện tích",
+      pricingMode: "DETAILED_BREAKDOWN",
+      vatPct: 8,
+      sections: [
+        {
+          code: "I",
+          title: "Chi tiết",
+          items: [
+            {
+              name: "Cột BTCT",
+              unit: "m3",
+              quantity: 10,
+              materialUnitPrice: 1_000_000,
+              laborUnitPrice: 500_000,
+              machineUnitPrice: 0,
+            },
+          ],
+        },
+        {
+          code: "II",
+          title: "Trọn gói mái",
+          pricingMode: "AREA_PACKAGE",
+          items: [
+            {
+              name: "Mái tôn",
+              unit: "m2",
+              quantity: 50,
+              areaFactor: 0.3,
+              unitPrice: 1_000_000,
+            },
+          ],
+        },
+      ],
+    },
+    7,
+  );
+  const mixedBuf = await buildQuotationWorkbookBuffer({
+    project: {
+      name: projectRecord.name,
+      projectCode: projectRecord.projectCode,
+      location: projectRecord.location,
+      currency: "VND",
+    },
+    quotation: mixedQ,
+  });
+  const mixedWb = new ExcelJS.Workbook();
+  await mixedWb.xlsx.load(mixedBuf as unknown as ArrayBuffer);
+  const mixedSheet = mixedWb.getWorksheet("Báo giá");
+  assert.ok(mixedSheet);
+  const headerValues = (mixedSheet.getRow(9).values as unknown[]).filter(Boolean);
+  assert.ok(headerValues.includes("Hệ số"), "Mixed workbook must include 'Hệ số' column");
+  assert.ok(headerValues.includes("ĐG Vật tư"), "Mixed workbook must include 'ĐG Vật tư' column");
+  // Row 11 = detailed item (areaFactor displayed as 1), Row 13 = area item (areaFactor displayed as 0.3)
+  assert.equal(mixedSheet.getRow(11).getCell(6).value, 1);
+  assert.equal(mixedSheet.getRow(13).getCell(6).value, 0.3);
+  assert.equal(mixedSheet.getRow(13).getCell(11).value, 15_000_000);
 
   // 9. ProjectServices.createProject with profileCode auto-creates costConfig preset
   let savedProjectCreatePayload: Record<string, any> | undefined;

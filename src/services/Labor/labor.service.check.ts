@@ -142,6 +142,21 @@ async function checkServiceWorkflows() {
     participantIds: [9],
     isDelete: false,
   };
+  const secretProject = {
+    id: 20,
+    name: "Secret Bunker",
+    createdBy: 1,
+    managerIds: [],
+    participantIds: [],
+    isDelete: false,
+  };
+  const allProjects = [projectRecord, secretProject];
+  const files: any[] = [
+    { id: 301, projectId: 10, uploadedBy: 7 },
+    { id: 302, projectId: 20, uploadedBy: 1 },
+    { id: 303, projectId: null, uploadedBy: 1 },
+    { id: 304, projectId: null, uploadedBy: 7 },
+  ];
   const costConfigRow = {
     id: 1,
     projectId: 10,
@@ -174,8 +189,9 @@ async function checkServiceWorkflows() {
       },
     },
     project: {
+      findMany: async () => [...allProjects],
       findUnique: async ({ where }: any) =>
-        where.id === 10 ? projectRecord : null,
+        allProjects.find((p) => p.id === where.id) ?? null,
     },
     projectCostConfig: {
       findUnique: async ({ where }: any) =>
@@ -186,7 +202,8 @@ async function checkServiceWorkflows() {
         milestones.find((m) => m.id === where.id) ?? null,
     },
     file: {
-      findUnique: async () => null,
+      findUnique: async ({ where }: any) =>
+        files.find((f) => f.id === where.id) ?? null,
     },
     projectBudgetAllocation: {
       findUnique: async ({ where }: any) =>
@@ -200,13 +217,20 @@ async function checkServiceWorkflows() {
       },
     },
     worker: {
-      findMany: async () =>
-        workers.map((w) => ({
-          ...w,
-          assignments: assignments
-            .filter((a) => a.workerId === w.id && a.isActive)
-            .map((a) => ({ ...a, project: projectRecord })),
-        })),
+      findMany: async ({ where }: any = {}) =>
+        workers
+          .filter((w) =>
+            where?.isActive !== undefined ? w.isActive === where.isActive : true,
+          )
+          .map((w) => ({
+            ...w,
+            assignments: assignments
+              .filter((a) => a.workerId === w.id && a.isActive)
+              .map((a) => ({
+                ...a,
+                project: allProjects.find((p) => p.id === a.projectId) ?? null,
+              })),
+          })),
       findUnique: async ({ where }: any) =>
         workers.find((w) => w.id === where.id) ?? null,
       create: async ({ data }: any) => {
@@ -222,7 +246,15 @@ async function checkServiceWorkflows() {
       update: async ({ where, data }: any) => {
         const w = workers.find((x) => x.id === where.id);
         Object.assign(w, data, { updatedAt: new Date() });
-        return { ...w, assignments: [] };
+        return {
+          ...w,
+          assignments: assignments
+            .filter((a) => a.workerId === w.id && a.isActive)
+            .map((a) => ({
+              ...a,
+              project: allProjects.find((p) => p.id === a.projectId) ?? null,
+            })),
+        };
       },
       delete: async ({ where }: any) => {
         const idx = workers.findIndex((x) => x.id === where.id);
@@ -232,14 +264,23 @@ async function checkServiceWorkflows() {
     projectLaborAssignment: {
       findMany: async ({ where }: any) =>
         assignments
-          .filter(
-            (a) =>
-              (where.projectId === undefined ||
-                a.projectId === where.projectId) &&
-              (where.isActive === undefined || a.isActive === where.isActive) &&
-              (where.payModel === undefined || a.payModel === where.payModel) &&
-              (where.id?.in === undefined || where.id.in.includes(a.id)),
-          )
+          .filter((a) => {
+            if (where.projectId !== undefined && a.projectId !== where.projectId)
+              return false;
+            if (where.workerId !== undefined && a.workerId !== where.workerId)
+              return false;
+            if (where.isActive !== undefined && a.isActive !== where.isActive)
+              return false;
+            if (where.payModel !== undefined && a.payModel !== where.payModel)
+              return false;
+            if (where.id?.in !== undefined && !where.id.in.includes(a.id))
+              return false;
+            if (where.worker?.isActive !== undefined) {
+              const w = workers.find((x) => x.id === a.workerId);
+              if (!w || w.isActive !== where.worker.isActive) return false;
+            }
+            return true;
+          })
           .map((a) => ({
             ...a,
             worker: workers.find((w) => w.id === a.workerId),
@@ -269,6 +310,18 @@ async function checkServiceWorkflows() {
         const a = assignments.find((x) => x.id === where.id);
         Object.assign(a, data, { updatedAt: new Date() });
         return { ...a, worker: workers.find((w) => w.id === a.workerId) };
+      },
+      updateMany: async ({ where, data }: any) => {
+        let count = 0;
+        for (const a of assignments) {
+          if (where.workerId !== undefined && a.workerId !== where.workerId)
+            continue;
+          if (where.isActive !== undefined && a.isActive !== where.isActive)
+            continue;
+          Object.assign(a, data, { updatedAt: new Date() });
+          count++;
+        }
+        return { count };
       },
       delete: async ({ where }: any) => {
         const idx = assignments.findIndex((x) => x.id === where.id);
@@ -302,6 +355,11 @@ async function checkServiceWorkflows() {
               return false;
             if (where.workDate?.lt && att.workDate >= where.workDate.lt)
               return false;
+            if (where.assignment?.payModel !== undefined) {
+              const assign = assignments.find((a) => a.id === att.assignmentId);
+              if (!assign || assign.payModel !== where.assignment.payModel)
+                return false;
+            }
             return true;
           })
           .map((att) => {
@@ -382,13 +440,34 @@ async function checkServiceWorkflows() {
     laborSettlement: {
       findMany: async ({ where }: any) =>
         settlements
-          .filter((s) => s.projectId === where.projectId)
+          .filter((s) => {
+            if (where.projectId !== undefined && s.projectId !== where.projectId)
+              return false;
+            if (
+              where.settlementType !== undefined &&
+              s.settlementType !== where.settlementType
+            )
+              return false;
+            if (where.status?.not !== undefined && s.status === where.status.not)
+              return false;
+            if (where.periodStart?.lte && s.periodStart > where.periodStart.lte)
+              return false;
+            if (where.periodEnd?.gte && s.periodEnd < where.periodEnd.gte)
+              return false;
+            return true;
+          })
           .map((s) => ({
             ...s,
             allocation: allocations.find((a) => a.id === s.allocationId),
           })),
-      findUnique: async ({ where }: any) =>
-        settlements.find((s) => s.id === where.id) ?? null,
+      findUnique: async ({ where }: any) => {
+        const s = settlements.find((x) => x.id === where.id);
+        if (!s) return null;
+        return {
+          ...s,
+          allocation: allocations.find((a) => a.id === s.allocationId),
+        };
+      },
       create: async ({ data }: any) => {
         const row = {
           id: nextId++,
@@ -410,6 +489,16 @@ async function checkServiceWorkflows() {
           ...s,
           allocation: allocations.find((a) => a.id === s.allocationId),
         };
+      },
+      updateMany: async ({ where, data }: any) => {
+        let count = 0;
+        for (const s of settlements) {
+          if (where.id !== undefined && s.id !== where.id) continue;
+          if (where.status?.in && !where.status.in.includes(s.status)) continue;
+          Object.assign(s, data, { updatedAt: new Date() });
+          count++;
+        }
+        return { count };
       },
     },
     subcontract: {
@@ -455,6 +544,23 @@ async function checkServiceWorkflows() {
           acceptances: [],
         };
       },
+      update: async ({ where, data }: any) => {
+        const row = subcontracts.find((s) => s.id === where.id);
+        Object.assign(row, data, { updatedAt: new Date() });
+        return {
+          ...row,
+          worker: workers.find((w) => w.id === row.workerId) ?? null,
+          allocation: allocations.find((a) => a.id === row.allocationId),
+          milestone: milestones.find((m) => m.id === row.milestoneId) ?? null,
+          acceptances: acceptances
+            .filter((acc) => acc.subcontractId === row.id)
+            .map((acc) => ({
+              ...acc,
+              milestone:
+                milestones.find((m) => m.id === acc.milestoneId) ?? null,
+            })),
+        };
+      },
       delete: async ({ where }: any) => {
         const idx = subcontracts.findIndex((s) => s.id === where.id);
         return subcontracts.splice(idx, 1)[0];
@@ -464,9 +570,18 @@ async function checkServiceWorkflows() {
       findUnique: async ({ where }: any) => {
         const acc = acceptances.find((x) => x.id === where.id);
         if (!acc) return null;
+        const sub = subcontracts.find((s) => s.id === acc.subcontractId);
         return {
           ...acc,
-          subcontract: subcontracts.find((s) => s.id === acc.subcontractId),
+          milestone: milestones.find((m) => m.id === acc.milestoneId) ?? null,
+          subcontract: sub
+            ? {
+                ...sub,
+                acceptances: acceptances.filter(
+                  (a) => a.subcontractId === sub.id,
+                ),
+              }
+            : null,
         };
       },
       create: async ({ data }: any) => {
@@ -490,6 +605,17 @@ async function checkServiceWorkflows() {
           ...acc,
           milestone: milestones.find((m) => m.id === acc.milestoneId) ?? null,
         };
+      },
+      updateMany: async ({ where, data }: any) => {
+        let count = 0;
+        for (const acc of acceptances) {
+          if (where.id !== undefined && acc.id !== where.id) continue;
+          if (where.status?.in && !where.status.in.includes(acc.status))
+            continue;
+          Object.assign(acc, data, { updatedAt: new Date() });
+          count++;
+        }
+        return { count };
       },
     },
     projectExpense: {
@@ -572,6 +698,53 @@ async function checkServiceWorkflows() {
     7,
   );
 
+  // P0-B7: Participant user 9 (not a project manager or admin) cannot create/update workers; manager 7 cannot deactivate
+  await assert.rejects(
+    service.createWorker({ fullName: "Blocked Participant" }, 9),
+    ForbiddenException,
+  );
+  await assert.rejects(
+    service.updateWorker(dailyWorker.id, { fullName: "Blocked Edit" }, 9),
+    ForbiddenException,
+  );
+  await assert.rejects(
+    service.updateWorker(dailyWorker.id, { isActive: false }, 7),
+    ForbiddenException,
+  );
+
+  // P0-B7: listWorkers filters activeProjectNames to readable projects & masks monthlySalary for non-manager USER
+  await service.createAssignment(
+    20,
+    { workerId: staffWorker.id, payModel: "MONTHLY_ALLOCATED", monthlyAllocationPct: 40 },
+    1, // ADMIN assigns to Secret Bunker
+  );
+  const participantWorkers = (await service.listWorkers({}, 9)).data;
+  const staffForParticipant = participantWorkers.find((w) => w.id === staffWorker.id)!;
+  assert.equal(staffForParticipant.monthlySalary, 0);
+  assert.deepEqual(staffForParticipant.activeProjectNames, ["Villa Sunrise"]);
+  assert.equal(staffForParticipant.activeProjectsCount, 1);
+
+  const managerWorkers = (await service.listWorkers({}, 7)).data;
+  const staffForManager = managerWorkers.find((w) => w.id === staffWorker.id)!;
+  assert.equal(staffForManager.monthlySalary, 20000000);
+  assert.deepEqual(staffForManager.activeProjectNames, ["Villa Sunrise"]);
+  assert.equal(staffForManager.activeProjectsCount, 1);
+
+  const adminWorkers = (await service.listWorkers({}, 1)).data;
+  const staffForAdmin = adminWorkers.find((w) => w.id === staffWorker.id)!;
+  assert.equal(staffForAdmin.monthlySalary, 20000000);
+  assert.equal(staffForAdmin.activeProjectsCount, 2);
+
+  // P1-13: Duplicate active assignment for same (projectId, workerId, payModel) rejected
+  await assert.rejects(
+    service.createAssignment(
+      10,
+      { workerId: dailyWorker.id, payModel: "DAILY_WAGE" },
+      7,
+    ),
+    BadRequestException,
+  );
+
   // Non-admin cannot delete worker; admin soft-deactivates assigned worker & hard-deletes unused worker
   await assert.rejects(
     service.deleteWorker(dailyWorker.id, 7),
@@ -647,7 +820,11 @@ async function checkServiceWorkflows() {
     BadRequestException,
   );
 
-  // 5. Settlement APPROVED -> PAID -> CANCELLED ledger lifecycle
+  // 5. P1-12: Strict settlement state machine (block DRAFT->PAID, allow DRAFT->APPROVED->PAID, block PAID->APPROVED downgrade, allow PAID->CANCELLED, block CANCELLED->APPROVED)
+  await assert.rejects(
+    service.updateSettlementStatus(dailyStl.id, "PAID", 7),
+    BadRequestException,
+  );
   const approvedStl = await service.updateSettlementStatus(
     dailyStl.id,
     "APPROVED",
@@ -664,6 +841,12 @@ async function checkServiceWorkflows() {
   assert.equal(paidStl.status, "PAID");
   assert.equal(expenses.length, 1); // idempotent upsert
   assert.equal(expenses[0].status, "PAID");
+
+  // Block PAID -> APPROVED downgrade!
+  await assert.rejects(
+    service.updateSettlementStatus(dailyStl.id, "APPROVED", 7),
+    BadRequestException,
+  );
 
   const cancelledStl = await service.updateSettlementStatus(
     dailyStl.id,
@@ -708,13 +891,88 @@ async function checkServiceWorkflows() {
   assert.equal(monthlyStl.totalWorkUnits, 1);
   assert.equal(monthlyStl.requiresDirectorApproval, true);
 
-  await service.updateSettlementStatus(monthlyStl.id, "PAID", 7);
+  // P1-13: Overlapping non-cancelled MONTHLY_ALLOCATED settlement on same project rejected (400)
+  await assert.rejects(
+    service.createSettlement(
+      10,
+      {
+        settlementType: "MONTHLY_ALLOCATED",
+        periodStart: "2026-07-15",
+        periodEnd: "2026-08-05",
+      },
+      7,
+    ),
+    BadRequestException,
+  );
+
+  // P0-B8: requiresDirectorApproval enforced — non-ADMIN (user 7) gets 403 Forbidden!
+  await assert.rejects(
+    service.updateSettlementStatus(monthlyStl.id, "APPROVED", 7),
+    ForbiddenException,
+  );
+  await assert.rejects(
+    service.updateSettlementStatus(monthlyStl.id, "PAID", 7),
+    ForbiddenException,
+  );
+  // P1-12: even ADMIN cannot skip DRAFT -> PAID
+  await assert.rejects(
+    service.updateSettlementStatus(monthlyStl.id, "PAID", 1),
+    BadRequestException,
+  );
+  // ADMIN approves then pays
+  await service.updateSettlementStatus(monthlyStl.id, "APPROVED", 1);
+  await service.updateSettlementStatus(monthlyStl.id, "PAID", 1);
   assert.equal(expenses.length, 1);
   assert.equal(expenses[0].sourceType, "SALARY_ALLOCATION");
   assert.equal(expenses[0].status, "PAID");
   assert.equal(expenses[0].amount, 12000000);
 
-  // 7. Subcontract UNIT_RATE + Acceptance + Ledger posting + Delete guard
+  // 7. Subcontract UNIT_RATE + P1-14 guards + P1-8 file IDOR + Acceptance + Ledger posting + Delete guard
+  // P1-14: UNIT_RATE requires contractQty > 0 and unitPrice > 0
+  await assert.rejects(
+    service.createSubcontract(
+      10,
+      {
+        subcontractorName: "Bad Unit Rate",
+        scopeTitle: "Zero qty",
+        pricingType: "UNIT_RATE",
+        contractQty: 0,
+        unitPrice: 200000,
+      },
+      7,
+    ),
+    BadRequestException,
+  );
+  // P1-8: cross-project / other user's private contractFileId rejected (403)
+  await assert.rejects(
+    service.createSubcontract(
+      10,
+      {
+        subcontractorName: "IDOR File",
+        scopeTitle: "Test",
+        pricingType: "LUMP_SUM",
+        contractValue: 5000000,
+        contractFileId: 302, // belongs to project 20
+      },
+      7,
+    ),
+    ForbiddenException,
+  );
+  await assert.rejects(
+    service.createSubcontract(
+      10,
+      {
+        subcontractorName: "IDOR Private File",
+        scopeTitle: "Test",
+        pricingType: "LUMP_SUM",
+        contractValue: 5000000,
+        contractFileId: 303, // private file uploaded by admin 1
+      },
+      7,
+    ),
+    ForbiddenException,
+  );
+
   const sub = await service.createSubcontract(
     10,
     {
@@ -727,25 +985,52 @@ async function checkServiceWorkflows() {
       unitPrice: 200000,
       retentionPct: 5,
       milestoneId: 100,
+      contractFileId: 301,
     },
     7,
   );
   assert.equal(sub.contractValue, 100000000); // auto 500 * 200k
+
+  // P1-8: cross-project acceptanceFileId rejected (403)
+  await assert.rejects(
+    service.createAcceptance(
+      sub.id,
+      {
+        acceptanceDate: "2026-07-20",
+        acceptedQty: 10,
+        acceptanceFileId: 302,
+      },
+      7,
+    ),
+    ForbiddenException,
+  );
 
   const acc = await service.createAcceptance(
     sub.id,
     {
       acceptanceDate: "2026-07-20",
       acceptedQty: 100,
+      acceptanceFileId: 304, // user 7's own private file allowed
     },
-    9, // write access allowed
+    7,
   );
   assert.equal(acc.grossAmount, 20000000);
   assert.equal(acc.retentionAmount, 1000000);
   assert.equal(acc.netPayable, 19000000);
   assert.equal(acc.requiresDirectorApproval, true); // >= 10M
 
-  await service.updateAcceptanceStatus(acc.id, "APPROVED", 7);
+  // P0-B8: requiresDirectorApproval on acceptance -> user 7 gets 403 Forbidden!
+  await assert.rejects(
+    service.updateAcceptanceStatus(acc.id, "APPROVED", 7),
+    ForbiddenException,
+  );
+  // P1-12: DRAFT -> PAID blocked even for ADMIN
+  await assert.rejects(
+    service.updateAcceptanceStatus(acc.id, "PAID", 1),
+    BadRequestException,
+  );
+
+  await service.updateAcceptanceStatus(acc.id, "APPROVED", 1);
   assert.equal(expenses.length, 2);
   const subExp = expenses.find((e) => e.sourceType === "SUBCONTRACT_PAYMENT");
   assert.ok(subExp);
@@ -754,14 +1039,33 @@ async function checkServiceWorkflows() {
   assert.equal(subExp.milestoneId, 100);
   assert.equal(subExp.vendor, "Đội cơ điện Minh Phát");
 
+  // P1-14: Cumulative acceptance cap (20M approved + 90M = 110M > 100M contractValue -> rejected 400!)
+  await assert.rejects(
+    service.createAcceptance(
+      sub.id,
+      {
+        acceptanceDate: "2026-07-25",
+        acceptedQty: 450, // 450 * 200k = 90M -> cumulative 110M > 100M
+      },
+      7,
+    ),
+    BadRequestException,
+  );
+
   // Cannot delete subcontract with approved acceptance
   await assert.rejects(
     service.deleteSubcontract(sub.id, 7),
     BadRequestException,
   );
 
-  await service.updateAcceptanceStatus(acc.id, "PAID", 7);
+  await service.updateAcceptanceStatus(acc.id, "PAID", 1);
   assert.equal(subExp.status, "PAID");
+
+  // P1-12: Block PAID -> APPROVED downgrade on acceptance!
+  await assert.rejects(
+    service.updateAcceptanceStatus(acc.id, "APPROVED", 1),
+    BadRequestException,
+  );
 
   // Verify project summary rollups
   const summary = await service.getProjectSummary(10, "2026-07", 9);
@@ -774,11 +1078,109 @@ async function checkServiceWorkflows() {
   assert.equal(summary.kpis.subcontractAcceptedPaid, 19000000);
   assert.equal(summary.kpis.subcontractCommittedRemaining, 80000000);
 
+  // P1-14: Reject creating acceptances when subcontract.status !== ACTIVE
+  await service.updateSubcontract(sub.id, { status: "COMPLETED" }, 7);
+  await assert.rejects(
+    service.createAcceptance(
+      sub.id,
+      { acceptanceDate: "2026-07-28", acceptedQty: 10 },
+      7,
+    ),
+    BadRequestException,
+  );
+
   // Cancel acceptance -> removes auto expense
   await service.updateAcceptanceStatus(acc.id, "CANCELLED", 7);
   assert.equal(
     expenses.filter((e) => e.sourceType === "SUBCONTRACT_PAYMENT").length,
     0,
+  );
+
+  // 8. P1-13: startDate/endDate eligibility, DAILY_WAGE ignores MONTHLY_ALLOCATED attendance, and deactivating worker deactivates assignments & prevents ghost payroll
+  const tempWorker = await service.createWorker(
+    {
+      fullName: "Le Van C",
+      workerType: "DAILY_WORKER",
+      defaultDailyRate: 600000,
+    },
+    7,
+  );
+  const datedAssign = await service.createAssignment(
+    10,
+    {
+      workerId: tempWorker.id,
+      payModel: "DAILY_WAGE",
+      startDate: "2026-08-05",
+      endDate: "2026-08-20",
+    },
+    7,
+  );
+  await assert.rejects(
+    service.upsertAttendance(
+      10,
+      { assignmentId: datedAssign.id, workDate: "2026-08-01", status: "PRESENT" },
+      7,
+    ),
+    BadRequestException,
+  );
+  await assert.rejects(
+    service.upsertAttendance(
+      10,
+      { assignmentId: datedAssign.id, workDate: "2026-08-25", status: "PRESENT" },
+      7,
+    ),
+    BadRequestException,
+  );
+  // Attendance on MONTHLY_ALLOCATED assignment is ignored by DAILY_WAGE settlement
+  await service.upsertAttendance(
+    10,
+    { assignmentId: staffAssign.id, workDate: "2026-08-10", status: "PRESENT" },
+    7,
+  );
+  await assert.rejects(
+    service.createSettlement(
+      10,
+      {
+        settlementType: "DAILY_WAGE",
+        periodStart: "2026-08-01",
+        periodEnd: "2026-08-31",
+        assignmentIds: [staffAssign.id],
+      },
+      7,
+    ),
+    BadRequestException,
+  );
+
+  // Deactivating staffWorker via ADMIN updateWorker auto-deactivates their assignments & blocks ghost payroll
+  await service.updateWorker(staffWorker.id, { isActive: false }, 1);
+  assert.equal(
+    assignments.filter((a) => a.workerId === staffWorker.id && a.isActive).length,
+    0,
+  );
+  await assert.rejects(
+    service.createSettlement(
+      10,
+      {
+        settlementType: "MONTHLY_ALLOCATED",
+        periodStart: "2026-08-01",
+        periodEnd: "2026-08-31",
+      },
+      7,
+    ),
+    BadRequestException,
+  );
+
+  // P1-3: Strict numeric & string validators
+  await assert.rejects(
+    service.createWorker(
+      { fullName: "Bad Rate", defaultDailyRate: true as any },
+      7,
+    ),
+    BadRequestException,
+  );
+  await assert.rejects(
+    service.createWorker({ fullName: "Bad Note", note: "   " }, 7),
+    BadRequestException,
   );
 }
 
