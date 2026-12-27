@@ -138,7 +138,7 @@ export class TaskService implements ITaskService {
       page < 1 ||
       !Number.isInteger(pageSize) ||
       pageSize < 1 ||
-      pageSize > 100 ||
+      pageSize > 200 ||
       !Number.isSafeInteger((page - 1) * pageSize)
     )
       throw new BadRequestException("Invalid pagination");

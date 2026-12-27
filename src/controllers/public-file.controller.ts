@@ -1,6 +1,10 @@
 import { Controller, Get, Param, Query, Req, Res } from "@nestjs/common";
 import type { Request, Response } from "express";
-import { sendFileDownloadResponse } from "../services/File/file-delivery.util";
+import {
+  isFileNotFoundOnDiskError,
+  proxyRemoteFileDownload,
+  sendFileDownloadResponse,
+} from "../services/File/file-delivery.util";
 import { FileShareService } from "../services/File/file-share.service";
 import {
   applyRateLimitHeaders,
@@ -63,11 +67,27 @@ export class PublicFileController {
   ) {
     this.enforceIpRateLimit(req, res);
     const forceDownload = download === "1" || download === "true";
-    const target = await this.fileShareService.resolvePublicContent(
-      token,
-      forceDownload,
-      variant,
-    );
-    sendFileDownloadResponse(res, target);
+    try {
+      const target = await this.fileShareService.resolvePublicContent(
+        token,
+        forceDownload,
+        variant,
+      );
+      sendFileDownloadResponse(res, target);
+    } catch (error) {
+      if (isFileNotFoundOnDiskError(error)) {
+        const params = new URLSearchParams();
+        if (download !== undefined) params.set("download", download);
+        if (variant !== undefined) params.set("variant", variant);
+        const qs = params.toString() ? `?${params.toString()}` : "";
+        const proxied = await proxyRemoteFileDownload(
+          req,
+          res,
+          `/api/public/files/${encodeURIComponent(token)}/content${qs}`,
+        );
+        if (proxied) return;
+      }
+      throw error;
+    }
   }
 }

@@ -17,6 +17,9 @@ importers:
       '@ai-sdk/openai':
         specifier: ^4.0.143
         version: 4.0.143(zod@4.6.7)
+      '@ai-sdk/provider':
+        specifier: ^4.0.43
+        version: 4.0.43
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.3
         version: 1.32.3(supports-color@8.1.1)(zod@4.6.7)

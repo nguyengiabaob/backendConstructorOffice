@@ -3,6 +3,7 @@
     "@ai-sdk/anthropic": "^4.0.127",
     "@ai-sdk/google": "^4.0.148",
     "@ai-sdk/openai": "^4.0.143",
+    "@ai-sdk/provider": "^4.0.43",
     "@modelcontextprotocol/sdk": "^1.32.3",
     "@nestjs/cli": "^11.0.16",
     "@nestjs/common": "^11.1.17",

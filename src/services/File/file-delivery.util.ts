@@ -1,9 +1,17 @@
-import { BadRequestException, NotFoundException } from "@nestjs/common";
+import {
+  BadGatewayException,
+  BadRequestException,
+  NotFoundException,
+} from "@nestjs/common";
 import { createReadStream, type ReadStream, statSync } from "node:fs";
 import { extname } from "node:path";
-import type { Response } from "express";
+import { Readable } from "node:stream";
+import type { Request, Response } from "express";
 import type { FileDownloadTarget } from "../../IService/IFileService";
 import { resolveStoredUploadPath } from "./upload-path.util";
+
+const REMOTE_FILE_PROXY_HEADER = "x-remote-file-proxy";
+const REMOTE_FILE_PROXY_TIMEOUT_MS = 30_000;
 
 const CONTROL_CHAR_REGEX = /[\x00-\x1F\x7F]/;
 const MIME_ESSENCE_REGEX = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/;
@@ -287,4 +295,154 @@ export function sendFileDownloadResponse(
 
   readStream.pipe(res);
   return readStream;
+}
+
+export function getRemoteApiBaseUrl(
+  rawUrl: string | undefined = process.env.REMOTE_API_URL,
+): string | null {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) return null;
+  const parsed = new URL(parseExternalHttpUrl(trimmed));
+  const cleanPath = parsed.pathname.replace(/\/+$/, "").replace(/\/api$/i, "");
+  return `${parsed.origin}${cleanPath}`;
+}
+
+export function isFileNotFoundOnDiskError(error: unknown): boolean {
+  return (
+    error instanceof NotFoundException &&
+    error.message === "File not found on disk"
+  );
+}
+
+export async function proxyRemoteFileDownload(
+  req: Pick<Request, "headers">,
+  res: Response,
+  remoteApiPath: string,
+  options?: {
+    forwardAuth?: boolean;
+    fetchImpl?: typeof fetch;
+    remoteBaseUrl?: string;
+  },
+): Promise<boolean> {
+  if (!remoteApiPath.startsWith("/api/") || CONTROL_CHAR_REGEX.test(remoteApiPath)) {
+    throw new BadRequestException("Invalid remote file path");
+  }
+  if (req.headers?.[REMOTE_FILE_PROXY_HEADER]) {
+    return false;
+  }
+
+  let baseUrl: string | null;
+  try {
+    baseUrl = getRemoteApiBaseUrl(options?.remoteBaseUrl);
+  } catch {
+    throw new BadGatewayException("Invalid REMOTE_API_URL configuration");
+  }
+  if (!baseUrl) return false;
+
+  const headers: Record<string, string> = {
+    [REMOTE_FILE_PROXY_HEADER]: "1",
+  };
+  const auth = req.headers?.authorization;
+  if (options?.forwardAuth && typeof auth === "string" && auth.trim()) {
+    headers.authorization = auth;
+  }
+
+  const fetchFn = options?.fetchImpl ?? fetch;
+  let upstream: globalThis.Response;
+  try {
+    upstream = await fetchFn(`${baseUrl}${remoteApiPath}`, {
+      method: "GET",
+      headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(REMOTE_FILE_PROXY_TIMEOUT_MS),
+    });
+  } catch {
+    throw new BadGatewayException("Failed to fetch file from remote server");
+  }
+
+  if (upstream.status === 404) {
+    await upstream.body?.cancel().catch(() => undefined);
+    return false;
+  }
+  if (upstream.status === 401 || upstream.status === 403) {
+    await upstream.body?.cancel().catch(() => undefined);
+    throw new BadGatewayException(
+      "Remote file server rejected authentication (check that ACCESS_TOKEN_SECRET matches REMOTE_API_URL)",
+    );
+  }
+  if (!upstream.ok || !upstream.body) {
+    await upstream.body?.cancel().catch(() => undefined);
+    throw new BadGatewayException(
+      `Remote file server returned HTTP ${upstream.status}`,
+    );
+  }
+
+  const { mimeType, unsafeInline } = normalizeServedMimeType(
+    upstream.headers.get("content-type"),
+  );
+  const rawDisposition = upstream.headers.get("content-disposition") ?? "";
+  const safeRawDisposition =
+    rawDisposition && !CONTROL_CHAR_REGEX.test(rawDisposition)
+      ? rawDisposition.trim()
+      : "";
+  const disposition: "inline" | "attachment" =
+    !unsafeInline && /^inline\b/i.test(safeRawDisposition)
+      ? "inline"
+      : "attachment";
+  const finalDisposition = safeRawDisposition
+    ? safeRawDisposition.replace(/^(inline|attachment)\b/i, disposition)
+    : disposition;
+
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader(
+    "Content-Security-Policy",
+    buildFileContentSecurityPolicy(mimeType, disposition),
+  );
+  res.setHeader("Content-Type", mimeType);
+  res.setHeader("Content-Disposition", finalDisposition);
+
+  const contentLength = upstream.headers.get("content-length");
+  if (contentLength && /^\d+$/.test(contentLength.trim())) {
+    res.setHeader("Content-Length", contentLength.trim());
+  }
+
+  const stream = Readable.fromWeb(upstream.body as any);
+  const cleanup = () => {
+    if (!stream.destroyed) stream.destroy();
+  };
+  const detachResListeners = () => {
+    if (typeof (res as any).off === "function") {
+      (res as any).off("close", cleanup);
+      (res as any).off("error", cleanup);
+    } else if (typeof (res as any).removeListener === "function") {
+      (res as any).removeListener("close", cleanup);
+      (res as any).removeListener("error", cleanup);
+    }
+  };
+  if (typeof (res as any).once === "function") {
+    (res as any).once("close", cleanup);
+    (res as any).once("error", cleanup);
+  }
+  stream.once("close", detachResListeners);
+  stream.on("error", () => {
+    detachResListeners();
+    if (!(res as any).headersSent) {
+      if (typeof (res as any).status === "function" && typeof (res as any).json === "function") {
+        (res as any)
+          .status(502)
+          .json({ statusCode: 502, message: "Failed to stream file from remote server" });
+      } else {
+        (res as any).statusCode = 502;
+        res.end("Failed to stream file from remote server");
+      }
+    } else if (!(res as any).writableEnded) {
+      if (typeof (res as any).destroy === "function") (res as any).destroy();
+      else res.end();
+    }
+  });
+
+  stream.pipe(res);
+  return true;
 }

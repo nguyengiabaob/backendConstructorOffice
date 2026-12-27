@@ -25,7 +25,11 @@ import {
 } from "../IService/IFileService";
 import { FILE_SERVICE } from "../TokenServices/Project.Token";
 import { GuardMiddleware } from "../middlewares/guard.middleware";
-import { sendFileDownloadResponse } from "../services/File/file-delivery.util";
+import {
+  isFileNotFoundOnDiskError,
+  proxyRemoteFileDownload,
+  sendFileDownloadResponse,
+} from "../services/File/file-delivery.util";
 import { getMaxUploadBytes } from "../services/File/cad-preview.service";
 import {
   type CreateFileShareLinkInput,
@@ -136,12 +140,26 @@ export class FileController {
     @Res() res: Response,
     @Query("variant") variant?: string,
   ) {
-    const target = await this.fileService.prepareFileDownload(
-      id,
-      Number((req as any)?.user?.sub),
-      variant,
-    );
-    sendFileDownloadResponse(res, target);
+    try {
+      const target = await this.fileService.prepareFileDownload(
+        id,
+        Number((req as any)?.user?.sub),
+        variant,
+      );
+      sendFileDownloadResponse(res, target);
+    } catch (error) {
+      if (isFileNotFoundOnDiskError(error)) {
+        const qs = variant ? `?variant=${encodeURIComponent(variant)}` : "";
+        const proxied = await proxyRemoteFileDownload(
+          req,
+          res,
+          `/api/file/download/${id}${qs}`,
+          { forwardAuth: true },
+        );
+        if (proxied) return;
+      }
+      throw error;
+    }
   }
 
   @Post(":id/generate-preview")
