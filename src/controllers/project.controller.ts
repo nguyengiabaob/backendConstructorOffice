@@ -29,9 +29,20 @@ import type {
   UpdateExpenseData,
   UpdateMilestoneData,
 } from "../IService/IProjectOverviewService";
+import type {
+  ApplyCostConfigProfileData,
+  ApplyQuotationBaselineData,
+  CloneProjectQuotationData,
+  CreateProjectQuotationData,
+  CreateQuotationTemplateData,
+  UpdateProjectCostConfigData,
+  UpdateProjectQuotationData,
+  UpdateQuotationStatusData,
+} from "../IService/IProjectQuotationService";
 import { PROJECT_SERVICE } from "../TokenServices/Project.Token";
 import { GuardMiddleware } from "../middlewares/guard.middleware";
 import { ProjectOverviewService } from "../services/Project/project-overview.service";
+import { ProjectQuotationService } from "../services/Project/project-quotation.service";
 import {
   applyRateLimitHeaders,
   createRestRateLimitException,
@@ -51,6 +62,7 @@ export class ProjectController {
     @Inject(PROJECT_SERVICE)
     private projectService: IprojectService,
     private readonly projectOverview: ProjectOverviewService,
+    private readonly projectQuotation: ProjectQuotationService,
     rateLimit?: RateLimitService,
   ) {
     this.rateLimit = rateLimit ?? new RateLimitService();
@@ -222,6 +234,120 @@ export class ProjectController {
     );
   }
 
+  @Get("quotation-templates")
+  async listQuotationTemplates(@Req() req?: Request) {
+    return this.projectQuotation.listQuotationTemplates(
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Post("quotation-templates/create")
+  async createQuotationTemplate(
+    @Body() data: CreateQuotationTemplateData,
+    @Req() req?: Request,
+  ) {
+    return this.projectQuotation.createQuotationTemplate(
+      data,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Post("quotation-templates/:templateId/delete")
+  async deleteQuotationTemplate(
+    @Param("templateId", ParseIntPipe) templateId: number,
+    @Req() req?: Request,
+  ) {
+    return this.projectQuotation.deleteQuotationTemplate(
+      templateId,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Get("quotations/:quotationId")
+  async getQuotation(
+    @Param("quotationId", ParseIntPipe) quotationId: number,
+    @Req() req?: Request,
+  ) {
+    return this.projectQuotation.getQuotation(
+      quotationId,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Post("quotations/:quotationId/update")
+  async updateQuotation(
+    @Param("quotationId", ParseIntPipe) quotationId: number,
+    @Body() data: UpdateProjectQuotationData,
+    @Req() req?: Request,
+  ) {
+    return this.projectQuotation.updateQuotation(
+      quotationId,
+      data,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Post("quotations/:quotationId/status")
+  async updateQuotationStatus(
+    @Param("quotationId", ParseIntPipe) quotationId: number,
+    @Body() data: UpdateQuotationStatusData,
+    @Req() req?: Request,
+  ) {
+    return this.projectQuotation.updateQuotationStatus(
+      quotationId,
+      data?.status,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Post("quotations/:quotationId/clone")
+  async cloneQuotation(
+    @Param("quotationId", ParseIntPipe) quotationId: number,
+    @Body() data: CloneProjectQuotationData,
+    @Req() req?: Request,
+  ) {
+    return this.projectQuotation.cloneQuotation(
+      quotationId,
+      data,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Post("quotations/:quotationId/apply-baseline")
+  async applyQuotationBaseline(
+    @Param("quotationId", ParseIntPipe) quotationId: number,
+    @Body() data: ApplyQuotationBaselineData,
+    @Req() req?: Request,
+  ) {
+    return this.projectQuotation.applyBaseline(
+      quotationId,
+      data,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Post("quotations/:quotationId/export-excel")
+  async exportQuotationExcel(
+    @Param("quotationId", ParseIntPipe) quotationId: number,
+    @Req() req?: Request,
+  ) {
+    return this.projectQuotation.exportQuotationExcel(
+      quotationId,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Post("quotations/:quotationId/delete")
+  async deleteQuotation(
+    @Param("quotationId", ParseIntPipe) quotationId: number,
+    @Req() req?: Request,
+  ) {
+    return this.projectQuotation.deleteQuotation(
+      quotationId,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
   @Get(":id/overview")
   async getProjectOverview(
     @Param("id", ParseIntPipe) id: number,
@@ -330,6 +456,67 @@ export class ProjectController {
     @Req() req?: Request,
   ) {
     return this.projectOverview.createExpense(
+      id,
+      data,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Get(":id/cost-config")
+  async getCostConfig(
+    @Param("id", ParseIntPipe) id: number,
+    @Req() req?: Request,
+  ) {
+    return this.projectQuotation.getCostConfig(
+      id,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Post(":id/cost-config/update")
+  async updateCostConfig(
+    @Param("id", ParseIntPipe) id: number,
+    @Body() data: UpdateProjectCostConfigData,
+    @Req() req?: Request,
+  ) {
+    return this.projectQuotation.updateCostConfig(
+      id,
+      data,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Post(":id/cost-config/apply-profile")
+  async applyCostConfigProfile(
+    @Param("id", ParseIntPipe) id: number,
+    @Body() data: ApplyCostConfigProfileData,
+    @Req() req?: Request,
+  ) {
+    return this.projectQuotation.applyCostConfigProfile(
+      id,
+      data?.profileCode,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Get(":id/quotations")
+  async listQuotations(
+    @Param("id", ParseIntPipe) id: number,
+    @Req() req?: Request,
+  ) {
+    return this.projectQuotation.listQuotations(
+      id,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Post(":id/quotations/create")
+  async createQuotation(
+    @Param("id", ParseIntPipe) id: number,
+    @Body() data: CreateProjectQuotationData,
+    @Req() req?: Request,
+  ) {
+    return this.projectQuotation.createQuotation(
       id,
       data,
       Number((req as any)?.user?.sub),

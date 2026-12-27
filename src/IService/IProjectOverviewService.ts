@@ -1,4 +1,8 @@
 import type { ProjectData } from "./IProjectService";
+import type {
+  OverviewQuotationSummaryData,
+  ProjectCostConfigData,
+} from "./IProjectQuotationService";
 
 export type MilestoneStatus = "UPCOMING" | "IN_PROGRESS" | "COMPLETED" | "DELAYED";
 export type MilestoneProgressMode = "AUTO_FROM_TASKS" | "MANUAL";
@@ -150,4 +154,6 @@ export interface ProjectOverviewData {
   milestones: MilestoneItemData[];
   budgetSummary: BudgetSummaryData;
   taskSummary: TaskSummaryData;
+  costConfig: ProjectCostConfigData;
+  quotationSummary: OverviewQuotationSummaryData;
 }

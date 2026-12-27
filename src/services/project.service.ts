@@ -21,6 +21,11 @@ import {
 import { ResourceAuthzService } from "./Auth/resource-authz.service";
 import { NotificationService } from "./Notification/notification.service";
 import { parseOptionalDate } from "./Project/project-overview.service";
+import {
+  PROJECT_PROFILE_CODES,
+  PROJECT_PROFILE_PRESETS,
+} from "./Project/project-quotation.presets";
+import type { ProjectProfileCode } from "../IService/IProjectQuotationService";
 
 @Injectable()
 export class ProjectServices implements IprojectService {
@@ -193,6 +198,8 @@ export class ProjectServices implements IprojectService {
           status: true,
           progress: true,
           budget: true,
+          contractValue: true,
+          currency: true,
           expectedPersonnel: true,
           imageUrl: true,
           description: true,
@@ -211,6 +218,9 @@ export class ProjectServices implements IprojectService {
       data: projects.map((project) => ({
         ...project,
         budget: project.budget.toNumber(),
+        contractValue:
+          project.contractValue != null ? Number(project.contractValue) : null,
+        currency: project.currency ?? "VND",
         imageUrl: project.imageUrl ?? undefined,
         startDate: project.startDate?.toISOString() ?? null,
         plannedEndDate: project.plannedEndDate?.toISOString() ?? null,
@@ -243,6 +253,8 @@ export class ProjectServices implements IprojectService {
         status: true,
         progress: true,
         budget: true,
+        contractValue: true,
+        currency: true,
         expectedPersonnel: true,
         imageUrl: true,
         description: true,
@@ -262,6 +274,9 @@ export class ProjectServices implements IprojectService {
     return {
       ...project,
       budget: project.budget.toNumber(),
+      contractValue:
+        project.contractValue != null ? Number(project.contractValue) : null,
+      currency: project.currency ?? "VND",
       imageUrl: project.imageUrl ?? undefined,
       startDate: project.startDate?.toISOString() ?? null,
       plannedEndDate: project.plannedEndDate?.toISOString() ?? null,
@@ -306,6 +321,31 @@ export class ProjectServices implements IprojectService {
     if (!Number.isFinite(budget) || budget < 0) {
       throw new BadRequestException("Budget must be a non-negative number");
     }
+    let contractValue: number | null | undefined;
+    if (data.contractValue !== undefined) {
+      if (data.contractValue === null) {
+        contractValue = null;
+      } else {
+        const parsedContract = Number(data.contractValue);
+        if (!Number.isFinite(parsedContract) || parsedContract < 0) {
+          throw new BadRequestException(
+            "Contract value must be a non-negative number",
+          );
+        }
+        contractValue = Math.round((parsedContract + Number.EPSILON) * 100) / 100;
+      }
+    }
+    let currency: string | undefined;
+    if (data.currency !== undefined) {
+      if (
+        typeof data.currency !== "string" ||
+        !data.currency.trim() ||
+        data.currency.trim().length > 10
+      ) {
+        throw new BadRequestException("Currency must be 1 to 10 characters");
+      }
+      currency = data.currency.trim().toUpperCase();
+    }
     if (!Number.isInteger(expectedPersonnel) || expectedPersonnel < 1) {
       throw new BadRequestException(
         "Expected personnel must be a positive integer",
@@ -331,6 +371,8 @@ export class ProjectServices implements IprojectService {
       status,
       progress,
       budget,
+      ...(contractValue !== undefined ? { contractValue } : {}),
+      ...(currency !== undefined ? { currency } : {}),
       expectedPersonnel,
       imageUrl: data.imageUrl?.trim() || null,
       ...(data.description !== undefined
@@ -379,12 +421,27 @@ export class ProjectServices implements IprojectService {
     const managerIds = await this.validateMemberIds(data.managerIds, "managerIds");
     const participantIds = await this.validateMemberIds(data.participantIds, "participantIds");
 
+    let profilePreset: (typeof PROJECT_PROFILE_PRESETS)[ProjectProfileCode] | undefined;
+    if (data.profileCode !== undefined) {
+      if (
+        typeof data.profileCode !== "string" ||
+        !PROJECT_PROFILE_CODES.includes(data.profileCode as ProjectProfileCode)
+      ) {
+        throw new BadRequestException("Invalid profileCode");
+      }
+      profilePreset =
+        PROJECT_PROFILE_PRESETS[data.profileCode as ProjectProfileCode];
+    }
+
     try {
       const created = await this.prisma.project.create({
         data: {
           ...projectData,
           ...(managerIds !== undefined ? { managerIds } : {}),
           ...(participantIds !== undefined ? { participantIds } : {}),
+          ...(profilePreset
+            ? { costConfig: { create: { ...profilePreset } } }
+            : {}),
           createdBy: actor.userId,
         },
       });
@@ -542,6 +599,8 @@ export class ProjectServices implements IprojectService {
           status: true,
           progress: true,
           budget: true,
+          contractValue: true,
+          currency: true,
           expectedPersonnel: true,
           imageUrl: true,
           description: true,
@@ -563,6 +622,9 @@ export class ProjectServices implements IprojectService {
       return {
         ...updated,
         budget: updated.budget.toNumber(),
+        contractValue:
+          updated.contractValue != null ? Number(updated.contractValue) : null,
+        currency: updated.currency ?? "VND",
         imageUrl: updated.imageUrl ?? undefined,
         startDate: updated.startDate?.toISOString() ?? null,
         plannedEndDate: updated.plannedEndDate?.toISOString() ?? null,

@@ -1,3 +1,5 @@
+import type { ProjectProfileCode } from "./IProjectQuotationService";
+
 export interface CreateProjectData {
   name: string;
   projectCode: string;
@@ -5,6 +7,9 @@ export interface CreateProjectData {
   status?: string;
   progress?: number;
   budget?: number;
+  contractValue?: number | null;
+  currency?: string;
+  profileCode?: ProjectProfileCode;
   expectedPersonnel?: number;
   imageUrl?: string;
   description?: string | null;
@@ -14,7 +19,8 @@ export interface CreateProjectData {
   participantIds?: number[];
 }
 
-export interface ProjectData extends Omit<CreateProjectData, "managerIds" | "participantIds"> {
+export interface ProjectData
+  extends Omit<CreateProjectData, "managerIds" | "participantIds" | "profileCode"> {
   id: number;
   description?: string | null;
   createdBy?: number;

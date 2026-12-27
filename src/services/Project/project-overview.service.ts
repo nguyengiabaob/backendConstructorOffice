@@ -27,6 +27,11 @@ import type {
   UpdateMilestoneData,
 } from "../../IService/IProjectOverviewService";
 import { ResourceAuthzService } from "../Auth/resource-authz.service";
+import {
+  buildDefaultCostConfigData,
+  computeQuotationOverviewSummary,
+  mapCostConfigRow,
+} from "./project-quotation.service";
 
 const MAX_INT32 = 2147483647;
 const MILESTONE_STATUSES: readonly MilestoneStatus[] = [
@@ -743,7 +748,15 @@ export class ProjectOverviewService {
     this.assertPositiveInt(projectId, "Project ID");
     await this.authz.assertProjectAccess(actor, projectId, "read");
 
-    const [project, milestones, allocations, expenses, tasks] = await Promise.all([
+    const [
+      project,
+      milestones,
+      allocations,
+      expenses,
+      tasks,
+      costConfigRow,
+      quotations,
+    ] = await Promise.all([
       this.prisma.project.findUnique({
         where: { id: projectId, isDelete: false },
         select: {
@@ -754,6 +767,8 @@ export class ProjectOverviewService {
           status: true,
           progress: true,
           budget: true,
+          contractValue: true,
+          currency: true,
           expectedPersonnel: true,
           imageUrl: true,
           description: true,
@@ -787,6 +802,24 @@ export class ProjectOverviewService {
           dueDate: true,
         },
       }),
+      (this.prisma as any).projectCostConfig?.findUnique
+        ? (this.prisma as any).projectCostConfig.findUnique({
+            where: { projectId },
+          })
+        : Promise.resolve(null),
+      (this.prisma as any).projectQuotation?.findMany
+        ? (this.prisma as any).projectQuotation.findMany({
+            where: { projectId },
+            select: {
+              id: true,
+              code: true,
+              version: true,
+              status: true,
+              grandTotal: true,
+              updatedAt: true,
+            },
+          })
+        : Promise.resolve([]),
     ]);
 
     if (!project) {
@@ -805,6 +838,19 @@ export class ProjectOverviewService {
       expenses as ExpenseCalcInput[],
     );
     const taskSummary = computeTaskSummary(tasks, now);
+    const contractValue =
+      project.contractValue != null
+        ? roundMoney(Number(project.contractValue))
+        : null;
+    const currency = project.currency ?? "VND";
+    const costConfig = costConfigRow
+      ? mapCostConfigRow(costConfigRow)
+      : buildDefaultCostConfigData(projectId, "CUSTOM");
+    const quotationSummary = computeQuotationOverviewSummary(
+      quotations ?? [],
+      contractValue,
+      budgetSummary.totalBudget,
+    );
 
     const projectData: ProjectData = {
       id: project.id,
@@ -814,6 +860,8 @@ export class ProjectOverviewService {
       status: project.status,
       progress: weightedProgress ?? project.progress,
       budget: Number(project.budget),
+      contractValue,
+      currency,
       expectedPersonnel: project.expectedPersonnel,
       imageUrl: project.imageUrl ?? undefined,
       description: project.description,
@@ -831,6 +879,8 @@ export class ProjectOverviewService {
       milestones: computedMilestones,
       budgetSummary,
       taskSummary,
+      costConfig,
+      quotationSummary,
     };
   }
 
