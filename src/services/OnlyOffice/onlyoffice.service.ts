@@ -82,21 +82,7 @@ export class OnlyOfficeService {
   }
 
   private async isQuotationExportOrReadOnlyFile(file: any): Promise<boolean> {
-    if (file?.isReadOnly === true || file?.isSuperseded === true) return true;
-    if (
-      file?.previewMetaJson &&
-      typeof file.previewMetaJson === "object" &&
-      (file.previewMetaJson as Record<string, unknown>).quotationExport === true
-    ) {
-      return true;
-    }
-    if ((this.prisma as any).projectQuotation?.count) {
-      const linkedCount = await (this.prisma as any).projectQuotation.count({
-        where: { exportedFileId: file.id },
-      });
-      if (linkedCount > 0) return true;
-    }
-    return false;
+    return this.authz.isQuotationExportFile(file, this.prisma);
   }
 
   private async hasWriteAccess(actor: { userId: number; role: "USER" | "ADMIN" }, fileId: number): Promise<boolean> {

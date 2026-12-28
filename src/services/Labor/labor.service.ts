@@ -1957,7 +1957,7 @@ export class LaborService {
           }, 0),
         );
 
-        return tx.laborSettlement.create({
+        const row = await tx.laborSettlement.create({
           data: {
             code,
             projectId,
@@ -1975,22 +1975,22 @@ export class LaborService {
             allocation: { select: { name: true, categoryCode: true } },
           },
         });
-      });
-
-      await writeFinancialAuditLog(this.prisma, {
-        projectId,
-        entityType: "LABOR_SETTLEMENT",
-        entityId: created.id,
-        action: "CREATE",
-        actorId: actor.userId,
-        beforeJson: null,
-        afterJson: {
-          id: created.id,
-          code: created.code,
-          settlementType: created.settlementType,
-          totalAmount: round2(Number(created.totalAmount ?? 0)),
-          status: created.status,
-        },
+        await writeFinancialAuditLog(tx, {
+          projectId,
+          entityType: "LABOR_SETTLEMENT",
+          entityId: row.id,
+          action: "CREATE",
+          actorId: actor.userId,
+          beforeJson: null,
+          afterJson: {
+            id: row.id,
+            code: row.code,
+            settlementType: row.settlementType,
+            totalAmount: round2(Number(row.totalAmount ?? 0)),
+            status: row.status,
+          },
+        });
+        return row;
       });
 
       return this.mapSettlement(created, costConfig);
@@ -2003,6 +2003,7 @@ export class LaborService {
     settlementId: number,
     status: Exclude<SettlementStatus, "DRAFT">,
     actorUserId?: number,
+    afterInTx?: (tx: any) => Promise<void>,
   ): Promise<LaborSettlementItem> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(settlementId, "Settlement ID");
@@ -2116,6 +2117,7 @@ export class LaborService {
             voidedExpenseIds: linkedExpenses.map((e) => e.id),
           },
         });
+        if (afterInTx) await afterInTx(tx);
         return tx.laborSettlement.findUnique({
           where: { id: existing.id },
           include: {
@@ -2176,6 +2178,7 @@ export class LaborService {
         beforeJson: { status: existing.status, totalAmount },
         afterJson: { status, totalAmount },
       });
+      if (afterInTx) await afterInTx(tx);
 
       return tx.laborSettlement.findUnique({
         where: { id: existing.id },
@@ -2673,41 +2676,45 @@ export class LaborService {
 
     const costConfig = await this.getProjectCostConfig(subcontract.projectId);
 
-    const created = await this.prisma.subcontractAcceptance.create({
-      data: {
-        subcontractId,
-        milestoneId,
-        acceptanceDate,
-        acceptedQty: calc.acceptedQty,
-        acceptedPct: calc.acceptedPct,
-        grossAmount: calc.grossAmount,
-        retentionAmount: calc.retentionAmount,
-        netPayable: calc.netPayable,
-        status: "DRAFT",
-        acceptanceFileId,
-        note: this.parseOptionalString(data.note, "note") ?? null,
-        createdBy: actor.userId,
-      },
-      include: {
-        milestone: { select: { code: true, title: true } },
-      },
-    });
+    const created = await (this.prisma as any).$transaction(async (tx: any) => {
+      const row = await tx.subcontractAcceptance.create({
+        data: {
+          subcontractId,
+          milestoneId,
+          acceptanceDate,
+          acceptedQty: calc.acceptedQty,
+          acceptedPct: calc.acceptedPct,
+          grossAmount: calc.grossAmount,
+          retentionAmount: calc.retentionAmount,
+          netPayable: calc.netPayable,
+          status: "DRAFT",
+          acceptanceFileId,
+          note: this.parseOptionalString(data.note, "note") ?? null,
+          createdBy: actor.userId,
+        },
+        include: {
+          milestone: { select: { code: true, title: true } },
+        },
+      });
 
-    await writeFinancialAuditLog(this.prisma, {
-      projectId: subcontract.projectId,
-      entityType: "SUBCONTRACT_ACCEPTANCE",
-      entityId: created.id,
-      action: "CREATE",
-      actorId: actor.userId,
-      beforeJson: null,
-      afterJson: {
-        id: created.id,
-        subcontractId,
-        grossAmount: calc.grossAmount,
-        retentionAmount: calc.retentionAmount,
-        netPayable: calc.netPayable,
-        status: created.status,
-      },
+      await writeFinancialAuditLog(tx, {
+        projectId: subcontract.projectId,
+        entityType: "SUBCONTRACT_ACCEPTANCE",
+        entityId: row.id,
+        action: "CREATE",
+        actorId: actor.userId,
+        beforeJson: null,
+        afterJson: {
+          id: row.id,
+          subcontractId,
+          grossAmount: calc.grossAmount,
+          retentionAmount: calc.retentionAmount,
+          netPayable: calc.netPayable,
+          status: row.status,
+        },
+      });
+
+      return row;
     });
 
     return this.mapAcceptance(created, costConfig);
@@ -2717,6 +2724,7 @@ export class LaborService {
     acceptanceId: number,
     status: Exclude<SettlementStatus, "DRAFT">,
     actorUserId?: number,
+    afterInTx?: (tx: any) => Promise<void>,
   ): Promise<SubcontractAcceptanceItem> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(acceptanceId, "Acceptance ID");
@@ -2876,6 +2884,7 @@ export class LaborService {
             voidedExpenseIds: linkedExpenses.map((e) => e.id),
           },
         });
+        if (afterInTx) await afterInTx(tx);
         return tx.subcontractAcceptance.findUnique({
           where: { id: existing.id },
           include: {
@@ -2938,6 +2947,7 @@ export class LaborService {
         beforeJson: { status: existing.status, grossAmount, netPayable },
         afterJson: { status, grossAmount, netPayable },
       });
+      if (afterInTx) await afterInTx(tx);
 
       return tx.subcontractAcceptance.findUnique({
         where: { id: existing.id },

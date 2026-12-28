@@ -307,8 +307,8 @@ export interface PortfolioProjectRow {
   actualCost: number;
   committedCost: number;
   actualVatTotal: number;
-  cpi: number | null;
-  eac: number | null;
+  cpi?: number | null;
+  eac?: number | null;
   projectedMargin?: number | null;
   healthStatus: ProjectHealthStatus;
   activeWorkersCount: number;

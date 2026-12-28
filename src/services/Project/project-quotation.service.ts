@@ -1506,24 +1506,27 @@ export class ProjectQuotationService {
     }
 
     const baseDefaults = PROJECT_PROFILE_PRESETS.CUSTOM;
-    const saved = await (this.prisma as any).projectCostConfig.upsert({
-      where: { projectId },
-      create: {
+    const mapped = await (this.prisma as any).$transaction(async (tx: any) => {
+      const saved = await tx.projectCostConfig.upsert({
+        where: { projectId },
+        create: {
+          projectId,
+          ...baseDefaults,
+          ...patch,
+        },
+        update: patch,
+      });
+      const result = mapCostConfigRow(saved);
+      await writeFinancialAuditLog(tx, {
         projectId,
-        ...baseDefaults,
-        ...patch,
-      },
-      update: patch,
-    });
-    const mapped = mapCostConfigRow(saved);
-    await writeFinancialAuditLog(this.prisma, {
-      projectId,
-      entityType: "PROJECT_COST_CONFIG",
-      entityId: saved.id ?? projectId,
-      action: "UPDATE",
-      actorId: actor.userId,
-      beforeJson: currentConfig,
-      afterJson: mapped,
+        entityType: "PROJECT_COST_CONFIG",
+        entityId: saved.id ?? projectId,
+        action: "UPDATE",
+        actorId: actor.userId,
+        beforeJson: currentConfig,
+        afterJson: result,
+      });
+      return result;
     });
     return mapped;
   }
@@ -1554,26 +1557,29 @@ export class ProjectQuotationService {
       preset.materialCostPolicy,
     );
 
-    const saved = await (this.prisma as any).projectCostConfig.upsert({
-      where: { projectId },
-      create: {
+    const mapped = await (this.prisma as any).$transaction(async (tx: any) => {
+      const saved = await tx.projectCostConfig.upsert({
+        where: { projectId },
+        create: {
+          projectId,
+          ...preset,
+        },
+        update: {
+          ...preset,
+        },
+      });
+      const result = mapCostConfigRow(saved);
+      await writeFinancialAuditLog(tx, {
         projectId,
-        ...preset,
-      },
-      update: {
-        ...preset,
-      },
-    });
-    const mapped = mapCostConfigRow(saved);
-    await writeFinancialAuditLog(this.prisma, {
-      projectId,
-      entityType: "PROJECT_COST_CONFIG",
-      entityId: saved.id ?? projectId,
-      action: "APPLY_PROFILE",
-      actorId: actor.userId,
-      beforeJson: currentConfig,
-      afterJson: mapped,
-      reason: `Applied profile ${code}`,
+        entityType: "PROJECT_COST_CONFIG",
+        entityId: saved.id ?? projectId,
+        action: "APPLY_PROFILE",
+        actorId: actor.userId,
+        beforeJson: currentConfig,
+        afterJson: result,
+        reason: `Applied profile ${code}`,
+      });
+      return result;
     });
     return mapped;
   }
@@ -1977,7 +1983,7 @@ export class ProjectQuotationService {
         const code =
           explicitCode ?? (await this.generateQuotationCode(projectId, tx));
 
-        return tx.projectQuotation.create({
+        const row = await tx.projectQuotation.create({
           data: {
             projectId,
             code,
@@ -2041,23 +2047,23 @@ export class ProjectQuotationService {
             },
           },
         });
-      });
-
-      await writeFinancialAuditLog(this.prisma, {
-        projectId,
-        entityType: "PROJECT_QUOTATION",
-        entityId: created.id,
-        action: "CREATE",
-        actorId: actor.userId,
-        beforeJson: null,
-        afterJson: {
-          id: created.id,
-          code: created.code,
-          status: created.status,
-          subtotalBeforeVat: computed.subtotalBeforeVat,
-          vatAmount: computed.vatAmount,
-          grandTotal: computed.grandTotal,
-        },
+        await writeFinancialAuditLog(tx, {
+          projectId,
+          entityType: "PROJECT_QUOTATION",
+          entityId: row.id,
+          action: "CREATE",
+          actorId: actor.userId,
+          beforeJson: null,
+          afterJson: {
+            id: row.id,
+            code: row.code,
+            status: row.status,
+            subtotalBeforeVat: computed.subtotalBeforeVat,
+            vatAmount: computed.vatAmount,
+            grandTotal: computed.grandTotal,
+          },
+        });
+        return row;
       });
 
       return this.toQuotationDetail(created, costConfig.approvalRequiredAbove);
@@ -2226,7 +2232,7 @@ export class ProjectQuotationService {
         (data.pricingMode !== undefined &&
           data.pricingMode !== existing.pricingMode);
 
-      return tx.projectQuotation.update({
+      const row = await tx.projectQuotation.update({
         where: { id: quotationId },
         data: {
           title,
@@ -2290,30 +2296,31 @@ export class ProjectQuotationService {
           },
         },
       });
+      await writeFinancialAuditLog(tx, {
+        projectId: existing.projectId,
+        entityType: "PROJECT_QUOTATION",
+        entityId: quotationId,
+        action: "UPDATE",
+        actorId: actor.userId,
+        beforeJson: {
+          title: existing.title,
+          subtotalBeforeVat: round2(Number(existing.subtotalBeforeVat ?? 0)),
+          vatAmount: round2(Number(existing.vatAmount ?? 0)),
+          grandTotal: round2(Number(existing.grandTotal ?? 0)),
+        },
+        afterJson: {
+          title,
+          subtotalBeforeVat: computed.subtotalBeforeVat,
+          vatAmount: computed.vatAmount,
+          grandTotal: computed.grandTotal,
+        },
+      });
+      return row;
     });
 
     const approvalThreshold = await this.getProjectApprovalThreshold(
       existing.projectId,
     );
-    await writeFinancialAuditLog(this.prisma, {
-      projectId: existing.projectId,
-      entityType: "PROJECT_QUOTATION",
-      entityId: quotationId,
-      action: "UPDATE",
-      actorId: actor.userId,
-      beforeJson: {
-        title: existing.title,
-        subtotalBeforeVat: round2(Number(existing.subtotalBeforeVat ?? 0)),
-        vatAmount: round2(Number(existing.vatAmount ?? 0)),
-        grandTotal: round2(Number(existing.grandTotal ?? 0)),
-      },
-      afterJson: {
-        title,
-        subtotalBeforeVat: computed.subtotalBeforeVat,
-        vatAmount: computed.vatAmount,
-        grandTotal: computed.grandTotal,
-      },
-    });
     return this.toQuotationDetail(updated, approvalThreshold);
   }
 
@@ -2321,6 +2328,7 @@ export class ProjectQuotationService {
     quotationId: number,
     statusInput: unknown,
     actorUserId?: number,
+    afterInTx?: (tx: any) => Promise<void>,
   ): Promise<ProjectQuotationDetail> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(quotationId, "Quotation ID");
@@ -2401,6 +2409,7 @@ export class ProjectQuotationService {
         beforeJson: { status: existing.status, subtotalBeforeVat },
         afterJson: { status: nextStatus, subtotalBeforeVat },
       });
+      if (afterInTx) await afterInTx(tx);
       return this.loadQuotationWithSections(quotationId, tx);
     });
 
@@ -3267,17 +3276,19 @@ export class ProjectQuotationService {
       );
     }
 
-    await (this.prisma as any).projectQuotation.delete({
-      where: { id: quotationId },
-    });
-    await writeFinancialAuditLog(this.prisma, {
-      projectId: existing.projectId,
-      entityType: "PROJECT_QUOTATION",
-      entityId: quotationId,
-      action: "DELETE",
-      actorId: actor.userId,
-      beforeJson: { id: existing.id, code: existing.code, status: existing.status },
-      afterJson: null,
+    await (this.prisma as any).$transaction(async (tx: any) => {
+      await tx.projectQuotation.delete({
+        where: { id: quotationId },
+      });
+      await writeFinancialAuditLog(tx, {
+        projectId: existing.projectId,
+        entityType: "PROJECT_QUOTATION",
+        entityId: quotationId,
+        action: "DELETE",
+        actorId: actor.userId,
+        beforeJson: { id: existing.id, code: existing.code, status: existing.status },
+        afterJson: null,
+      });
     });
     return { deleted: true, id: quotationId };
   }

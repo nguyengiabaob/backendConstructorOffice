@@ -2705,6 +2705,7 @@ export class MaterialService {
   public async postTransaction(
     txId: number,
     actorUserId?: number,
+    afterInTx?: (tx: any) => Promise<void>,
   ): Promise<MaterialTransactionData> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(txId, "Transaction ID");
@@ -2719,7 +2720,9 @@ export class MaterialService {
 
     const posted = await (this.prisma as any).$transaction(async (tx: any) => {
       const fresh = await this.loadFullTransaction(txId, tx);
-      return this.executePostInTx(tx, fresh, actor);
+      const res = await this.executePostInTx(tx, fresh, actor);
+      if (afterInTx) await afterInTx(tx);
+      return res;
     });
     const approvalThreshold = await this.getProjectApprovalThreshold(
       existing.projectId,
@@ -2730,6 +2733,7 @@ export class MaterialService {
   public async cancelTransaction(
     txId: number,
     actorUserId?: number,
+    afterInTx?: (tx: any) => Promise<void>,
   ): Promise<MaterialTransactionData> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(txId, "Transaction ID");
@@ -2754,6 +2758,25 @@ export class MaterialService {
         }
 
         const currentStatus = fresh.status;
+        if (currentStatus === "POSTED") {
+          const approvalThreshold = await this.getProjectApprovalThreshold(
+            fresh.projectId,
+            tx,
+          );
+          const subtotalAmount = round2(Number(fresh.subtotalAmount ?? 0));
+          const freightCost = round2(Number(fresh.freightCost ?? 0));
+          const txNetAmount =
+            fresh.type === "PURCHASE_IMPORT"
+              ? round2(subtotalAmount + freightCost)
+              : subtotalAmount;
+          assertDirectorApprovalIfRequired({
+            approvalRequiredAbove: approvalThreshold,
+            netAmount: txNetAmount,
+            actor,
+            message:
+              "Phiếu vật tư đã ghi sổ vượt ngưỡng phê duyệt — yêu cầu quyền Giám đốc (ADMIN) để hủy phiếu",
+          });
+        }
         const items: any[] = Array.isArray(fresh.items) ? fresh.items : [];
         if (currentStatus === "POSTED" && items.length > 0) {
           await this.lockInventoryRowsInOrder(
@@ -2784,6 +2807,7 @@ export class MaterialService {
             beforeJson: { status: currentStatus, code: fresh.code },
             afterJson: { status: "CANCELLED", code: fresh.code },
           });
+          if (afterInTx) await afterInTx(tx);
           return this.loadFullTransaction(txId, tx);
         }
 
@@ -2908,7 +2932,7 @@ export class MaterialService {
               if (
                 txType === "PURCHASE_IMPORT" ||
                 txType === "SITE_RETURN" ||
-                info.hasPositiveAdj ||
+                txType === "ADJUSTMENT" ||
                 nextQty <= 0
               ) {
                 nextData.avgUnitCost = await this.recomputeStockAvgUnitCost(
@@ -2923,12 +2947,18 @@ export class MaterialService {
                 data: nextData,
               });
             } else if (info.delta > 0) {
+              const recomputedAvg = await this.recomputeStockAvgUnitCost(
+                tx,
+                fresh.locationId,
+                materialId,
+                info.delta,
+              );
               await tx.stockBalance.create({
                 data: {
                   locationId: fresh.locationId,
                   materialId,
                   qtyOnHand: info.delta,
-                  avgUnitCost: 0,
+                  avgUnitCost: recomputedAvg,
                 },
               });
             }
@@ -3045,6 +3075,7 @@ export class MaterialService {
           }
         }
 
+        if (afterInTx) await afterInTx(tx);
         return this.loadFullTransaction(txId, tx);
       },
     );

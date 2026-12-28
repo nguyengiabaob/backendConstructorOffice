@@ -1,4 +1,4 @@
-import { ForbiddenException } from "@nestjs/common";
+import { ConflictException, ForbiddenException } from "@nestjs/common";
 import type { AuthzActor } from "../Auth/resource-authz.service";
 
 export type FinancialAuditEntityType =
@@ -122,19 +122,60 @@ export async function voidAndReverseExpenseInTx(
   const origNet = resolveExpenseNetAmount(original);
   const origVat = resolveExpenseVatAmount(original);
 
-  const voidedExpense = await tx.projectExpense.update({
-    where: { id: original.id },
-    data: {
-      status: "VOIDED",
-      voidedAt: now,
-      voidedById: actorUserId,
-      voidReason: reason,
-    },
-    include: {
-      allocation: { select: { name: true, categoryCode: true } },
-      milestone: { select: { code: true, title: true } },
-    },
-  });
+  if (tx.projectExpense.updateMany) {
+    const claimed = await tx.projectExpense.updateMany({
+      where: {
+        id: original.id,
+        status: { not: "VOIDED" },
+        entryType: "NORMAL",
+      },
+      data: {
+        status: "VOIDED",
+        voidedAt: now,
+        voidedById: actorUserId,
+        voidReason: reason,
+      },
+    });
+    if (claimed.count !== 1) {
+      throw new ConflictException(
+        "Khoản chi đã được hủy (VOIDED) hoặc là bút toán đảo trước đó",
+      );
+    }
+  } else {
+    if (
+      original.status === "VOIDED" ||
+      (original.entryType ?? "NORMAL") !== "NORMAL"
+    ) {
+      throw new ConflictException(
+        "Khoản chi đã được hủy (VOIDED) hoặc là bút toán đảo trước đó",
+      );
+    }
+    await tx.projectExpense.update({
+      where: { id: original.id },
+      data: {
+        status: "VOIDED",
+        voidedAt: now,
+        voidedById: actorUserId,
+        voidReason: reason,
+      },
+    });
+  }
+
+  const voidedExpense = tx.projectExpense.findUnique
+    ? await tx.projectExpense.findUnique({
+        where: { id: original.id },
+        include: {
+          allocation: { select: { name: true, categoryCode: true } },
+          milestone: { select: { code: true, title: true } },
+        },
+      })
+    : {
+        ...original,
+        status: "VOIDED",
+        voidedAt: now,
+        voidedById: actorUserId,
+        voidReason: reason,
+      };
 
   const reversalData = {
     projectId: original.projectId,

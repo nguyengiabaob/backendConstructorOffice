@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
   Optional,
@@ -298,6 +299,37 @@ export class FileService implements IFileService {
               : []),
             { projectId: null, taskId: null, uploadedBy: actor.userId },
           ],
+        });
+      }
+      const restrictedProjectIds =
+        await this.authz.getProjectsWithoutQuotationAccess(actor);
+      if (restrictedProjectIds.length > 0) {
+        const linkedExportIds: number[] =
+          (this.prisma as any).projectQuotation?.findMany
+            ? (
+                await (this.prisma as any).projectQuotation.findMany({
+                  where: {
+                    projectId: { in: restrictedProjectIds },
+                    exportedFileId: { not: null },
+                  },
+                  select: { exportedFileId: true },
+                })
+              )
+                .map((q: any) => Number(q.exportedFileId))
+                .filter((id: number) => Number.isSafeInteger(id) && id > 0)
+            : [];
+        andFilters.push({
+          NOT: {
+            OR: [
+              {
+                projectId: { in: restrictedProjectIds },
+                isReadOnly: true,
+              },
+              ...(linkedExportIds.length > 0
+                ? [{ id: { in: linkedExportIds } }]
+                : []),
+            ],
+          },
         });
       }
     }
@@ -758,6 +790,11 @@ export class FileService implements IFileService {
       await this.authz.assertFileAccess(actor, fileId, "write", db);
       const file = await db.file.findFirst({ where: { id: fileId } });
       if (!file) throw new NotFoundException("File not found");
+      if ((file as any).isReadOnly === true) {
+        throw new ForbiddenException(
+          "Không thể chỉnh sửa file chỉ đọc (read-only)",
+        );
+      }
       let task: { id: number; projectId: number } | null = null;
       let folder: { id: number; projectId: number | null; taskId: number | null } | null = null;
 
@@ -860,6 +897,11 @@ export class FileService implements IFileService {
     await this.authz.assertFileAccess(actor, fileId, "write");
     const file = await this.prisma.file.findFirst({ where: { id: fileId } });
     if (!file) throw new NotFoundException("File not found");
+    if ((file as any).isReadOnly === true) {
+      throw new ForbiddenException(
+        "Không thể xóa file chỉ đọc (read-only)",
+      );
+    }
     if (file.url && !/^https?:\/\//i.test(file.url)) {
       resolveStoredUploadPath(UPLOAD_DIR, file.url, "File path");
     }

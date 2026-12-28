@@ -2131,14 +2131,14 @@ export class ProjectOverviewService {
               contractValueVat: pnl.contractValueVat,
               contractValueGross: pnl.contractValueGross,
               projectedMargin: pnl.projectedMargin,
+              cpi: pnl.cpi,
+              eac: pnl.eac,
             }
           : {}),
         budget: pnl.budgetBaseline,
         actualCost: pnl.actualCost,
         committedCost: pnl.committedCost,
         actualVatTotal: pnl.actualVatTotal,
-        cpi: pnl.cpi,
-        eac: pnl.eac,
         healthStatus: pnl.healthStatus,
         activeWorkersCount: projWorkerIds.size,
         lowStockCount: pMatSummary.lowStockCount,
@@ -2157,24 +2157,26 @@ export class ProjectOverviewService {
           message: `Dự án ${p.name} vượt ngân sách dự toán.`,
         });
       }
-      if (pnl.cpi != null && pnl.cpi < 0.9) {
-        alerts.push({
-          projectId: p.id,
-          projectCode: p.projectCode,
-          projectName: p.name,
-          severity: "danger",
-          category: "EVM",
-          message: `Dự án ${p.name} có CPI báo động (${pnl.cpi}).`,
-        });
-      } else if (pnl.cpi != null && pnl.cpi < 1.0) {
-        alerts.push({
-          projectId: p.id,
-          projectCode: p.projectCode,
-          projectName: p.name,
-          severity: "warning",
-          category: "EVM",
-          message: `Dự án ${p.name} có CPI dưới chuẩn (${pnl.cpi}).`,
-        });
+      if (canViewMargin) {
+        if (pnl.cpi != null && pnl.cpi < 0.9) {
+          alerts.push({
+            projectId: p.id,
+            projectCode: p.projectCode,
+            projectName: p.name,
+            severity: "danger",
+            category: "EVM",
+            message: `Dự án ${p.name} có CPI báo động (${pnl.cpi}).`,
+          });
+        } else if (pnl.cpi != null && pnl.cpi < 1.0) {
+          alerts.push({
+            projectId: p.id,
+            projectCode: p.projectCode,
+            projectName: p.name,
+            severity: "warning",
+            category: "EVM",
+            message: `Dự án ${p.name} có CPI dưới chuẩn (${pnl.cpi}).`,
+          });
+        }
       }
       if (pMatSummary.overPlanCount > 0 || pMatSummary.lowStockCount > 0) {
         alerts.push({
@@ -2776,48 +2778,52 @@ export class ProjectOverviewService {
       });
     }
 
-    const created = await this.prisma.projectExpense.create({
-      data: {
-        projectId,
-        allocationId: values.allocationId!,
-        milestoneId: values.milestoneId ?? null,
-        amount: netAmount,
-        subtotalNet: netAmount,
-        vatAmount: values.vatAmount ?? 0,
-        status: targetStatus,
-        entryType: "NORMAL",
-        spentDate: values.spentDate!,
-        vendor: values.vendor ?? null,
-        description: values.description ?? null,
-        receiptFileId: values.receiptFileId ?? null,
-        createdBy: actor.userId,
-      },
-      include: {
-        allocation: { select: { name: true, categoryCode: true } },
-        milestone: { select: { code: true, title: true } },
-      },
-    });
+    const created = await this.prisma.$transaction(async (tx) => {
+      const row = await tx.projectExpense.create({
+        data: {
+          projectId,
+          allocationId: values.allocationId!,
+          milestoneId: values.milestoneId ?? null,
+          amount: netAmount,
+          subtotalNet: netAmount,
+          vatAmount: values.vatAmount ?? 0,
+          status: targetStatus,
+          entryType: "NORMAL",
+          spentDate: values.spentDate!,
+          vendor: values.vendor ?? null,
+          description: values.description ?? null,
+          receiptFileId: values.receiptFileId ?? null,
+          createdBy: actor.userId,
+        },
+        include: {
+          allocation: { select: { name: true, categoryCode: true } },
+          milestone: { select: { code: true, title: true } },
+        },
+      });
 
-    await writeFinancialAuditLog(this.prisma, {
-      projectId,
-      entityType: "PROJECT_EXPENSE",
-      entityId: created.id,
-      action:
-        targetStatus === "PAID"
-          ? "CREATE_AND_PAY"
-          : targetStatus === "APPROVED"
-            ? "CREATE_AND_APPROVE"
-            : "CREATE",
-      actorId: actor.userId,
-      beforeJson: null,
-      afterJson: {
-        id: created.id,
-        allocationId: created.allocationId,
-        amount: netAmount,
-        subtotalNet: netAmount,
-        vatAmount: values.vatAmount ?? 0,
-        status: targetStatus,
-      },
+      await writeFinancialAuditLog(tx, {
+        projectId,
+        entityType: "PROJECT_EXPENSE",
+        entityId: row.id,
+        action:
+          targetStatus === "PAID"
+            ? "CREATE_AND_PAY"
+            : targetStatus === "APPROVED"
+              ? "CREATE_AND_APPROVE"
+              : "CREATE",
+        actorId: actor.userId,
+        beforeJson: null,
+        afterJson: {
+          id: row.id,
+          allocationId: row.allocationId,
+          amount: netAmount,
+          subtotalNet: netAmount,
+          vatAmount: values.vatAmount ?? 0,
+          status: targetStatus,
+        },
+      });
+
+      return row;
     });
 
     return this.toExpenseItem(created, approvalThreshold);
@@ -2827,6 +2833,7 @@ export class ProjectOverviewService {
     expenseId: number,
     data: UpdateExpenseData,
     actorUserId?: number,
+    afterInTx?: (tx: any) => Promise<void>,
   ): Promise<ExpenseItemData> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(expenseId, "Expense ID");
@@ -2878,13 +2885,22 @@ export class ProjectOverviewService {
       values.receiptFileId,
     );
 
+    const existingNet = resolveExpenseNetAmount(existing);
     const nextStatus = values.status ?? existing.status;
     const nextNetAmount =
-      values.subtotalNet ?? values.amount ?? resolveExpenseNetAmount(existing);
+      values.subtotalNet ?? values.amount ?? existingNet;
     const approvalThreshold = await this.getProjectApprovalThreshold(
       existing.projectId,
     );
-    if (nextStatus === "APPROVED" || nextStatus === "PAID") {
+    if (existing.status === "APPROVED") {
+      assertDirectorApprovalIfRequired({
+        approvalRequiredAbove: approvalThreshold,
+        netAmount: Math.max(Math.abs(existingNet), Math.abs(nextNetAmount)),
+        actor,
+        message:
+          "Khoản chi đã duyệt vượt ngưỡng phê duyệt — yêu cầu quyền Giám đốc (ADMIN) để chỉnh sửa hoặc thay đổi trạng thái",
+      });
+    } else if (nextStatus === "APPROVED" || nextStatus === "PAID") {
       assertDirectorApprovalIfRequired({
         approvalRequiredAbove: approvalThreshold,
         netAmount: nextNetAmount,
@@ -2894,41 +2910,45 @@ export class ProjectOverviewService {
       });
     }
 
-    const updated = await this.prisma.projectExpense.update({
-      where: { id: expenseId },
-      data: values,
-      include: {
-        allocation: { select: { name: true, categoryCode: true } },
-        milestone: { select: { code: true, title: true } },
-      },
-    });
-
     const action =
       values.status === "PAID"
         ? "PAY"
         : values.status === "APPROVED" && existing.status !== "APPROVED"
           ? "APPROVE"
           : "UPDATE";
-    await writeFinancialAuditLog(this.prisma, {
-      projectId: existing.projectId,
-      entityType: "PROJECT_EXPENSE",
-      entityId: expenseId,
-      action,
-      actorId: actor.userId,
-      beforeJson: {
-        allocationId: existing.allocationId,
-        amount: roundMoney(Number(existing.amount ?? 0)),
-        subtotalNet: resolveExpenseNetAmount(existing),
-        vatAmount: resolveExpenseVatAmount(existing),
-        status: existing.status,
-      },
-      afterJson: {
-        allocationId: updated.allocationId,
-        amount: roundMoney(Number(updated.amount ?? 0)),
-        subtotalNet: resolveExpenseNetAmount(updated),
-        vatAmount: resolveExpenseVatAmount(updated),
-        status: updated.status,
-      },
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const row = await tx.projectExpense.update({
+        where: { id: expenseId },
+        data: values,
+        include: {
+          allocation: { select: { name: true, categoryCode: true } },
+          milestone: { select: { code: true, title: true } },
+        },
+      });
+
+      await writeFinancialAuditLog(tx, {
+        projectId: existing.projectId,
+        entityType: "PROJECT_EXPENSE",
+        entityId: expenseId,
+        action,
+        actorId: actor.userId,
+        beforeJson: {
+          allocationId: existing.allocationId,
+          amount: roundMoney(Number(existing.amount ?? 0)),
+          subtotalNet: existingNet,
+          vatAmount: resolveExpenseVatAmount(existing),
+          status: existing.status,
+        },
+        afterJson: {
+          allocationId: row.allocationId,
+          amount: roundMoney(Number(row.amount ?? 0)),
+          subtotalNet: resolveExpenseNetAmount(row),
+          vatAmount: resolveExpenseVatAmount(row),
+          status: row.status,
+        },
+      });
+      if (afterInTx) await afterInTx(tx);
+      return row;
     });
 
     return this.toExpenseItem(updated, approvalThreshold);
@@ -2939,6 +2959,7 @@ export class ProjectOverviewService {
     expenseId: number,
     reasonInput: unknown,
     actorUserId?: number,
+    afterInTx?: (tx: any) => Promise<void>,
   ): Promise<VoidExpenseResult> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(projectId, "Project ID");
@@ -2992,7 +3013,40 @@ export class ProjectOverviewService {
     }
 
     const { voidedExpense, reversalExpense } = await this.prisma.$transaction(
-      async (tx) => voidAndReverseExpenseInTx(tx, existing, actor.userId, reason),
+      async (tx) => {
+        const fresh = await tx.projectExpense.findFirst({
+          where: { id: expenseId, projectId, project: { isDelete: false } },
+        });
+        if (!fresh) {
+          throw new NotFoundException("Expense not found");
+        }
+        if (fresh.isAutoGenerated) {
+          throw new BadRequestException(
+            "Khoản chi tự động từ chứng từ nguồn — vui lòng hủy phiếu gốc thay vì hủy trực tiếp khoản chi",
+          );
+        }
+        if (
+          fresh.status === "VOIDED" ||
+          (fresh as any).entryType === "REVERSAL"
+        ) {
+          throw new ConflictException(
+            "Khoản chi đã được hủy (VOIDED) hoặc là bút toán đảo trước đó",
+          );
+        }
+        const freshNet = resolveExpenseNetAmount(fresh);
+        if (fresh.status === "PAID" || fresh.status === "APPROVED") {
+          assertDirectorApprovalIfRequired({
+            approvalRequiredAbove: approvalThreshold,
+            netAmount: freshNet,
+            actor,
+            message:
+              "Khoản chi vượt ngưỡng phê duyệt — yêu cầu quyền Giám đốc (ADMIN) để hủy bút toán",
+          });
+        }
+        const res = await voidAndReverseExpenseInTx(tx, fresh, actor.userId, reason);
+        if (afterInTx) await afterInTx(tx);
+        return res;
+      },
     );
 
     return {
@@ -3036,30 +3090,31 @@ export class ProjectOverviewService {
       );
     }
     if (
-      existing.status === "PAID" ||
-      existing.status === "VOIDED" ||
+      existing.status !== "DRAFT" ||
       (existing as any).entryType === "REVERSAL"
     ) {
       throw new ConflictException(
-        "Không thể xóa khoản chi đã thanh toán (PAID), đã hủy (VOIDED) hoặc bút toán đảo — vui lòng sử dụng thao tác hủy bút toán (void)",
+        "Chỉ có thể xóa khoản chi ở trạng thái nháp (DRAFT) — đối với khoản chi đã duyệt (APPROVED), đã thanh toán (PAID) hoặc đã hủy (VOIDED), vui lòng sử dụng thao tác hủy bút toán (voidExpense)",
       );
     }
 
-    await this.prisma.projectExpense.delete({ where: { id: expenseId } });
-    await writeFinancialAuditLog(this.prisma, {
-      projectId: existing.projectId,
-      entityType: "PROJECT_EXPENSE",
-      entityId: expenseId,
-      action: "DELETE",
-      actorId: actor.userId,
-      beforeJson: {
-        id: existing.id,
-        status: existing.status,
-        amount: roundMoney(Number(existing.amount ?? 0)),
-        subtotalNet: resolveExpenseNetAmount(existing),
-        vatAmount: resolveExpenseVatAmount(existing),
-      },
-      afterJson: null,
+    await this.prisma.$transaction(async (tx) => {
+      await tx.projectExpense.delete({ where: { id: expenseId } });
+      await writeFinancialAuditLog(tx, {
+        projectId: existing.projectId,
+        entityType: "PROJECT_EXPENSE",
+        entityId: expenseId,
+        action: "DELETE",
+        actorId: actor.userId,
+        beforeJson: {
+          id: existing.id,
+          status: existing.status,
+          amount: roundMoney(Number(existing.amount ?? 0)),
+          subtotalNet: resolveExpenseNetAmount(existing),
+          vatAmount: resolveExpenseVatAmount(existing),
+        },
+        afterJson: null,
+      });
     });
     return { deleted: true, id: expenseId };
   }

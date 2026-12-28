@@ -436,6 +436,18 @@ export class FinancialApprovalsService {
 
     let result: any;
     let nextStatus: string;
+    const writeDecisionAuditInTx = async (tx: any) => {
+      await writeFinancialAuditLog(tx, {
+        projectId: pid,
+        entityType: AUDIT_ENTITY_TYPE_MAP[entityType],
+        entityId: eid,
+        action: action === "APPROVE" ? "APPROVAL_APPROVE" : "APPROVAL_REJECT",
+        actorId: actor.userId,
+        beforeJson: null,
+        afterJson: { entityType, entityId: eid, action, status: nextStatus },
+        reason,
+      });
+    };
 
     if (entityType === "QUOTATION") {
       const row = await (this.prisma as any).projectQuotation.findUnique({
@@ -450,6 +462,7 @@ export class FinancialApprovalsService {
         eid,
         nextStatus,
         actor.userId,
+        writeDecisionAuditInTx,
       );
     } else if (entityType === "EXPENSE") {
       const row = await this.prisma.projectExpense.findUnique({
@@ -465,6 +478,7 @@ export class FinancialApprovalsService {
           eid,
           { status: "APPROVED" },
           actor.userId,
+          writeDecisionAuditInTx,
         );
       } else {
         nextStatus = "VOIDED";
@@ -473,6 +487,7 @@ export class FinancialApprovalsService {
           eid,
           reason || "Từ chối phê duyệt khoản chi",
           actor.userId,
+          writeDecisionAuditInTx,
         );
       }
     } else if (entityType === "MATERIAL_TRANSACTION") {
@@ -487,12 +502,17 @@ export class FinancialApprovalsService {
       }
       if (action === "APPROVE") {
         nextStatus = "POSTED";
-        result = await this.materialService.postTransaction(eid, actor.userId);
+        result = await this.materialService.postTransaction(
+          eid,
+          actor.userId,
+          writeDecisionAuditInTx,
+        );
       } else {
         nextStatus = "CANCELLED";
         result = await this.materialService.cancelTransaction(
           eid,
           actor.userId,
+          writeDecisionAuditInTx,
         );
       }
     } else if (entityType === "LABOR_SETTLEMENT") {
@@ -510,6 +530,7 @@ export class FinancialApprovalsService {
         eid,
         nextStatus as "APPROVED" | "CANCELLED",
         actor.userId,
+        writeDecisionAuditInTx,
       );
     } else {
       const row = await (this.prisma as any).subcontractAcceptance.findUnique({
@@ -526,19 +547,9 @@ export class FinancialApprovalsService {
         eid,
         nextStatus as "APPROVED" | "CANCELLED",
         actor.userId,
+        writeDecisionAuditInTx,
       );
     }
-
-    await writeFinancialAuditLog(this.prisma, {
-      projectId: pid,
-      entityType: AUDIT_ENTITY_TYPE_MAP[entityType],
-      entityId: eid,
-      action: action === "APPROVE" ? "APPROVAL_APPROVE" : "APPROVAL_REJECT",
-      actorId: actor.userId,
-      beforeJson: null,
-      afterJson: { entityType, entityId: eid, action, status: nextStatus },
-      reason,
-    });
 
     return {
       entityType,

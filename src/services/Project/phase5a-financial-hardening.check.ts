@@ -1,6 +1,6 @@
 import "reflect-metadata";
 import assert from "node:assert/strict";
-import { ConflictException, ForbiddenException } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException } from "@nestjs/common";
 import { PATH_METADATA } from "@nestjs/common/constants";
 import ExcelJS from "exceljs";
 import type { JwtService } from "@nestjs/jwt";
@@ -10,6 +10,7 @@ import {
   ProjectsFinancialController,
 } from "../../controllers/financial-approvals.controller";
 import type { IFileService } from "../../IService/IFileService";
+import { FileService } from "../File/File.Service";
 import { LaborService } from "../Labor/labor.service";
 import {
   computeExpenseBreakdownBySource,
@@ -381,6 +382,19 @@ function createInMemoryPrisma() {
         Object.assign(row, data, { updatedAt: new Date() });
         return attachExpenseIncludes(row);
       },
+      updateMany: async ({ where, data }: any) => {
+        let count = 0;
+        for (const e of expenses) {
+          if (where?.id !== undefined && e.id !== where.id) continue;
+          if (!matchStatusFilter(e.status, where?.status)) continue;
+          if (where?.entryType !== undefined && e.entryType !== where.entryType) {
+            continue;
+          }
+          Object.assign(e, data, { updatedAt: new Date() });
+          count++;
+        }
+        return { count };
+      },
       upsert: async ({ where, create, update }: any) => {
         const key = where.sourceType_sourceRefId_entryType;
         const found = expenses.find(
@@ -405,7 +419,7 @@ function createInMemoryPrisma() {
     },
     financialAuditLog: {
       create: async ({ data }: any) => {
-        const row = { id: ids.audit++, createdAt: new Date(), ...data };
+        const row = { id: ids.audit++, createdAt: new Date(), inTx: false, ...data };
         auditLogs.push(row);
         return row;
       },
@@ -422,7 +436,14 @@ function createInMemoryPrisma() {
       findMany: async ({ where }: any) =>
         quotations
           .filter((q) => matchInOrEq(q.projectId, where?.projectId))
-          .filter((q) => matchStatusFilter(q.status, where?.status)),
+          .filter((q) => matchStatusFilter(q.status, where?.status))
+          .filter((q) =>
+            where?.exportedFileId === undefined
+              ? true
+              : where.exportedFileId?.not === null
+                ? q.exportedFileId != null
+                : q.exportedFileId === where.exportedFileId,
+          ),
       count: async ({ where }: any) =>
         quotations
           .filter((q) => matchInOrEq(q.projectId, where?.projectId))
@@ -835,6 +856,49 @@ function createInMemoryPrisma() {
         files.find((f) => f.id === where.id) ?? null,
       findUnique: async ({ where }: any) =>
         files.find((f) => f.id === where.id) ?? null,
+      findMany: async ({ where, skip = 0, take }: any) => {
+        const matchFileWhere = (f: any, w: any): boolean => {
+          if (!w || typeof w !== "object") return true;
+          if (w.isSuperseded !== undefined && Boolean(f.isSuperseded) !== w.isSuperseded) {
+            return false;
+          }
+          if (w.isReadOnly !== undefined && Boolean(f.isReadOnly) !== w.isReadOnly) {
+            return false;
+          }
+          if (w.projectId !== undefined && !matchInOrEq(f.projectId, w.projectId)) {
+            return false;
+          }
+          if (w.id !== undefined && !matchInOrEq(f.id, w.id)) {
+            return false;
+          }
+          if (w.uploadedBy !== undefined && f.uploadedBy !== w.uploadedBy) {
+            return false;
+          }
+          if (w.taskId !== undefined && f.taskId !== w.taskId) {
+            return false;
+          }
+          if (w.folderId !== undefined && f.folderId !== w.folderId) {
+            return false;
+          }
+          if (Array.isArray(w.AND)) {
+            if (!w.AND.every((sub: any) => matchFileWhere(f, sub))) return false;
+          }
+          if (Array.isArray(w.OR)) {
+            if (!w.OR.some((sub: any) => matchFileWhere(f, sub))) return false;
+          }
+          if (w.NOT !== undefined) {
+            const notList = Array.isArray(w.NOT) ? w.NOT : [w.NOT];
+            if (notList.some((sub: any) => matchFileWhere(f, sub))) return false;
+          }
+          return true;
+        };
+        const matched = files.filter((f) => matchFileWhere(f, where));
+        return take != null ? matched.slice(skip, skip + take) : matched.slice(skip);
+      },
+      count: async ({ where }: any) => {
+        const matched = await db.file.findMany({ where });
+        return matched.length;
+      },
       create: async ({ data }: any) => {
         const row = {
           id: ids.file++,
@@ -862,10 +926,24 @@ function createInMemoryPrisma() {
         }
         return { count };
       },
+      delete: async ({ where }: any) => {
+        const idx = files.findIndex((x) => x.id === where.id);
+        if (idx >= 0) files.splice(idx, 1);
+      },
     },
     folder: { findFirst: async () => null },
   };
-  db.$transaction = async (fn: (tx: any) => Promise<any>) => fn(db);
+  const txClient: any = {
+    ...db,
+    financialAuditLog: {
+      create: async ({ data }: any) => {
+        const row = { id: ids.audit++, createdAt: new Date(), inTx: true, ...data };
+        auditLogs.push(row);
+        return row;
+      },
+    },
+  };
+  db.$transaction = async (fn: (tx: any) => Promise<any>) => fn(txClient);
 
   return {
     db: db as PrismaService,
@@ -1602,6 +1680,368 @@ async function runPhase5aChecks() {
       ),
     ConflictException,
   );
+
+  // =========================================================================
+  // (g) QC Regression Suite: All 9 Phase 5A Hardening Defects
+  // =========================================================================
+
+  // --- Fix 1: Member-role privilege escalation ---
+  // Reject assigning DIRECTOR via memberRoles
+  await assert.rejects(
+    () =>
+      projectService.updateProjectMemberRoles(
+        10,
+        { memberRoles: { "3": "DIRECTOR" as any } },
+        1,
+      ),
+    BadRequestException,
+  );
+  // Promote user 4 to PM (added to managerIds), then demote back to SITE_ENGINEER (removed from managerIds)
+  const promotedProj = await projectService.updateProjectMemberRoles(
+    10,
+    { memberRoles: { "3": "QS", "4": "PM", "5": "SITE_ENGINEER" } },
+    1,
+  );
+  assert.ok((promotedProj.managerIds as number[]).includes(4));
+  const demotedProj = await projectService.updateProjectMemberRoles(
+    10,
+    { memberRoles: { "3": "QS", "4": "SITE_ENGINEER", "5": "SITE_ENGINEER" } },
+    1,
+  );
+  assert.equal((demotedProj.managerIds as number[]).includes(4), false);
+  assert.ok((demotedProj.participantIds as number[]).includes(4));
+  // Demoted user 4 cannot re-elevate themselves
+  await assert.rejects(
+    () =>
+      projectService.updateProjectMemberRoles(
+        10,
+        { memberRoles: { "4": "PM" } },
+        4,
+      ),
+    ForbiddenException,
+  );
+  // Even if legacy data had user 4 still in managerIds while memberRoles says QS, assertProjectFinancialRole blocks manage
+  state.projects.get(10)!.managerIds = [2, 4];
+  state.projects.get(10)!.memberRoles = { "3": "QS", "4": "QS", "5": "SITE_ENGINEER" };
+  await assert.rejects(
+    () =>
+      projectService.updateProjectPermissions(
+        10,
+        { memberRoles: { "4": "PM" } },
+        4,
+      ),
+    ForbiddenException,
+  );
+  // Restore clean role map for remaining checks
+  await projectService.updateProjectMemberRoles(
+    10,
+    { memberRoles: { "3": "QS", "4": "ACCOUNTANT", "5": "SITE_ENGINEER" } },
+    1,
+  );
+  assert.equal((state.projects.get(10)!.managerIds as number[]).includes(4), false);
+
+  // --- Fix 2: Portfolio EVM (cpi/eac + EVM alerts) hidden from SITE_ENGINEER ---
+  // Create a PAID expense > EV (progress=50%, budget=100M -> EV=50M; spend 80M -> CPI=0.625 < 0.9 -> EVM alert!)
+  const evmTriggerExp = await overviewService.createExpense(
+    10,
+    {
+      allocationId: 1,
+      amount: 80_000_000,
+      status: "PAID",
+      spentDate: "2026-09-18",
+      description: "Trigger EVM CPI alert",
+    },
+    1, // Director
+  );
+  const pmPortfolio = await overviewService.getPortfolioSummary(2);
+  assert.ok(pmPortfolio.projects[0].cpi != null && pmPortfolio.projects[0].cpi < 0.9);
+  assert.ok(pmPortfolio.projects[0].eac != null);
+  assert.ok(pmPortfolio.alerts.some((a) => a.category === "EVM" && a.projectId === 10));
+
+  const sitePortfolioEvm = await overviewService.getPortfolioSummary(5);
+  assert.equal("cpi" in sitePortfolioEvm.projects[0], false);
+  assert.equal("eac" in sitePortfolioEvm.projects[0], false);
+  assert.equal(
+    sitePortfolioEvm.alerts.some((a) => a.category === "EVM" && a.projectId === 10),
+    false,
+  );
+  // Clean up EVM trigger expense via Director void
+  await overviewService.voidExpense(10, evmTriggerExp.id, "Cleanup EVM test", 1);
+
+  // --- Fix 3: deleteExpense strictly DRAFT-only + transactional audit log ---
+  const smallDraft = await overviewService.createExpense(
+    10,
+    {
+      allocationId: 1,
+      amount: 5_000_000,
+      status: "DRAFT",
+      spentDate: "2026-09-19",
+      description: "Draft to delete",
+    },
+    2,
+  );
+  const deletedDraft = await overviewService.deleteExpense(smallDraft.id, 2);
+  assert.equal(deletedDraft.deleted, true);
+
+  const smallApproved = await overviewService.createExpense(
+    10,
+    {
+      allocationId: 1,
+      amount: 10_000_000,
+      status: "APPROVED",
+      spentDate: "2026-09-19",
+      description: "Approved must not hard-delete",
+    },
+    2,
+  );
+  await assert.rejects(
+    () => overviewService.deleteExpense(smallApproved.id, 1),
+    ConflictException,
+  );
+  assert.ok(state.expenses.some((e) => e.id === smallApproved.id));
+
+  // --- Fix 4: updateExpense & voidExpense threshold bypass on APPROVED expenses ---
+  const bigApprovedExp = await overviewService.createExpense(
+    10,
+    {
+      allocationId: 1,
+      amount: 60_000_000,
+      status: "APPROVED",
+      spentDate: "2026-09-20",
+      description: "Above-threshold approved expense",
+    },
+    1, // Director
+  );
+  // PM cannot downgrade APPROVED >= 50M to DRAFT
+  await assert.rejects(
+    () => overviewService.updateExpense(bigApprovedExp.id, { status: "DRAFT" }, 2),
+    (err: any) =>
+      err instanceof ForbiddenException &&
+      (err.getResponse() as any)?.code === "DIRECTOR_APPROVAL_REQUIRED",
+  );
+  // PM cannot lower amount of APPROVED >= 50M to 1 to bypass threshold
+  await assert.rejects(
+    () => overviewService.updateExpense(bigApprovedExp.id, { amount: 1, subtotalNet: 1 }, 2),
+    (err: any) =>
+      err instanceof ForbiddenException &&
+      (err.getResponse() as any)?.code === "DIRECTOR_APPROVAL_REQUIRED",
+  );
+  // PM cannot void APPROVED >= 50M
+  await assert.rejects(
+    () => overviewService.voidExpense(10, bigApprovedExp.id, "PM void attempt", 2),
+    (err: any) =>
+      err instanceof ForbiddenException &&
+      (err.getResponse() as any)?.code === "DIRECTOR_APPROVAL_REQUIRED",
+  );
+  // Director CAN void it
+  await overviewService.voidExpense(10, bigApprovedExp.id, "Director void approved", 1);
+
+  // --- Fix 5: cancelTransaction enforces Director threshold on POSTED transactions ---
+  const bigPostedMatTx = await materialService.createTransaction(
+    10,
+    {
+      type: "PURCHASE_IMPORT",
+      transactionDate: "2026-09-21",
+      postImmediately: true,
+      items: [{ materialId: 20, quantity: 4, unitCost: 15_000_000 }], // 60M >= 50M
+    },
+    1, // Director posts
+  );
+  assert.equal(bigPostedMatTx.status, "POSTED");
+  // PM cannot cancel POSTED >= 50M directly
+  await assert.rejects(
+    () => materialService.cancelTransaction(bigPostedMatTx.id, 2),
+    (err: any) =>
+      err instanceof ForbiddenException &&
+      (err.getResponse() as any)?.code === "DIRECTOR_APPROVAL_REQUIRED",
+  );
+  // PM cannot cancel POSTED >= 50M via unified approvals REJECT
+  await assert.rejects(
+    () =>
+      approvalsService.decideApproval(
+        10,
+        "MATERIAL_TRANSACTION",
+        bigPostedMatTx.id,
+        { action: "REJECT", reason: "Try bypass via approvals" },
+        2,
+      ),
+    (err: any) =>
+      err instanceof ForbiddenException &&
+      (err.getResponse() as any)?.code === "DIRECTOR_APPROVAL_REQUIRED",
+  );
+  // Director CAN reject/cancel via approvals
+  const dirRejectMat = await approvalsService.decideApproval(
+    10,
+    "MATERIAL_TRANSACTION",
+    bigPostedMatTx.id,
+    { action: "REJECT", reason: "Director cancel posted tx" },
+    1,
+  );
+  assert.equal(dirRejectMat.status, "CANCELLED");
+
+  // --- Fix 6: Concurrent voidExpense prevents duplicate REVERSAL rows ---
+  const raceExp = await overviewService.createExpense(
+    10,
+    {
+      allocationId: 1,
+      amount: 12_000_000,
+      status: "PAID",
+      spentDate: "2026-09-22",
+      description: "Race void expense",
+    },
+    2,
+  );
+  const raceResults = await Promise.allSettled([
+    overviewService.voidExpense(10, raceExp.id, "Race void 1", 2),
+    overviewService.voidExpense(10, raceExp.id, "Race void 2", 2),
+  ]);
+  const fulfilledCount = raceResults.filter((r) => r.status === "fulfilled").length;
+  const rejectedResults = raceResults.filter(
+    (r): r is PromiseRejectedResult => r.status === "rejected",
+  );
+  assert.equal(fulfilledCount, 1);
+  assert.equal(rejectedResults.length, 1);
+  assert.ok(rejectedResults[0].reason instanceof ConflictException);
+  const raceReversals = state.expenses.filter(
+    (e) => e.reversedExpenseId === raceExp.id && e.entryType === "REVERSAL",
+  );
+  assert.equal(raceReversals.length, 1);
+
+  // --- Fix 7: ADJUSTMENT cancel restores avgUnitCost when negative adj drained qty to 0 ---
+  const seedMat20 = await materialService.createTransaction(
+    10,
+    {
+      type: "ADJUSTMENT",
+      transactionDate: "2026-09-23",
+      postImmediately: true,
+      items: [{ materialId: 20, quantity: 5, unitCost: 15_000_000 }], // 75M
+    },
+    1,
+  );
+  assert.equal(seedMat20.status, "POSTED");
+  const balAfterSeed = state.stockBalances.find(
+    (b) => b.locationId === 100 && b.materialId === 20,
+  );
+  assert.equal(balAfterSeed.qtyOnHand, 5);
+  assert.equal(balAfterSeed.avgUnitCost, 15_000_000);
+
+  const drainMat20 = await materialService.createTransaction(
+    10,
+    {
+      type: "ADJUSTMENT",
+      transactionDate: "2026-09-24",
+      postImmediately: true,
+      items: [{ materialId: 20, quantity: -5 }], // drains qtyOnHand -> 0, avgUnitCost -> 0
+    },
+    1,
+  );
+  assert.equal(balAfterSeed.qtyOnHand, 0);
+  assert.equal(balAfterSeed.avgUnitCost, 0);
+
+  await materialService.cancelTransaction(drainMat20.id, 1);
+  assert.equal(balAfterSeed.qtyOnHand, 5);
+  assert.equal(balAfterSeed.avgUnitCost, 15_000_000);
+
+  // --- Fix 8: Transactional FinancialAuditLog writes across all 5 services ---
+  // Exercise remaining audit paths: updateCostConfig, applyCostConfigProfile (same policy), updateQuotation, deleteQuotation, createSettlement
+  await quotationService.updateCostConfig(10, { defaultVatPct: 10 }, 1);
+  await quotationService.applyCostConfigProfile(10, "CUSTOM", 1);
+  const tempQ = await quotationService.createQuotation(
+    10,
+    {
+      title: "Temp Quotation for Audit Tx Check",
+      pricingMode: "UNIT_RATE",
+      sections: [
+        {
+          code: "I",
+          title: "Temp",
+          items: [{ name: "Item 1", unit: "m", quantity: 2, unitPrice: 100_000 }],
+        },
+      ],
+    },
+    3,
+  );
+  await quotationService.updateQuotation(tempQ.id, { title: "Temp Updated" }, 3);
+  await quotationService.deleteQuotation(tempQ.id, 2);
+  await laborService.createSettlement(
+    10,
+    {
+      allocationId: 2,
+      settlementType: "DAILY_WAGE",
+      periodStart: "2026-09-01",
+      periodEnd: "2026-09-30",
+    },
+    2,
+  );
+  assert.ok(state.auditLogs.length > 0);
+  const nonTxAudits = state.auditLogs.filter((l) => l.inTx !== true);
+  assert.equal(
+    nonTxAudits.length,
+    0,
+    `Expected all FinancialAuditLog writes to be inside $transaction, found non-tx: ${JSON.stringify(nonTxAudits)}`,
+  );
+
+  // --- Fix 9: Quotation export file RBAC & read-only protection ---
+  const fileService = new FileService(db, {} as JwtService);
+  const normalProjectFile = await (db as any).file.create({
+    data: {
+      key: `normal-${Date.now()}`,
+      projectId: 10,
+      fileName: "site-photo.png",
+      originalName: "site-photo.png",
+      mimeType: "image/png",
+      size: 1024,
+      url: "https://cdn.example.local/site-photo.png",
+      uploadedBy: 2,
+      isReadOnly: false,
+      isSuperseded: false,
+    },
+  });
+  // SITE_ENGINEER (5): listing hides quotation export file2, shows normalProjectFile
+  const siteFiles = await fileService.getFiles({ projectId: 10 }, 5);
+  assert.equal(
+    siteFiles.data.some((f) => f.id === normalProjectFile.id),
+    true,
+  );
+  assert.equal(
+    siteFiles.data.some((f) => f.id === file2.id),
+    false,
+  );
+  // QS (3): listing includes quotation export file2
+  const qsFiles = await fileService.getFiles({ projectId: 10 }, 3);
+  assert.equal(
+    qsFiles.data.some((f) => f.id === file2.id),
+    true,
+  );
+  // SITE_ENGINEER (5): denied (403) on getFile, prepareFileDownload, and OnlyOffice getEditorConfig
+  await assert.rejects(() => fileService.getFile(file2.id, 5), ForbiddenException);
+  await assert.rejects(
+    () => fileService.prepareFileDownload(file2.id, 5),
+    ForbiddenException,
+  );
+  const ooServiceCheck = new OnlyOfficeService(db);
+  await assert.rejects(
+    () => ooServiceCheck.getEditorConfig(file2.id, 5, "vi"),
+    ForbiddenException,
+  );
+  // QS (3) CAN read & prepare download of quotation export file2
+  const qsFileRead = await fileService.getFile(file2.id, 3);
+  assert.equal(qsFileRead.id, file2.id);
+  // User-initiated updateFile & deleteFile blocked (403) on read-only file2 even for ADMIN (1)
+  await assert.rejects(
+    () => fileService.updateFile(file2.id, { fileName: "tampered.xlsx" }, 1),
+    ForbiddenException,
+  );
+  await assert.rejects(
+    () => fileService.deleteFile(file2.id, 1),
+    ForbiddenException,
+  );
+  // Internal system re-export superseding still works cleanly
+  const exp3 = await quotationService.exportQuotationExcel(draftQ.id, 3);
+  assert.equal(file2.isSuperseded, true);
+  const file3 = state.files.find((f) => f.id === exp3.fileId);
+  assert.equal(file3.isReadOnly, true);
+  assert.equal(file3.isSuperseded, false);
 
   console.log("ALL PHASE 5A FINANCIAL HARDENING CHECKS PASSED!");
 }

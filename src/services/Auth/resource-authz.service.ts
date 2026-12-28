@@ -411,6 +411,88 @@ export class ResourceAuthzService {
     return folder;
   }
 
+  async getProjectsWithoutQuotationAccess(actor: AuthzActor): Promise<number[]> {
+    if (actor.role === "ADMIN") return [];
+    const projects = await this.prisma.project.findMany({
+      where: { isDelete: false },
+      select: {
+        id: true,
+        createdBy: true,
+        managerIds: true,
+        participantIds: true,
+        memberRoles: true,
+      },
+    });
+    const restricted: number[] = [];
+    for (const p of projects) {
+      const role = this.resolveProjectFinancialRole(actor, p);
+      if (role && !computeFinancialPermissions(role).canViewQuotations) {
+        restricted.push(p.id);
+      }
+    }
+    return restricted;
+  }
+
+  async isQuotationExportFile(
+    file: {
+      id: number;
+      isReadOnly?: boolean | null;
+      isSuperseded?: boolean | null;
+      previewMetaJson?: unknown;
+    },
+    db: any = this.prisma,
+  ): Promise<boolean> {
+    if (file?.isReadOnly === true || file?.isSuperseded === true) return true;
+    if (
+      file?.previewMetaJson &&
+      typeof file.previewMetaJson === "object" &&
+      (file.previewMetaJson as Record<string, unknown>).quotationExport === true
+    ) {
+      return true;
+    }
+    if (db?.projectQuotation?.count) {
+      const linkedCount = await db.projectQuotation.count({
+        where: { exportedFileId: file.id },
+      });
+      if (linkedCount > 0) return true;
+    }
+    return false;
+  }
+
+  async assertQuotationExportFileAccess(
+    actor: AuthzActor,
+    file: {
+      id: number;
+      projectId?: number | null;
+      taskId?: number | null;
+      isReadOnly?: boolean | null;
+      isSuperseded?: boolean | null;
+      previewMetaJson?: unknown;
+    },
+    db: any = this.prisma,
+  ): Promise<void> {
+    if (actor.role === "ADMIN") return;
+    if (!(await this.isQuotationExportFile(file, db))) return;
+
+    let projectId = file.projectId ?? null;
+    if (projectId == null && file.taskId != null && db?.task?.findFirst) {
+      const task = await db.task.findFirst({
+        where: { id: file.taskId },
+        select: { projectId: true },
+      });
+      projectId = task?.projectId ?? null;
+    }
+    if (projectId != null) {
+      await this.assertProjectFinancialRole(
+        actor,
+        projectId,
+        ["DIRECTOR", "PM", "QS", "ACCOUNTANT"],
+        "Bạn không có quyền truy cập file xuất báo giá của dự án này",
+        db,
+      );
+    }
+  }
+
   async assertFileAccess(
     actor: AuthzActor,
     fileId: number,
@@ -425,6 +507,9 @@ export class ResourceAuthzService {
         taskId: true,
         folderId: true,
         uploadedBy: true,
+        isReadOnly: true,
+        isSuperseded: true,
+        previewMetaJson: true,
       },
     });
     if (!file) {
@@ -445,6 +530,7 @@ export class ResourceAuthzService {
     ) {
       throw new NotFoundException("File not found");
     }
+    await this.assertQuotationExportFileAccess(actor, file, db);
     return file;
   }
 

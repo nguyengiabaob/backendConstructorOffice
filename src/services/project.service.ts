@@ -669,7 +669,12 @@ export class ProjectServices implements IprojectService {
         "At least one of managerIds, participantIds, or memberRoles is required",
       );
     }
-    const prevProject = await this.authz.assertProjectAccess(actor, id, "manage");
+    const { project: prevProject } = await this.authz.assertProjectFinancialRole(
+      actor,
+      id,
+      ["DIRECTOR", "PM"],
+      "You do not have permission to manage project member roles",
+    );
     let managerIds = await this.validateMemberIds(
       data.managerIds,
       "managerIds",
@@ -680,7 +685,7 @@ export class ProjectServices implements IprojectService {
     );
     const memberRoles = await this.validateMemberRoles(data.memberRoles);
 
-    // Ensure users granted explicit functional roles are included in project membership lists
+    // Ensure users granted explicit functional roles are synced with managerIds/participantIds
     if (memberRoles) {
       const nextManagers = new Set(
         managerIds ?? this.authz.parseMemberIds(prevProject.managerIds),
@@ -697,9 +702,15 @@ export class ProjectServices implements IprojectService {
             nextManagers.add(uid);
             membershipChanged = true;
           }
-        } else if (!nextManagers.has(uid) && !nextParticipants.has(uid)) {
-          nextParticipants.add(uid);
-          membershipChanged = true;
+        } else {
+          if (nextManagers.has(uid)) {
+            nextManagers.delete(uid);
+            membershipChanged = true;
+          }
+          if (!nextParticipants.has(uid)) {
+            nextParticipants.add(uid);
+            membershipChanged = true;
+          }
         }
       }
       if (membershipChanged) {
@@ -709,40 +720,58 @@ export class ProjectServices implements IprojectService {
     }
 
     try {
-      const updated = await this.prisma.project.update({
-        where: { id, isDelete: false },
-        data: {
-          ...(managerIds !== undefined ? { managerIds } : {}),
-          ...(participantIds !== undefined ? { participantIds } : {}),
-          ...(memberRoles !== undefined
-            ? { memberRoles: memberRoles as unknown as Prisma.InputJsonValue }
-            : {}),
-          modifiedBy: actor.userId,
-        },
-        select: {
-          id: true,
-          name: true,
-          projectCode: true,
-          location: true,
-          status: true,
-          progress: true,
-          budget: true,
-          contractValue: true,
-          contractValueVat: true,
-          contractValueGross: true,
-          currency: true,
-          expectedPersonnel: true,
-          imageUrl: true,
-          description: true,
-          startDate: true,
-          plannedEndDate: true,
-          createdBy: true,
-          modifiedBy: true,
-          managerIds: true,
-          participantIds: true,
-          memberRoles: true,
-        },
-      });
+      const runUpdate = async (tx: any) => {
+        const updatedRow = await tx.project.update({
+          where: { id, isDelete: false },
+          data: {
+            ...(managerIds !== undefined ? { managerIds } : {}),
+            ...(participantIds !== undefined ? { participantIds } : {}),
+            ...(memberRoles !== undefined
+              ? { memberRoles: memberRoles as unknown as Prisma.InputJsonValue }
+              : {}),
+            modifiedBy: actor.userId,
+          },
+          select: {
+            id: true,
+            name: true,
+            projectCode: true,
+            location: true,
+            status: true,
+            progress: true,
+            budget: true,
+            contractValue: true,
+            contractValueVat: true,
+            contractValueGross: true,
+            currency: true,
+            expectedPersonnel: true,
+            imageUrl: true,
+            description: true,
+            startDate: true,
+            plannedEndDate: true,
+            createdBy: true,
+            modifiedBy: true,
+            managerIds: true,
+            participantIds: true,
+            memberRoles: true,
+          },
+        });
+        if (memberRoles !== undefined) {
+          await writeFinancialAuditLog(tx, {
+            projectId: id,
+            entityType: "PROJECT_MEMBER_ROLES",
+            entityId: id,
+            action: "UPDATE_MEMBER_ROLES",
+            actorId: actor.userId,
+            beforeJson: this.authz.parseMemberRoles(prevProject.memberRoles),
+            afterJson: memberRoles,
+          });
+        }
+        return updatedRow;
+      };
+      const updated =
+        typeof (this.prisma as any).$transaction === "function"
+          ? await (this.prisma as any).$transaction(runUpdate)
+          : await runUpdate(this.prisma);
       await this.notifyAddedMembers(
         actor.userId,
         prevProject,
@@ -750,17 +779,6 @@ export class ProjectServices implements IprojectService {
         managerIds,
         participantIds,
       );
-      if (memberRoles !== undefined) {
-        await writeFinancialAuditLog(this.prisma, {
-          projectId: id,
-          entityType: "PROJECT_MEMBER_ROLES",
-          entityId: id,
-          action: "UPDATE_MEMBER_ROLES",
-          actorId: actor.userId,
-          beforeJson: this.authz.parseMemberRoles(prevProject.memberRoles),
-          afterJson: memberRoles,
-        });
-      }
       return this.mapProjectRow(updated, actor);
     } catch (error) {
       if (
