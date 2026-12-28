@@ -500,8 +500,8 @@ async function checkPortfolioRbacAndOverviewExtensions() {
 
   const service = new ProjectOverviewService(prisma as PrismaService);
 
-  // Overview includes laborSummary and pnlSnapshot
-  const overview = await service.getProjectOverview(10, 9);
+  // Overview for PM (user 7) includes laborSummary and full pnlSnapshot
+  const overview = await service.getProjectOverview(10, 7);
   assert.equal(overview.laborSummary.activeWorkersCount, 1);
   assert.equal(overview.laborSummary.dailyWorkersCount, 1);
   assert.equal(overview.laborSummary.subcontractorCount, 1);
@@ -511,6 +511,12 @@ async function checkPortfolioRbacAndOverviewExtensions() {
   assert.equal(overview.pnlSnapshot.earnedValue, 500000000);
   assert.equal(overview.pnlSnapshot.cpi, 1.25);
   assert.equal(overview.pnlSnapshot.healthStatus, "HEALTHY");
+
+  // Overview for participant / SITE_ENGINEER (user 9) strips margin/EVM/contractValue (Phase 5A P0.4)
+  const siteOverview = await service.getProjectOverview(10, 9);
+  assert.equal("contractValue" in siteOverview.project, false);
+  assert.equal("earnedValue" in siteOverview.pnlSnapshot, false);
+  assert.equal("projectedMargin" in siteOverview.pnlSnapshot, false);
 
   // Non-member cannot read P&L of project 20
   await assert.rejects(service.getProjectPnl(20, 9), ForbiddenException);

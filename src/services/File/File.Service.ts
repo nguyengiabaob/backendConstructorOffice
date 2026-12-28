@@ -115,6 +115,8 @@ export class FileService implements IFileService {
       previewMetaJson: file.previewMetaJson ?? null,
       conversionStatus: file.conversionStatus ?? "NONE",
       conversionError: file.conversionError ?? null,
+      isReadOnly: Boolean((file as any).isReadOnly),
+      isSuperseded: Boolean((file as any).isSuperseded),
       createdAt: file.createdAt.toISOString(),
       updatedAt: file.updatedAt.toISOString(),
     };
@@ -311,6 +313,7 @@ export class FileService implements IFileService {
     }
 
     const where: Prisma.FileWhereInput = {
+      isSuperseded: false,
       ...(query.projectId != null
         ? { projectId: query.projectId, project: { isDelete: false } }
         : {}),

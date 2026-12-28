@@ -20,6 +20,7 @@ import type {
   CreateProjectQuotationData,
   CreateQuotationTemplateData,
   ExportQuotationExcelResult,
+  ImportQuotationItemsData,
   MaterialCostPolicy,
   OverviewQuotationSummaryData,
   ProjectCostConfigData,
@@ -40,6 +41,11 @@ import type {
 } from "../../IService/IProjectQuotationService";
 import { FILE_SERVICE } from "../../TokenServices/Project.Token";
 import { ResourceAuthzService } from "../Auth/resource-authz.service";
+import {
+  assertDirectorApprovalIfRequired,
+  needsDirectorApprovalForAmount,
+  writeFinancialAuditLog,
+} from "./financial-hardening.util";
 import {
   generateDateStampedCode,
   MAX_DECIMAL_14_4,
@@ -595,12 +601,26 @@ export async function buildQuotationWorkbookBuffer(params: {
     right: { style: "thin", color: { argb: "FFD0D7DE" } },
   };
 
+  const colLetter = (index1Based: number): string => {
+    let n = index1Based;
+    let out = "";
+    while (n > 0) {
+      const rem = (n - 1) % 26;
+      out = String.fromCharCode(65 + rem) + out;
+      n = Math.floor((n - 1) / 26);
+    }
+    return out;
+  };
+  const amountCol = colLetter(amountColIndex);
+  const sectionRowNumbers: number[] = [];
+
   let currentRow = 10;
   for (const section of quotation.sections) {
-    const secRow = sheet.getRow(currentRow++);
+    const secRowNum = currentRow++;
+    sectionRowNumbers.push(secRowNum);
+    const secRow = sheet.getRow(secRowNum);
     secRow.getCell(1).value = section.code;
     secRow.getCell(3).value = section.title;
-    secRow.getCell(amountColIndex).value = section.sectionTotal;
     secRow.getCell(amountColIndex).numFmt = "#,##0";
     if (section.budgetCategoryCode) {
       secRow.getCell(amountColIndex + 1).value = getBudgetCategoryName(
@@ -619,8 +639,10 @@ export async function buildQuotationWorkbookBuffer(params: {
     }
     secRow.height = 21;
 
+    const firstItemRow = currentRow;
     section.items.forEach((item, itemIdx) => {
-      const row = sheet.getRow(currentRow++);
+      const rowNum = currentRow++;
+      const row = sheet.getRow(rowNum);
       const categoryLabel = getBudgetCategoryName(
         item.budgetCategoryCode || section.budgetCategoryCode || "GENERAL",
       );
@@ -629,74 +651,84 @@ export async function buildQuotationWorkbookBuffer(params: {
         effectiveMode === "AREA_PACKAGE" ? item.areaFactor : 1;
 
       if (tableLayout === "DETAILED_AREA") {
-        row.values = [
-          itemIdx + 1,
-          item.code || "",
-          item.name,
-          item.unit,
-          item.quantity,
-          displayedAreaFactor,
-          item.materialUnitPrice,
-          item.laborUnitPrice,
-          item.machineUnitPrice,
-          item.unitPrice,
-          item.lineTotal,
-          categoryLabel,
-          item.note || "",
-        ];
+        row.getCell(1).value = itemIdx + 1;
+        row.getCell(2).value = item.code || "";
+        row.getCell(3).value = item.name;
+        row.getCell(4).value = item.unit;
+        row.getCell(5).value = item.quantity;
+        row.getCell(6).value = displayedAreaFactor;
+        row.getCell(7).value = item.materialUnitPrice;
+        row.getCell(8).value = item.laborUnitPrice;
+        row.getCell(9).value = item.machineUnitPrice;
+        row.getCell(10).value =
+          effectiveMode === "DETAILED_BREAKDOWN"
+            ? { formula: `G${rowNum}+H${rowNum}+I${rowNum}`, result: item.unitPrice }
+            : item.unitPrice;
+        row.getCell(11).value =
+          effectiveMode === "AREA_PACKAGE"
+            ? { formula: `E${rowNum}*F${rowNum}*J${rowNum}`, result: item.lineTotal }
+            : { formula: `E${rowNum}*J${rowNum}`, result: item.lineTotal };
+        row.getCell(12).value = categoryLabel;
+        row.getCell(13).value = item.note || "";
         row.getCell(5).numFmt = "#,##0.####";
         row.getCell(6).numFmt = "0.00";
         for (const col of [7, 8, 9, 10, 11]) {
           row.getCell(col).numFmt = "#,##0";
         }
       } else if (tableLayout === "DETAILED") {
-        row.values = [
-          itemIdx + 1,
-          item.code || "",
-          item.name,
-          item.unit,
-          item.quantity,
-          item.materialUnitPrice,
-          item.laborUnitPrice,
-          item.machineUnitPrice,
-          item.unitPrice,
-          item.lineTotal,
-          categoryLabel,
-          item.note || "",
-        ];
+        row.getCell(1).value = itemIdx + 1;
+        row.getCell(2).value = item.code || "";
+        row.getCell(3).value = item.name;
+        row.getCell(4).value = item.unit;
+        row.getCell(5).value = item.quantity;
+        row.getCell(6).value = item.materialUnitPrice;
+        row.getCell(7).value = item.laborUnitPrice;
+        row.getCell(8).value = item.machineUnitPrice;
+        row.getCell(9).value =
+          effectiveMode === "DETAILED_BREAKDOWN"
+            ? { formula: `F${rowNum}+G${rowNum}+H${rowNum}`, result: item.unitPrice }
+            : item.unitPrice;
+        row.getCell(10).value = {
+          formula: `E${rowNum}*I${rowNum}`,
+          result: item.lineTotal,
+        };
+        row.getCell(11).value = categoryLabel;
+        row.getCell(12).value = item.note || "";
         row.getCell(5).numFmt = "#,##0.####";
         for (const col of [6, 7, 8, 9, 10]) {
           row.getCell(col).numFmt = "#,##0";
         }
       } else if (tableLayout === "AREA") {
-        row.values = [
-          itemIdx + 1,
-          item.code || "",
-          item.name,
-          item.unit,
-          item.quantity,
-          displayedAreaFactor,
-          item.unitPrice,
-          item.lineTotal,
-          categoryLabel,
-          item.note || "",
-        ];
+        row.getCell(1).value = itemIdx + 1;
+        row.getCell(2).value = item.code || "";
+        row.getCell(3).value = item.name;
+        row.getCell(4).value = item.unit;
+        row.getCell(5).value = item.quantity;
+        row.getCell(6).value = displayedAreaFactor;
+        row.getCell(7).value = item.unitPrice;
+        row.getCell(8).value =
+          effectiveMode === "AREA_PACKAGE"
+            ? { formula: `E${rowNum}*F${rowNum}*G${rowNum}`, result: item.lineTotal }
+            : { formula: `E${rowNum}*G${rowNum}`, result: item.lineTotal };
+        row.getCell(9).value = categoryLabel;
+        row.getCell(10).value = item.note || "";
         row.getCell(5).numFmt = "#,##0.####";
         row.getCell(6).numFmt = "0.00";
         row.getCell(7).numFmt = "#,##0";
         row.getCell(8).numFmt = "#,##0";
       } else {
-        row.values = [
-          itemIdx + 1,
-          item.code || "",
-          item.name,
-          item.unit,
-          item.quantity,
-          item.unitPrice,
-          item.lineTotal,
-          categoryLabel,
-          item.note || "",
-        ];
+        row.getCell(1).value = itemIdx + 1;
+        row.getCell(2).value = item.code || "";
+        row.getCell(3).value = item.name;
+        row.getCell(4).value = item.unit;
+        row.getCell(5).value = item.quantity;
+        row.getCell(6).value = item.unitPrice;
+        row.getCell(7).value = {
+          formula: `E${rowNum}*F${rowNum}`,
+          result: item.lineTotal,
+        };
+        row.getCell(8).value = categoryLabel;
+        row.getCell(9).value = item.note || "";
         row.getCell(5).numFmt = "#,##0.####";
         row.getCell(6).numFmt = "#,##0";
         row.getCell(7).numFmt = "#,##0";
@@ -708,35 +740,83 @@ export async function buildQuotationWorkbookBuffer(params: {
         row.getCell(c).border = thinBorder;
       }
     });
+
+    const lastItemRow = currentRow - 1;
+    secRow.getCell(amountColIndex).value =
+      section.items.length > 0
+        ? {
+            formula: `SUM(${amountCol}${firstItemRow}:${amountCol}${lastItemRow})`,
+            result: section.sectionTotal,
+          }
+        : 0;
   }
 
-  // Summary block
+  // Summary block with live Excel formulas
   currentRow += 1;
-  const summaryRows: Array<{ label: string; value: number; highlight?: boolean }> = [
-    { label: "Tổng chi phí trực tiếp", value: quotation.directCostTotal },
+  const rDirect = currentRow;
+  const rOverhead = currentRow + 1;
+  const rContingency = currentRow + 2;
+  const rProfit = currentRow + 3;
+  const rSubtotal = currentRow + 4;
+  const rVat = currentRow + 5;
+
+  const directFormula =
+    sectionRowNumbers.length > 0
+      ? `SUM(${sectionRowNumbers.map((r) => `${amountCol}${r}`).join(",")})`
+      : null;
+
+  const summaryRows: Array<{
+    label: string;
+    value: ExcelJS.CellValue;
+    highlight?: boolean;
+  }> = [
+    {
+      label: "Tổng chi phí trực tiếp",
+      value: directFormula
+        ? { formula: directFormula, result: quotation.directCostTotal }
+        : quotation.directCostTotal,
+    },
     {
       label: `Chi phí chung (${quotation.overheadPct}%)`,
-      value: quotation.overheadAmount,
+      value: {
+        formula: `ROUND(${amountCol}${rDirect}*${quotation.overheadPct}/100,2)`,
+        result: quotation.overheadAmount,
+      },
     },
     {
       label: `Chi phí dự phòng (${quotation.contingencyPct}%)`,
-      value: quotation.contingencyAmount,
+      value: {
+        formula: `ROUND(${amountCol}${rDirect}*${quotation.contingencyPct}/100,2)`,
+        result: quotation.contingencyAmount,
+      },
     },
     {
       label: `Lợi nhuận dự kiến (${quotation.profitPct}%)`,
-      value: quotation.profitAmount,
+      value: {
+        formula: `ROUND((${amountCol}${rDirect}+${amountCol}${rOverhead}+${amountCol}${rContingency})*${quotation.profitPct}/100,2)`,
+        result: quotation.profitAmount,
+      },
     },
     {
       label: "Cộng trước thuế VAT",
-      value: quotation.subtotalBeforeVat,
+      value: {
+        formula: `${amountCol}${rDirect}+${amountCol}${rOverhead}+${amountCol}${rContingency}+${amountCol}${rProfit}`,
+        result: quotation.subtotalBeforeVat,
+      },
     },
     {
       label: `Thuế GTGT / VAT (${quotation.vatPct}%)`,
-      value: quotation.vatAmount,
+      value: {
+        formula: `ROUND(${amountCol}${rSubtotal}*${quotation.vatPct}/100,2)`,
+        result: quotation.vatAmount,
+      },
     },
     {
       label: "TỔNG CỘNG THANH TOÁN (ĐÃ GỒM VAT)",
-      value: quotation.grandTotal,
+      value: {
+        formula: `${amountCol}${rSubtotal}+${amountCol}${rVat}`,
+        result: quotation.grandTotal,
+      },
       highlight: true,
     },
   ];
@@ -1114,7 +1194,46 @@ export class ProjectQuotationService {
     }
   }
 
-  private toQuotationSummary(row: any): ProjectQuotationSummary {
+  private async getProjectApprovalThreshold(
+    projectId: number,
+    db: any = this.prisma,
+  ): Promise<number | null> {
+    const row = db.projectCostConfig?.findUnique
+      ? await db.projectCostConfig.findUnique({
+          where: { projectId },
+          select: { approvalRequiredAbove: true },
+        })
+      : null;
+    return row?.approvalRequiredAbove != null
+      ? round2(Number(row.approvalRequiredAbove))
+      : null;
+  }
+
+  private async assertMaterialPolicyChangeAllowed(
+    projectId: number,
+    currentPolicy: MaterialCostPolicy,
+    nextPolicy: MaterialCostPolicy | undefined,
+  ): Promise<void> {
+    if (!nextPolicy || nextPolicy === currentPolicy) return;
+    if (!(this.prisma as any).materialTransaction?.count) return;
+    const postedCount = await (this.prisma as any).materialTransaction.count({
+      where: { projectId, status: "POSTED" },
+    });
+    if (postedCount > 0) {
+      throw new ConflictException({
+        statusCode: 409,
+        code: "MATERIAL_POLICY_LOCKED",
+        message:
+          "Không thể thay đổi chính sách hạch toán vật tư vì dự án đã có phiếu vật tư ghi sổ (POSTED)",
+      });
+    }
+  }
+
+  private toQuotationSummary(
+    row: any,
+    approvalRequiredAbove?: number | null,
+  ): ProjectQuotationSummary {
+    const subtotalBeforeVat = round2(Number(row.subtotalBeforeVat ?? 0));
     return {
       id: row.id,
       projectId: row.projectId,
@@ -1132,7 +1251,7 @@ export class ProjectQuotationService {
       profitPct: round2(Number(row.profitPct ?? 0)),
       vatPct: round2(Number(row.vatPct ?? 8)),
       directCostTotal: round2(Number(row.directCostTotal ?? 0)),
-      subtotalBeforeVat: round2(Number(row.subtotalBeforeVat ?? 0)),
+      subtotalBeforeVat,
       vatAmount: round2(Number(row.vatAmount ?? 0)),
       grandTotal: round2(Number(row.grandTotal ?? 0)),
       validUntil: toIsoOrNull(row.validUntil),
@@ -1143,13 +1262,20 @@ export class ProjectQuotationService {
       approvedBy: row.approvedBy ?? null,
       createdAt: toIso(row.createdAt),
       updatedAt: toIso(row.updatedAt),
+      needsDirectorApproval: needsDirectorApprovalForAmount(
+        approvalRequiredAbove,
+        subtotalBeforeVat,
+      ),
       ...(row._count?.sections !== undefined
         ? { sectionCount: row._count.sections }
         : {}),
     };
   }
 
-  private toQuotationDetail(row: any): ProjectQuotationDetail {
+  private toQuotationDetail(
+    row: any,
+    approvalRequiredAbove?: number | null,
+  ): ProjectQuotationDetail {
     const rawSections: any[] = Array.isArray(row.sections) ? row.sections : [];
     const overheadPct = round2(Number(row.overheadPct ?? 0));
     const contingencyPct = round2(Number(row.contingencyPct ?? 0));
@@ -1219,7 +1345,7 @@ export class ProjectQuotationService {
     });
 
     return {
-      ...this.toQuotationSummary(row),
+      ...this.toQuotationSummary(row, approvalRequiredAbove),
       directCostTotal: computed.directCostTotal,
       overheadAmount: computed.overheadAmount,
       contingencyAmount: computed.contingencyAmount,
@@ -1227,6 +1353,10 @@ export class ProjectQuotationService {
       subtotalBeforeVat: computed.subtotalBeforeVat,
       vatAmount: computed.vatAmount,
       grandTotal: computed.grandTotal,
+      needsDirectorApproval: needsDirectorApprovalForAmount(
+        approvalRequiredAbove,
+        computed.subtotalBeforeVat,
+      ),
       sections,
       categoryBreakdown: computed.categoryBreakdown,
     };
@@ -1283,11 +1413,19 @@ export class ProjectQuotationService {
   ): Promise<ProjectCostConfigData> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(projectId, "Project ID");
-    await this.authz.assertProjectAccess(actor, projectId, "manage");
+    this.authz.assertAdmin(actor);
+    await this.authz.assertProjectAccess(actor, projectId, "read");
 
     if (!data || typeof data !== "object" || Array.isArray(data)) {
       throw new BadRequestException("Cost config data is required");
     }
+
+    const existingRow = await (this.prisma as any).projectCostConfig.findUnique({
+      where: { projectId },
+    });
+    const currentConfig = existingRow
+      ? mapCostConfigRow(existingRow)
+      : buildDefaultCostConfigData(projectId, "CUSTOM");
 
     const patch: Record<string, unknown> = {};
     if (data.profileCode !== undefined) {
@@ -1297,9 +1435,13 @@ export class ProjectQuotationService {
       patch.defaultPricingMode = this.assertPricingMode(data.defaultPricingMode);
     }
     if (data.materialCostPolicy !== undefined) {
-      patch.materialCostPolicy = this.assertMaterialCostPolicy(
-        data.materialCostPolicy,
+      const nextPolicy = this.assertMaterialCostPolicy(data.materialCostPolicy);
+      await this.assertMaterialPolicyChangeAllowed(
+        projectId,
+        currentConfig.materialCostPolicy,
+        nextPolicy,
       );
+      patch.materialCostPolicy = nextPolicy;
     }
     for (const boolKey of [
       "enableCentralWarehouse",
@@ -1373,7 +1515,17 @@ export class ProjectQuotationService {
       },
       update: patch,
     });
-    return mapCostConfigRow(saved);
+    const mapped = mapCostConfigRow(saved);
+    await writeFinancialAuditLog(this.prisma, {
+      projectId,
+      entityType: "PROJECT_COST_CONFIG",
+      entityId: saved.id ?? projectId,
+      action: "UPDATE",
+      actorId: actor.userId,
+      beforeJson: currentConfig,
+      afterJson: mapped,
+    });
+    return mapped;
   }
 
   public async applyCostConfigProfile(
@@ -1383,10 +1535,24 @@ export class ProjectQuotationService {
   ): Promise<ProjectCostConfigData> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(projectId, "Project ID");
-    await this.authz.assertProjectAccess(actor, projectId, "manage");
+    this.authz.assertAdmin(actor);
+    await this.authz.assertProjectAccess(actor, projectId, "read");
 
     const code = this.assertProfileCode(profileCode);
     const preset = PROJECT_PROFILE_PRESETS[code];
+
+    const existingRow = await (this.prisma as any).projectCostConfig.findUnique({
+      where: { projectId },
+    });
+    const currentConfig = existingRow
+      ? mapCostConfigRow(existingRow)
+      : buildDefaultCostConfigData(projectId, "CUSTOM");
+
+    await this.assertMaterialPolicyChangeAllowed(
+      projectId,
+      currentConfig.materialCostPolicy,
+      preset.materialCostPolicy,
+    );
 
     const saved = await (this.prisma as any).projectCostConfig.upsert({
       where: { projectId },
@@ -1398,7 +1564,18 @@ export class ProjectQuotationService {
         ...preset,
       },
     });
-    return mapCostConfigRow(saved);
+    const mapped = mapCostConfigRow(saved);
+    await writeFinancialAuditLog(this.prisma, {
+      projectId,
+      entityType: "PROJECT_COST_CONFIG",
+      entityId: saved.id ?? projectId,
+      action: "APPLY_PROFILE",
+      actorId: actor.userId,
+      beforeJson: currentConfig,
+      afterJson: mapped,
+      reason: `Applied profile ${code}`,
+    });
+    return mapped;
   }
 
   // =========================================================================
@@ -1632,16 +1809,28 @@ export class ProjectQuotationService {
   ): Promise<{ data: ProjectQuotationSummary[] }> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(projectId, "Project ID");
-    await this.authz.assertProjectAccess(actor, projectId, "read");
+    await this.authz.assertProjectFinancialRole(
+      actor,
+      projectId,
+      ["DIRECTOR", "PM", "QS", "ACCOUNTANT"],
+      "Bạn không có quyền xem báo giá / BOQ của dự án này",
+    );
 
-    const rows: any[] = await (this.prisma as any).projectQuotation.findMany({
-      where: { projectId },
-      orderBy: [{ version: "desc" }, { id: "desc" }],
-      include: {
-        _count: { select: { sections: true } },
-      },
-    });
-    return { data: rows.map((r) => this.toQuotationSummary(r)) };
+    const [rows, approvalThreshold] = await Promise.all([
+      (this.prisma as any).projectQuotation.findMany({
+        where: { projectId },
+        orderBy: [{ version: "desc" }, { id: "desc" }],
+        include: {
+          _count: { select: { sections: true } },
+        },
+      }),
+      this.getProjectApprovalThreshold(projectId),
+    ]);
+    return {
+      data: (rows as any[]).map((r) =>
+        this.toQuotationSummary(r, approvalThreshold),
+      ),
+    };
   }
 
   public async getQuotation(
@@ -1652,8 +1841,16 @@ export class ProjectQuotationService {
     this.assertPositiveInt(quotationId, "Quotation ID");
 
     const quotation = await this.loadQuotationWithSections(quotationId);
-    await this.authz.assertProjectAccess(actor, quotation.projectId, "read");
-    return this.toQuotationDetail(quotation);
+    await this.authz.assertProjectFinancialRole(
+      actor,
+      quotation.projectId,
+      ["DIRECTOR", "PM", "QS", "ACCOUNTANT"],
+      "Bạn không có quyền xem báo giá / BOQ của dự án này",
+    );
+    const approvalThreshold = await this.getProjectApprovalThreshold(
+      quotation.projectId,
+    );
+    return this.toQuotationDetail(quotation, approvalThreshold);
   }
 
   public async createQuotation(
@@ -1663,7 +1860,12 @@ export class ProjectQuotationService {
   ): Promise<ProjectQuotationDetail> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(projectId, "Project ID");
-    await this.authz.assertProjectAccess(actor, projectId, "manage");
+    await this.authz.assertProjectFinancialRole(
+      actor,
+      projectId,
+      ["DIRECTOR", "PM", "QS"],
+      "Bạn không có quyền tạo báo giá / BOQ cho dự án này",
+    );
 
     if (!data || typeof data !== "object" || Array.isArray(data)) {
       throw new BadRequestException("Quotation data is required");
@@ -1841,7 +2043,24 @@ export class ProjectQuotationService {
         });
       });
 
-      return this.toQuotationDetail(created);
+      await writeFinancialAuditLog(this.prisma, {
+        projectId,
+        entityType: "PROJECT_QUOTATION",
+        entityId: created.id,
+        action: "CREATE",
+        actorId: actor.userId,
+        beforeJson: null,
+        afterJson: {
+          id: created.id,
+          code: created.code,
+          status: created.status,
+          subtotalBeforeVat: computed.subtotalBeforeVat,
+          vatAmount: computed.vatAmount,
+          grandTotal: computed.grandTotal,
+        },
+      });
+
+      return this.toQuotationDetail(created, costConfig.approvalRequiredAbove);
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -1865,7 +2084,12 @@ export class ProjectQuotationService {
     }
 
     const existing = await this.loadQuotationWithSections(quotationId);
-    await this.authz.assertProjectAccess(actor, existing.projectId, "manage");
+    await this.authz.assertProjectFinancialRole(
+      actor,
+      existing.projectId,
+      ["DIRECTOR", "PM", "QS"],
+      "Bạn không có quyền chỉnh sửa báo giá / BOQ của dự án này",
+    );
 
     if (
       (existing.status !== "DRAFT" && existing.status !== "SENT") ||
@@ -2068,7 +2292,29 @@ export class ProjectQuotationService {
       });
     });
 
-    return this.toQuotationDetail(updated);
+    const approvalThreshold = await this.getProjectApprovalThreshold(
+      existing.projectId,
+    );
+    await writeFinancialAuditLog(this.prisma, {
+      projectId: existing.projectId,
+      entityType: "PROJECT_QUOTATION",
+      entityId: quotationId,
+      action: "UPDATE",
+      actorId: actor.userId,
+      beforeJson: {
+        title: existing.title,
+        subtotalBeforeVat: round2(Number(existing.subtotalBeforeVat ?? 0)),
+        vatAmount: round2(Number(existing.vatAmount ?? 0)),
+        grandTotal: round2(Number(existing.grandTotal ?? 0)),
+      },
+      afterJson: {
+        title,
+        subtotalBeforeVat: computed.subtotalBeforeVat,
+        vatAmount: computed.vatAmount,
+        grandTotal: computed.grandTotal,
+      },
+    });
+    return this.toQuotationDetail(updated, approvalThreshold);
   }
 
   public async updateQuotationStatus(
@@ -2081,7 +2327,21 @@ export class ProjectQuotationService {
     const nextStatus = this.assertQuotationStatus(statusInput);
 
     const existing = await this.loadQuotationWithSections(quotationId);
-    await this.authz.assertProjectAccess(actor, existing.projectId, "manage");
+    if (nextStatus === "APPROVED" || nextStatus === "REJECTED") {
+      await this.authz.assertProjectFinancialRole(
+        actor,
+        existing.projectId,
+        ["DIRECTOR", "PM", "ACCOUNTANT"],
+        "Bạn không có quyền duyệt hoặc từ chối báo giá của dự án này",
+      );
+    } else {
+      await this.authz.assertProjectFinancialRole(
+        actor,
+        existing.projectId,
+        ["DIRECTOR", "PM", "QS"],
+        "Bạn không có quyền cập nhật trạng thái báo giá của dự án này",
+      );
+    }
 
     if (existing.appliedToBudgetAt != null) {
       throw new BadRequestException(
@@ -2094,6 +2354,20 @@ export class ProjectQuotationService {
       throw new BadRequestException(
         `Không thể chuyển trạng thái báo giá từ ${existing.status} sang ${nextStatus}`,
       );
+    }
+
+    const approvalThreshold = await this.getProjectApprovalThreshold(
+      existing.projectId,
+    );
+    const subtotalBeforeVat = round2(Number(existing.subtotalBeforeVat ?? 0));
+    if (nextStatus === "APPROVED") {
+      assertDirectorApprovalIfRequired({
+        approvalRequiredAbove: approvalThreshold,
+        netAmount: subtotalBeforeVat,
+        actor,
+        message:
+          "Báo giá vượt ngưỡng phê duyệt — yêu cầu quyền Giám đốc (ADMIN) để phê duyệt",
+      });
     }
 
     const updated = await (this.prisma as any).$transaction(async (tx: any) => {
@@ -2118,10 +2392,19 @@ export class ProjectQuotationService {
           `Không thể chuyển trạng thái báo giá sang ${nextStatus}`,
         );
       }
+      await writeFinancialAuditLog(tx, {
+        projectId: existing.projectId,
+        entityType: "PROJECT_QUOTATION",
+        entityId: quotationId,
+        action: `STATUS_${nextStatus}`,
+        actorId: actor.userId,
+        beforeJson: { status: existing.status, subtotalBeforeVat },
+        afterJson: { status: nextStatus, subtotalBeforeVat },
+      });
       return this.loadQuotationWithSections(quotationId, tx);
     });
 
-    return this.toQuotationDetail(updated);
+    return this.toQuotationDetail(updated, approvalThreshold);
   }
 
   public async cloneQuotation(
@@ -2133,7 +2416,12 @@ export class ProjectQuotationService {
     this.assertPositiveInt(quotationId, "Quotation ID");
 
     const source = await this.loadQuotationWithSections(quotationId);
-    await this.authz.assertProjectAccess(actor, source.projectId, "manage");
+    await this.authz.assertProjectFinancialRole(
+      actor,
+      source.projectId,
+      ["DIRECTOR", "PM", "QS"],
+      "Bạn không có quyền nhân bản báo giá của dự án này",
+    );
 
     const baseCode = source.code.replace(/-V\d+$/i, "");
     const nextVersion = Number(source.version ?? 1) + 1;
@@ -2274,7 +2562,12 @@ export class ProjectQuotationService {
     }
 
     const quotation = await this.loadQuotationWithSections(quotationId);
-    await this.authz.assertProjectAccess(actor, quotation.projectId, "manage");
+    await this.authz.assertProjectFinancialRole(
+      actor,
+      quotation.projectId,
+      ["DIRECTOR", "PM", "ACCOUNTANT"],
+      "Bạn không có quyền áp dụng báo giá vào ngân sách dự án",
+    );
 
     if (quotation.status !== "APPROVED") {
       throw new BadRequestException(
@@ -2342,6 +2635,8 @@ export class ProjectQuotationService {
           id: true,
           budget: true,
           contractValue: true,
+          contractValueVat: true,
+          contractValueGross: true,
           currency: true,
         },
       });
@@ -2349,9 +2644,16 @@ export class ProjectQuotationService {
         throw new NotFoundException("Project not found");
       }
 
+      // P0.2: Project.contractValue stores net pre-VAT selling total; VAT & gross are tracked separately.
       const isVO = Boolean(quotation.isVariationOrder);
       const nextContractValue = isVO
-        ? round2(Number(project.contractValue ?? 0) + computed.grandTotal)
+        ? round2(Number(project.contractValue ?? 0) + computed.subtotalBeforeVat)
+        : computed.subtotalBeforeVat;
+      const nextContractValueVat = isVO
+        ? round2(Number(project.contractValueVat ?? 0) + computed.vatAmount)
+        : computed.vatAmount;
+      const nextContractValueGross = isVO
+        ? round2(Number(project.contractValueGross ?? 0) + computed.grandTotal)
         : computed.grandTotal;
       const nextBudget = isVO
         ? round2(Number(project.budget ?? 0) + budgetTarget)
@@ -2361,6 +2663,8 @@ export class ProjectQuotationService {
         where: { id: project.id },
         data: {
           contractValue: nextContractValue,
+          contractValueVat: nextContractValueVat,
+          contractValueGross: nextContractValueGross,
           budget: nextBudget,
           modifiedBy: actor.userId,
         },
@@ -2368,6 +2672,8 @@ export class ProjectQuotationService {
           id: true,
           budget: true,
           contractValue: true,
+          contractValueVat: true,
+          contractValueGross: true,
           currency: true,
         },
       });
@@ -2569,14 +2875,59 @@ export class ProjectQuotationService {
         },
       });
 
+      await writeFinancialAuditLog(tx, {
+        projectId: project.id,
+        entityType: "PROJECT_QUOTATION",
+        entityId: quotation.id,
+        action: "APPLY_BASELINE",
+        actorId: actor.userId,
+        beforeJson: {
+          budget: round2(Number(project.budget ?? 0)),
+          contractValue:
+            project.contractValue != null
+              ? round2(Number(project.contractValue))
+              : null,
+          contractValueVat:
+            project.contractValueVat != null
+              ? round2(Number(project.contractValueVat))
+              : null,
+          contractValueGross:
+            project.contractValueGross != null
+              ? round2(Number(project.contractValueGross))
+              : null,
+        },
+        afterJson: {
+          budget: nextBudget,
+          contractValue: nextContractValue,
+          contractValueVat: nextContractValueVat,
+          contractValueGross: nextContractValueGross,
+          budgetBasis,
+          allocationMode,
+          isVariationOrder: isVO,
+        },
+      });
+
+      const approvalThreshold = await this.getProjectApprovalThreshold(
+        project.id,
+        tx,
+      );
+
       return {
-        quotation: this.toQuotationDetail(updatedQuotation),
+        quotation: this.toQuotationDetail(updatedQuotation, approvalThreshold),
         project: {
           id: updatedProject.id,
           budget: round2(Number(updatedProject.budget ?? 0)),
           contractValue:
             updatedProject.contractValue != null
               ? round2(Number(updatedProject.contractValue))
+              : null,
+          contractValueVat:
+            updatedProject.contractValueVat != null
+              ? round2(Number(updatedProject.contractValueVat))
+              : null,
+          contractValueGross:
+            updatedProject.contractValueGross != null
+              ? round2(Number(updatedProject.contractValueGross))
               : null,
           currency: updatedProject.currency ?? "VND",
         },
@@ -2596,7 +2947,12 @@ export class ProjectQuotationService {
     this.assertPositiveInt(quotationId, "Quotation ID");
 
     const quotationRow = await this.loadQuotationWithSections(quotationId);
-    await this.authz.assertProjectAccess(actor, quotationRow.projectId, "write");
+    await this.authz.assertProjectFinancialRole(
+      actor,
+      quotationRow.projectId,
+      ["DIRECTOR", "PM", "QS", "ACCOUNTANT"],
+      "Bạn không có quyền xuất Excel báo giá của dự án này",
+    );
 
     if (!this.fileService) {
       throw new BadRequestException("File storage service is not available");
@@ -2629,6 +2985,7 @@ export class ProjectQuotationService {
 
     const safeCode = detail.code.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80);
     const fileName = `${safeCode}_v${detail.version}.xlsx`;
+    const priorExportedFileId = quotationRow.exportedFileId ?? null;
 
     const savedFile = await this.fileService.createFile(
       {
@@ -2650,6 +3007,36 @@ export class ProjectQuotationService {
       actor.userId,
     );
 
+    // Mark exported file read-only for ONLYOFFICE Mode A and supersede any prior exported file.
+    if ((this.prisma as any).file?.update) {
+      await (this.prisma as any).file
+        .update({
+          where: { id: savedFile.id },
+          data: {
+            isReadOnly: true,
+            isSuperseded: false,
+            previewMetaJson: {
+              quotationExport: true,
+              quotationId: detail.id,
+              quotationCode: detail.code,
+            },
+          },
+        })
+        .catch(() => undefined);
+    }
+    if (
+      priorExportedFileId != null &&
+      priorExportedFileId !== savedFile.id &&
+      (this.prisma as any).file?.updateMany
+    ) {
+      await (this.prisma as any).file
+        .updateMany({
+          where: { id: priorExportedFileId },
+          data: { isSuperseded: true, isReadOnly: true },
+        })
+        .catch(() => undefined);
+    }
+
     await (this.prisma as any).projectQuotation.update({
       where: { id: detail.id },
       data: { exportedFileId: savedFile.id },
@@ -2663,6 +3050,190 @@ export class ProjectQuotationService {
     };
   }
 
+  public async importQuotationItems(
+    projectId: number,
+    quotationId: number,
+    data: ImportQuotationItemsData,
+    actorUserId?: number,
+  ): Promise<ProjectQuotationDetail> {
+    const actor = await this.authz.loadActor(actorUserId);
+    this.assertPositiveInt(projectId, "Project ID");
+    this.assertPositiveInt(quotationId, "Quotation ID");
+    await this.authz.assertProjectFinancialRole(
+      actor,
+      projectId,
+      ["DIRECTOR", "PM", "QS"],
+      "Bạn không có quyền import hạng mục BOQ vào báo giá của dự án này",
+    );
+
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new BadRequestException("Import payload is required");
+    }
+    const mode = data.mode;
+    if (mode !== "REPLACE" && mode !== "APPEND") {
+      throw new BadRequestException("mode must be REPLACE or APPEND");
+    }
+    if (!Array.isArray(data.sections) || data.sections.length === 0) {
+      throw new BadRequestException("sections must be a non-empty array");
+    }
+
+    const existing = await this.loadQuotationWithSections(quotationId);
+    if (existing.projectId !== projectId) {
+      throw new NotFoundException("Quotation not found in this project");
+    }
+    if (
+      existing.status === "APPROVED" ||
+      existing.appliedToBudgetAt != null
+    ) {
+      throw new ConflictException(
+        "Không thể import hạng mục vào báo giá đã phê duyệt (APPROVED) hoặc đã áp dụng ngân sách",
+      );
+    }
+    if (existing.status !== "DRAFT" && existing.status !== "SENT") {
+      throw new BadRequestException(
+        "Chỉ có thể import hạng mục vào báo giá ở trạng thái DRAFT hoặc SENT",
+      );
+    }
+
+    const incomingSections = this.normalizeSectionsInput(data.sections);
+    const existingSections: QuotationSectionInput[] = (
+      existing.sections ?? []
+    ).map((s: any) => ({
+      code: s.code,
+      title: s.title,
+      pricingMode: s.pricingMode ?? null,
+      milestoneId: s.milestoneId ?? null,
+      budgetCategoryCode: s.budgetCategoryCode ?? null,
+      sortOrder: s.sortOrder,
+      items: (s.items ?? []).map((it: any) => ({
+        code: it.code ?? null,
+        name: it.name,
+        unit: it.unit,
+        quantity: Number(it.quantity ?? 0),
+        areaFactor: Number(it.areaFactor ?? 1),
+        materialUnitPrice: Number(it.materialUnitPrice ?? 0),
+        laborUnitPrice: Number(it.laborUnitPrice ?? 0),
+        machineUnitPrice: Number(it.machineUnitPrice ?? 0),
+        unitPrice: Number(it.unitPrice ?? 0),
+        budgetCategoryCode: it.budgetCategoryCode ?? null,
+        materialCatalogId: it.materialCatalogId ?? null,
+        sortOrder: it.sortOrder,
+        note: it.note ?? null,
+      })),
+    }));
+
+    const maxExistingSort = existingSections.reduce(
+      (max, s) => Math.max(max, Number(s.sortOrder ?? 0)),
+      0,
+    );
+    const combinedSections: QuotationSectionInput[] =
+      mode === "REPLACE"
+        ? incomingSections
+        : [
+            ...existingSections,
+            ...incomingSections.map((s, idx) => ({
+              ...s,
+              sortOrder: maxExistingSort + idx + 1,
+            })),
+          ];
+
+    const overheadPct = round2(Number(existing.overheadPct ?? 0));
+    const contingencyPct = round2(Number(existing.contingencyPct ?? 0));
+    const profitPct = round2(Number(existing.profitPct ?? 0));
+    const vatPct = round2(Number(existing.vatPct ?? 8));
+
+    const computed = computeQuotationTotals({
+      pricingMode: existing.pricingMode,
+      overheadPct,
+      contingencyPct,
+      profitPct,
+      vatPct,
+      sections: combinedSections,
+    });
+
+    const updated = await (this.prisma as any).$transaction(async (tx: any) => {
+      await this.validateSectionMilestones(projectId, combinedSections, tx);
+      await this.validateItemMaterials(combinedSections, tx);
+      await tx.quotationSection.deleteMany({ where: { quotationId } });
+
+      const saved = await tx.projectQuotation.update({
+        where: { id: quotationId },
+        data: {
+          directCostTotal: computed.directCostTotal,
+          subtotalBeforeVat: computed.subtotalBeforeVat,
+          vatAmount: computed.vatAmount,
+          grandTotal: computed.grandTotal,
+          sections: {
+            create: computed.sections.map((section) => ({
+              code: section.code,
+              title: section.title,
+              pricingMode: section.pricingMode,
+              milestoneId: section.milestoneId,
+              budgetCategoryCode: section.budgetCategoryCode,
+              sortOrder: section.sortOrder,
+              sectionTotal: section.sectionTotal,
+              items: {
+                create: section.items.map((item) => ({
+                  code: item.code,
+                  name: item.name,
+                  unit: item.unit,
+                  quantity: item.quantity,
+                  areaFactor: item.areaFactor,
+                  materialUnitPrice: item.materialUnitPrice,
+                  laborUnitPrice: item.laborUnitPrice,
+                  machineUnitPrice: item.machineUnitPrice,
+                  unitPrice: item.unitPrice,
+                  lineTotal: item.lineTotal,
+                  budgetCategoryCode: item.budgetCategoryCode,
+                  materialCatalogId: item.materialCatalogId,
+                  sortOrder: item.sortOrder,
+                  note: item.note,
+                })),
+              },
+            })),
+          },
+        },
+        include: {
+          sections: {
+            orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
+            include: {
+              items: {
+                orderBy: [{ sortOrder: "asc" }, { id: "asc" }],
+              },
+            },
+          },
+        },
+      });
+
+      await writeFinancialAuditLog(tx, {
+        projectId,
+        entityType: "PROJECT_QUOTATION",
+        entityId: quotationId,
+        action: "IMPORT_ITEMS",
+        actorId: actor.userId,
+        beforeJson: {
+          sectionCount: existingSections.length,
+          directCostTotal: round2(Number(existing.directCostTotal ?? 0)),
+          subtotalBeforeVat: round2(Number(existing.subtotalBeforeVat ?? 0)),
+          grandTotal: round2(Number(existing.grandTotal ?? 0)),
+        },
+        afterJson: {
+          mode,
+          importedSectionCount: incomingSections.length,
+          sectionCount: computed.sections.length,
+          directCostTotal: computed.directCostTotal,
+          subtotalBeforeVat: computed.subtotalBeforeVat,
+          grandTotal: computed.grandTotal,
+        },
+      });
+
+      return saved;
+    });
+
+    const approvalThreshold = await this.getProjectApprovalThreshold(projectId);
+    return this.toQuotationDetail(updated, approvalThreshold);
+  }
+
   public async deleteQuotation(
     quotationId: number,
     actorUserId?: number,
@@ -2672,12 +3243,23 @@ export class ProjectQuotationService {
 
     const existing = await (this.prisma as any).projectQuotation.findUnique({
       where: { id: quotationId },
-      select: { id: true, projectId: true, appliedToBudgetAt: true },
+      select: {
+        id: true,
+        projectId: true,
+        code: true,
+        status: true,
+        appliedToBudgetAt: true,
+      },
     });
     if (!existing) {
       throw new NotFoundException("Quotation not found");
     }
-    await this.authz.assertProjectAccess(actor, existing.projectId, "manage");
+    await this.authz.assertProjectFinancialRole(
+      actor,
+      existing.projectId,
+      ["DIRECTOR", "PM"],
+      "Bạn không có quyền xóa báo giá của dự án này",
+    );
 
     if (existing.appliedToBudgetAt != null) {
       throw new BadRequestException(
@@ -2687,6 +3269,15 @@ export class ProjectQuotationService {
 
     await (this.prisma as any).projectQuotation.delete({
       where: { id: quotationId },
+    });
+    await writeFinancialAuditLog(this.prisma, {
+      projectId: existing.projectId,
+      entityType: "PROJECT_QUOTATION",
+      entityId: quotationId,
+      action: "DELETE",
+      actorId: actor.userId,
+      beforeJson: { id: existing.id, code: existing.code, status: existing.status },
+      afterJson: null,
     });
     return { deleted: true, id: quotationId };
   }

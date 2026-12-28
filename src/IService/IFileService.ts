@@ -38,6 +38,8 @@ export interface FileData {
   previewMetaJson?: unknown;
   conversionStatus?: string;
   conversionError?: string | null;
+  isReadOnly?: boolean;
+  isSuperseded?: boolean;
   description: string | null;
   uploadedBy: number;
   // ISO 8601 timestamps.

@@ -5,6 +5,7 @@ import {
   Get,
   Inject,
   Injectable,
+  Optional,
   Param,
   ParseIntPipe,
   Post,
@@ -18,9 +19,11 @@ import type { Request, Response } from "express";
 import {
   CreateProjectData,
   IprojectService,
+  UpdateProjectMemberRolesData,
   UpdateProjectPermissionsData,
 } from "../IService/IProjectService";
 import type {
+  ApprovalDecisionData,
   CreateBudgetAllocationData,
   CreateExpenseData,
   CreateMilestoneData,
@@ -28,6 +31,7 @@ import type {
   UpdateBudgetAllocationData,
   UpdateExpenseData,
   UpdateMilestoneData,
+  VoidExpenseData,
 } from "../IService/IProjectOverviewService";
 import type {
   ApplyCostConfigProfileData,
@@ -35,12 +39,14 @@ import type {
   CloneProjectQuotationData,
   CreateProjectQuotationData,
   CreateQuotationTemplateData,
+  ImportQuotationItemsData,
   UpdateProjectCostConfigData,
   UpdateProjectQuotationData,
   UpdateQuotationStatusData,
 } from "../IService/IProjectQuotationService";
 import { PROJECT_SERVICE } from "../TokenServices/Project.Token";
 import { GuardMiddleware } from "../middlewares/guard.middleware";
+import { FinancialApprovalsService } from "../services/Project/financial-approvals.service";
 import { ProjectOverviewService } from "../services/Project/project-overview.service";
 import { ProjectQuotationService } from "../services/Project/project-quotation.service";
 import {
@@ -63,7 +69,8 @@ export class ProjectController {
     private projectService: IprojectService,
     private readonly projectOverview: ProjectOverviewService,
     private readonly projectQuotation: ProjectQuotationService,
-    rateLimit?: RateLimitService,
+    @Optional() private readonly financialApprovals?: FinancialApprovalsService,
+    @Optional() rateLimit?: RateLimitService,
   ) {
     this.rateLimit = rateLimit ?? new RateLimitService();
   }
@@ -517,6 +524,77 @@ export class ProjectController {
   ) {
     return this.projectQuotation.listQuotations(
       id,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Post(":id/expenses/:expenseId/void")
+  async voidExpense(
+    @Param("id", ParseIntPipe) id: number,
+    @Param("expenseId", ParseIntPipe) expenseId: number,
+    @Body() data: VoidExpenseData,
+    @Req() req?: Request,
+  ) {
+    return this.projectOverview.voidExpense(
+      id,
+      expenseId,
+      data?.reason,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Post(":id/quotations/:quotationId/import-items")
+  async importQuotationItems(
+    @Param("id", ParseIntPipe) id: number,
+    @Param("quotationId", ParseIntPipe) quotationId: number,
+    @Body() data: ImportQuotationItemsData,
+    @Req() req?: Request,
+  ) {
+    return this.projectQuotation.importQuotationItems(
+      id,
+      quotationId,
+      data,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Get(":id/approvals/pending")
+  async listProjectPendingApprovals(
+    @Param("id", ParseIntPipe) id: number,
+    @Req() req?: Request,
+  ) {
+    return this.financialApprovals!.listPendingApprovals(
+      id,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Post(":id/approvals/:entityType/:entityId/decision")
+  async decideProjectApproval(
+    @Param("id", ParseIntPipe) id: number,
+    @Param("entityType") entityType: string,
+    @Param("entityId", ParseIntPipe) entityId: number,
+    @Body() data: ApprovalDecisionData,
+    @Req() req?: Request,
+  ) {
+    return this.financialApprovals!.decideApproval(
+      id,
+      entityType,
+      entityId,
+      data,
+      Number((req as any)?.user?.sub),
+    );
+  }
+
+  @Post(":id/member-roles")
+  async updateProjectMemberRoles(
+    @Param("id", ParseIntPipe) id: number,
+    @Body() data: UpdateProjectMemberRolesData,
+    @Req() req?: Request,
+  ) {
+    return this.projectService.updateProjectMemberRoles(
+      id,
+      data,
       Number((req as any)?.user?.sub),
     );
   }

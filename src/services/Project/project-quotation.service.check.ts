@@ -626,19 +626,28 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
   assert.equal(defaultCfg.profileCode, "CUSTOM");
   assert.equal(defaultCfg.defaultVatPct, 8);
 
+  // P0.3: Cost config profile & updates are locked to global ADMIN (Director) only
+  await assert.rejects(
+    service.applyCostConfigProfile(10, "TOWNHOUSE_TURNKEY", 7),
+    ForbiddenException,
+  );
   const townhouseCfg = await service.applyCostConfigProfile(
     10,
     "TOWNHOUSE_TURNKEY",
-    7,
+    1,
   );
   assert.equal(townhouseCfg.profileCode, "TOWNHOUSE_TURNKEY");
   assert.equal(townhouseCfg.defaultPricingMode, "AREA_PACKAGE");
   assert.equal(townhouseCfg.defaultOverheadPct, 5);
   assert.equal(townhouseCfg.defaultProfitPct, 12);
 
-  // Participant (id 9) cannot update cost config
+  // Participant (id 9) and PM (id 7) cannot update cost config
   await assert.rejects(
     service.updateCostConfig(10, { defaultVatPct: 10 }, 9),
+    ForbiddenException,
+  );
+  await assert.rejects(
+    service.updateCostConfig(10, { defaultVatPct: 10 }, 7),
     ForbiddenException,
   );
 
@@ -973,8 +982,10 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
     { budgetBasis: "SUBTOTAL_BEFORE_VAT", allocationMode: "REPLACE" },
     7,
   );
-  // P1-1: SUBTOTAL_BEFORE_VAT sets Project.budget = costBaseWithOverhead (150M + 7.5M + 7.5M = 165M, excluding 16.5M profit!)
-  assert.equal(baselineRes.project.contractValue, 196_020_000);
+  // P0.2: Project.contractValue is pre-VAT subtotalBeforeVat (181.5M); VAT (14.52M) & gross (196.02M) stored separately
+  assert.equal(baselineRes.project.contractValue, 181_500_000);
+  assert.equal(baselineRes.project.contractValueVat, 14_520_000);
+  assert.equal(baselineRes.project.contractValueGross, 196_020_000);
   assert.equal(baselineRes.project.budget, 165_000_000);
   assert.equal(baselineRes.allocationsUpdated, 1); // STRUCTURE updated in place
   assert.equal(baselineRes.allocationsCreated, 2); // ME_FIRE + CONTINGENCY created
@@ -1073,8 +1084,10 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
   assert.equal(rejected.length, 1, "Second concurrent applyBaseline must reject");
   assert.ok((rejected[0] as PromiseRejectedResult).reason instanceof BadRequestException);
   const voRes = (fulfilled[0] as PromiseFulfilledResult<any>).value;
-  // VO direct=20M, grand=21.6M (applied ONCE, never double-added!)
-  assert.equal(voRes.project.contractValue, 196_020_000 + 21_600_000);
+  // VO direct=20M, pre-VAT subtotal=20M, vat=1.6M, grand=21.6M (applied ONCE, never double-added!)
+  assert.equal(voRes.project.contractValue, 181_500_000 + 20_000_000);
+  assert.equal(voRes.project.contractValueVat, 14_520_000 + 1_600_000);
+  assert.equal(voRes.project.contractValueGross, 196_020_000 + 21_600_000);
   assert.equal(voRes.project.budget, 165_000_000 + 20_000_000);
   assert.equal(byCode.get("STRUCTURE").allocatedAmount, 120_000_000);
   assert.equal(voRes.allocationsUpdated, 1);
@@ -1100,7 +1113,10 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
   );
   const allValues: unknown[] = [];
   sheet.eachRow((row) => {
-    row.eachCell((cell) => allValues.push(cell.value));
+    row.eachCell((cell) => {
+      const v: any = cell.value;
+      allValues.push(v && typeof v === "object" && "result" in v ? v.result : v);
+    });
   });
   assert.ok(allValues.includes(196_020_000), "Expected grandTotal in Excel workbook");
   assert.ok(allValues.includes("Kết cấu thô"), "Expected line item in Excel workbook");
@@ -1176,7 +1192,9 @@ async function checkServiceWorkflowsApplyBaselineAndExcel() {
   // Row 11 = detailed item (areaFactor displayed as 1), Row 13 = area item (areaFactor displayed as 0.3)
   assert.equal(mixedSheet.getRow(11).getCell(6).value, 1);
   assert.equal(mixedSheet.getRow(13).getCell(6).value, 0.3);
-  assert.equal(mixedSheet.getRow(13).getCell(11).value, 15_000_000);
+  const row13Val: any = mixedSheet.getRow(13).getCell(11).value;
+  assert.equal(row13Val.formula, "E13*F13*J13");
+  assert.equal(row13Val.result, 15_000_000);
 
   // 9. ProjectServices.createProject with profileCode auto-creates costConfig preset
   let savedProjectCreatePayload: Record<string, any> | undefined;

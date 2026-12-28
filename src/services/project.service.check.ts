@@ -99,6 +99,8 @@ async function checkGetProjects() {
     progress: 0,
     budget: new Prisma.Decimal("2500.50"),
     contractValue: null,
+    contractValueVat: null,
+    contractValueGross: null,
     currency: "VND",
     expectedPersonnel: 25,
     imageUrl: null,
@@ -109,6 +111,7 @@ async function checkGetProjects() {
     modifiedBy: null,
     managerIds: [1],
     participantIds: [2],
+    memberRoles: {},
   };
   let rows = [project];
   let expectedWhere: Prisma.ProjectWhereInput = { isDelete: false, id: { in: [7] } };
@@ -138,10 +141,28 @@ async function checkGetProjects() {
   } as unknown as PrismaService;
   const service = new ProjectServices(prisma, {} as JwtService);
 
-  assert.deepEqual(await service.getProjects("", 1, 10, 7), {
-    data: [{ ...project, budget: 2500.5, imageUrl: undefined }],
-    page: 1, pageSize: 10, total: 1, totalPages: 1,
-  });
+  const listRes = await service.getProjects("", 1, 10, 7);
+  assert.equal(listRes.data[0].financialPermissions?.projectRole, "PM");
+  assert.deepEqual(
+    {
+      ...listRes,
+      data: listRes.data.map((d) => ({ ...d, financialPermissions: undefined })),
+    },
+    {
+      data: [
+        {
+          ...project,
+          budget: 2500.5,
+          imageUrl: undefined,
+          financialPermissions: undefined,
+        },
+      ],
+      page: 1,
+      pageSize: 10,
+      total: 1,
+      totalPages: 1,
+    },
+  );
   expectedWhere = {
     isDelete: false,
     id: { in: [7] },
@@ -181,6 +202,8 @@ async function checkGetProject() {
     progress: 0,
     budget: new Prisma.Decimal("2500.50"),
     contractValue: null,
+    contractValueVat: null,
+    contractValueGross: null,
     currency: "VND",
     expectedPersonnel: 25,
     imageUrl: null,
@@ -191,6 +214,7 @@ async function checkGetProject() {
     modifiedBy: null,
     managerIds: [1],
     participantIds: [2],
+    memberRoles: {},
   };
   let found: typeof project | null = project;
   let queries = 0;
@@ -212,9 +236,17 @@ async function checkGetProject() {
   } as unknown as PrismaService;
   const service = new ProjectServices(prisma, {} as JwtService);
 
-  assert.deepEqual(await service.getProject(7, 7), {
-    ...project, budget: 2500.5, imageUrl: undefined,
-  });
+  const got = await service.getProject(7, 7);
+  assert.equal(got.financialPermissions?.projectRole, "PM");
+  assert.deepEqual(
+    { ...got, financialPermissions: undefined },
+    {
+      ...project,
+      budget: 2500.5,
+      imageUrl: undefined,
+      financialPermissions: undefined,
+    },
+  );
   found = null;
   await assert.rejects(service.getProject(7, 7), NotFoundException);
   for (const id of [0, -1, 1.5, NaN, Infinity]) {

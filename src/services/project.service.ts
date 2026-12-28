@@ -16,10 +16,17 @@ import {
   ProjectData,
   ProjectListData,
   ProjectUserOption,
+  UpdateProjectMemberRolesData,
   UpdateProjectPermissionsData,
 } from "../IService/IProjectService";
-import { ResourceAuthzService } from "./Auth/resource-authz.service";
+import {
+  ASSIGNABLE_PROJECT_ROLES,
+  type AuthzActor,
+  type ProjectFinancialRole,
+  ResourceAuthzService,
+} from "./Auth/resource-authz.service";
 import { NotificationService } from "./Notification/notification.service";
+import { writeFinancialAuditLog } from "./Project/financial-hardening.util";
 import { parseOptionalDate } from "./Project/project-overview.service";
 import {
   PROJECT_PROFILE_CODES,
@@ -64,6 +71,105 @@ export class ProjectServices implements IprojectService {
       }
     }
     return unique;
+  }
+
+  private async validateMemberRoles(
+    raw: unknown,
+  ): Promise<Record<string, ProjectFinancialRole> | undefined> {
+    if (raw === undefined) return undefined;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new BadRequestException(
+        "memberRoles must be an object mapping userId to role",
+      );
+    }
+    const normalized: Record<string, ProjectFinancialRole> = {};
+    const userIds: number[] = [];
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      const trimmedKey = k.trim();
+      if (!/^\d+$/.test(trimmedKey)) {
+        throw new BadRequestException(
+          `memberRoles key "${k}" must be a positive integer user ID`,
+        );
+      }
+      const uid = Number(trimmedKey);
+      if (!Number.isSafeInteger(uid) || uid < 1 || uid > 2147483647) {
+        throw new BadRequestException(
+          `memberRoles key "${k}" must be a positive integer user ID`,
+        );
+      }
+      if (
+        typeof v !== "string" ||
+        !(ASSIGNABLE_PROJECT_ROLES as readonly string[]).includes(v)
+      ) {
+        throw new BadRequestException(
+          `Invalid member role "${String(v)}". Allowed roles: ${ASSIGNABLE_PROJECT_ROLES.join(", ")}`,
+        );
+      }
+      normalized[String(uid)] = v as ProjectFinancialRole;
+      userIds.push(uid);
+    }
+    if (userIds.length > 0) {
+      const existing = await this.prisma.user.findMany({
+        where: { id: { in: userIds } },
+        select: { id: true },
+      });
+      if (existing.length !== userIds.length) {
+        throw new BadRequestException(
+          "One or more user IDs in memberRoles do not exist",
+        );
+      }
+    }
+    return normalized;
+  }
+
+  private mapProjectRow(project: any, actor: AuthzActor): ProjectData {
+    const financialPermissions = this.authz.getProjectFinancialPermissions(
+      actor,
+      project,
+    );
+    const base: ProjectData = {
+      id: project.id,
+      name: project.name,
+      projectCode: project.projectCode,
+      location: project.location,
+      status: project.status,
+      progress: project.progress,
+      budget:
+        typeof project.budget?.toNumber === "function"
+          ? project.budget.toNumber()
+          : Number(project.budget ?? 0),
+      currency: project.currency ?? "VND",
+      expectedPersonnel: project.expectedPersonnel,
+      imageUrl: project.imageUrl ?? undefined,
+      description: project.description,
+      startDate: project.startDate
+        ? new Date(project.startDate).toISOString()
+        : null,
+      plannedEndDate: project.plannedEndDate
+        ? new Date(project.plannedEndDate).toISOString()
+        : null,
+      createdBy: project.createdBy,
+      modifiedBy: project.modifiedBy,
+      managerIds: project.managerIds,
+      participantIds: project.participantIds,
+      memberRoles: this.authz.parseMemberRoles(project.memberRoles),
+      financialPermissions,
+    };
+
+    if (financialPermissions.canViewContractValue) {
+      base.contractValue =
+        project.contractValue != null ? Number(project.contractValue) : null;
+      base.contractValueVat =
+        project.contractValueVat != null
+          ? Number(project.contractValueVat)
+          : null;
+      base.contractValueGross =
+        project.contractValueGross != null
+          ? Number(project.contractValueGross)
+          : null;
+    }
+
+    return base;
   }
 
   public async listActiveUsers(
@@ -199,6 +305,8 @@ export class ProjectServices implements IprojectService {
           progress: true,
           budget: true,
           contractValue: true,
+          contractValueVat: true,
+          contractValueGross: true,
           currency: true,
           expectedPersonnel: true,
           imageUrl: true,
@@ -209,22 +317,14 @@ export class ProjectServices implements IprojectService {
           modifiedBy: true,
           managerIds: true,
           participantIds: true,
+          memberRoles: true,
         },
       }),
       this.prisma.project.count({ where }),
     ]);
 
     return {
-      data: projects.map((project) => ({
-        ...project,
-        budget: project.budget.toNumber(),
-        contractValue:
-          project.contractValue != null ? Number(project.contractValue) : null,
-        currency: project.currency ?? "VND",
-        imageUrl: project.imageUrl ?? undefined,
-        startDate: project.startDate?.toISOString() ?? null,
-        plannedEndDate: project.plannedEndDate?.toISOString() ?? null,
-      })),
+      data: projects.map((project) => this.mapProjectRow(project, actor)),
       page,
       pageSize,
       total,
@@ -254,6 +354,8 @@ export class ProjectServices implements IprojectService {
         progress: true,
         budget: true,
         contractValue: true,
+        contractValueVat: true,
+        contractValueGross: true,
         currency: true,
         expectedPersonnel: true,
         imageUrl: true,
@@ -264,6 +366,7 @@ export class ProjectServices implements IprojectService {
         modifiedBy: true,
         managerIds: true,
         participantIds: true,
+        memberRoles: true,
       },
     });
 
@@ -271,16 +374,7 @@ export class ProjectServices implements IprojectService {
       throw new NotFoundException("Project not found");
     }
 
-    return {
-      ...project,
-      budget: project.budget.toNumber(),
-      contractValue:
-        project.contractValue != null ? Number(project.contractValue) : null,
-      currency: project.currency ?? "VND",
-      imageUrl: project.imageUrl ?? undefined,
-      startDate: project.startDate?.toISOString() ?? null,
-      plannedEndDate: project.plannedEndDate?.toISOString() ?? null,
-    };
+    return this.mapProjectRow(project, actor);
   }
 
   private normalizeProjectData(data: CreateProjectData) {
@@ -567,21 +661,52 @@ export class ProjectServices implements IprojectService {
     if (
       !data ||
       typeof data !== "object" ||
-      (data.managerIds === undefined && data.participantIds === undefined)
+      (data.managerIds === undefined &&
+        data.participantIds === undefined &&
+        data.memberRoles === undefined)
     ) {
       throw new BadRequestException(
-        "At least one of managerIds or participantIds is required",
+        "At least one of managerIds, participantIds, or memberRoles is required",
       );
     }
     const prevProject = await this.authz.assertProjectAccess(actor, id, "manage");
-    const managerIds = await this.validateMemberIds(
+    let managerIds = await this.validateMemberIds(
       data.managerIds,
       "managerIds",
     );
-    const participantIds = await this.validateMemberIds(
+    let participantIds = await this.validateMemberIds(
       data.participantIds,
       "participantIds",
     );
+    const memberRoles = await this.validateMemberRoles(data.memberRoles);
+
+    // Ensure users granted explicit functional roles are included in project membership lists
+    if (memberRoles) {
+      const nextManagers = new Set(
+        managerIds ?? this.authz.parseMemberIds(prevProject.managerIds),
+      );
+      const nextParticipants = new Set(
+        participantIds ?? this.authz.parseMemberIds(prevProject.participantIds),
+      );
+      let membershipChanged = false;
+      for (const [uidStr, role] of Object.entries(memberRoles)) {
+        const uid = Number(uidStr);
+        if (uid === prevProject.createdBy) continue;
+        if (role === "PM") {
+          if (!nextManagers.has(uid)) {
+            nextManagers.add(uid);
+            membershipChanged = true;
+          }
+        } else if (!nextManagers.has(uid) && !nextParticipants.has(uid)) {
+          nextParticipants.add(uid);
+          membershipChanged = true;
+        }
+      }
+      if (membershipChanged) {
+        managerIds = Array.from(nextManagers);
+        participantIds = Array.from(nextParticipants);
+      }
+    }
 
     try {
       const updated = await this.prisma.project.update({
@@ -589,6 +714,9 @@ export class ProjectServices implements IprojectService {
         data: {
           ...(managerIds !== undefined ? { managerIds } : {}),
           ...(participantIds !== undefined ? { participantIds } : {}),
+          ...(memberRoles !== undefined
+            ? { memberRoles: memberRoles as unknown as Prisma.InputJsonValue }
+            : {}),
           modifiedBy: actor.userId,
         },
         select: {
@@ -600,6 +728,8 @@ export class ProjectServices implements IprojectService {
           progress: true,
           budget: true,
           contractValue: true,
+          contractValueVat: true,
+          contractValueGross: true,
           currency: true,
           expectedPersonnel: true,
           imageUrl: true,
@@ -610,6 +740,7 @@ export class ProjectServices implements IprojectService {
           modifiedBy: true,
           managerIds: true,
           participantIds: true,
+          memberRoles: true,
         },
       });
       await this.notifyAddedMembers(
@@ -619,16 +750,18 @@ export class ProjectServices implements IprojectService {
         managerIds,
         participantIds,
       );
-      return {
-        ...updated,
-        budget: updated.budget.toNumber(),
-        contractValue:
-          updated.contractValue != null ? Number(updated.contractValue) : null,
-        currency: updated.currency ?? "VND",
-        imageUrl: updated.imageUrl ?? undefined,
-        startDate: updated.startDate?.toISOString() ?? null,
-        plannedEndDate: updated.plannedEndDate?.toISOString() ?? null,
-      };
+      if (memberRoles !== undefined) {
+        await writeFinancialAuditLog(this.prisma, {
+          projectId: id,
+          entityType: "PROJECT_MEMBER_ROLES",
+          entityId: id,
+          action: "UPDATE_MEMBER_ROLES",
+          actorId: actor.userId,
+          beforeJson: this.authz.parseMemberRoles(prevProject.memberRoles),
+          afterJson: memberRoles,
+        });
+      }
+      return this.mapProjectRow(updated, actor);
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -638,6 +771,21 @@ export class ProjectServices implements IprojectService {
       }
       throw error;
     }
+  }
+
+  public async updateProjectMemberRoles(
+    id: number,
+    data: UpdateProjectMemberRolesData,
+    actorUserId?: number,
+  ): Promise<ProjectData> {
+    if (!data || typeof data !== "object" || data.memberRoles === undefined) {
+      throw new BadRequestException("memberRoles is required");
+    }
+    return this.updateProjectPermissions(
+      id,
+      { memberRoles: data.memberRoles },
+      actorUserId,
+    );
   }
 
   public async deleteProject(id: string, actorUserId?: number): Promise<void> {

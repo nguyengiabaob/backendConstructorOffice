@@ -12,6 +12,129 @@ const MAX_INT32 = 2147483647;
 export type UserRole = "USER" | "ADMIN";
 export type AccessMode = "read" | "write" | "manage";
 export type FileActorLevel = "admin" | "manage" | "participant" | "none";
+export type ProjectFinancialRole =
+  | "DIRECTOR"
+  | "PM"
+  | "QS"
+  | "ACCOUNTANT"
+  | "SITE_ENGINEER";
+
+export const PROJECT_FINANCIAL_ROLES: readonly ProjectFinancialRole[] = [
+  "DIRECTOR",
+  "PM",
+  "QS",
+  "ACCOUNTANT",
+  "SITE_ENGINEER",
+];
+
+export const ASSIGNABLE_PROJECT_ROLES: readonly Exclude<
+  ProjectFinancialRole,
+  "DIRECTOR"
+>[] = ["PM", "QS", "ACCOUNTANT", "SITE_ENGINEER"];
+
+export interface ProjectFinancialPermissions {
+  projectRole: ProjectFinancialRole;
+  canViewContractValue: boolean;
+  canViewPnl: boolean;
+  canViewQuotations: boolean;
+  canEditQuotations: boolean;
+  canEditCostConfig: boolean;
+  canManageExpenses: boolean;
+  canManageMaterialPlans: boolean;
+  canPostMaterialTransactions: boolean;
+  canManageLaborFinancials: boolean;
+  canApproveBelowThreshold: boolean;
+  canApproveAboveThreshold: boolean;
+  canManageMemberRoles: boolean;
+}
+
+export function computeFinancialPermissions(
+  role: ProjectFinancialRole,
+): ProjectFinancialPermissions {
+  switch (role) {
+    case "DIRECTOR":
+      return {
+        projectRole: "DIRECTOR",
+        canViewContractValue: true,
+        canViewPnl: true,
+        canViewQuotations: true,
+        canEditQuotations: true,
+        canEditCostConfig: true,
+        canManageExpenses: true,
+        canManageMaterialPlans: true,
+        canPostMaterialTransactions: true,
+        canManageLaborFinancials: true,
+        canApproveBelowThreshold: true,
+        canApproveAboveThreshold: true,
+        canManageMemberRoles: true,
+      };
+    case "PM":
+      return {
+        projectRole: "PM",
+        canViewContractValue: true,
+        canViewPnl: true,
+        canViewQuotations: true,
+        canEditQuotations: true,
+        canEditCostConfig: false,
+        canManageExpenses: true,
+        canManageMaterialPlans: true,
+        canPostMaterialTransactions: true,
+        canManageLaborFinancials: true,
+        canApproveBelowThreshold: true,
+        canApproveAboveThreshold: false,
+        canManageMemberRoles: true,
+      };
+    case "QS":
+      return {
+        projectRole: "QS",
+        canViewContractValue: true,
+        canViewPnl: true,
+        canViewQuotations: true,
+        canEditQuotations: true,
+        canEditCostConfig: false,
+        canManageExpenses: false,
+        canManageMaterialPlans: true,
+        canPostMaterialTransactions: false,
+        canManageLaborFinancials: false,
+        canApproveBelowThreshold: false,
+        canApproveAboveThreshold: false,
+        canManageMemberRoles: false,
+      };
+    case "ACCOUNTANT":
+      return {
+        projectRole: "ACCOUNTANT",
+        canViewContractValue: true,
+        canViewPnl: true,
+        canViewQuotations: true,
+        canEditQuotations: false,
+        canEditCostConfig: false,
+        canManageExpenses: true,
+        canManageMaterialPlans: false,
+        canPostMaterialTransactions: true,
+        canManageLaborFinancials: true,
+        canApproveBelowThreshold: true,
+        canApproveAboveThreshold: false,
+        canManageMemberRoles: false,
+      };
+    case "SITE_ENGINEER":
+    default:
+      return {
+        projectRole: "SITE_ENGINEER",
+        canViewContractValue: false,
+        canViewPnl: false,
+        canViewQuotations: false,
+        canEditQuotations: false,
+        canEditCostConfig: false,
+        canManageExpenses: false,
+        canManageMaterialPlans: false,
+        canPostMaterialTransactions: false,
+        canManageLaborFinancials: false,
+        canApproveBelowThreshold: false,
+        canApproveAboveThreshold: false,
+        canManageMemberRoles: false,
+      };
+  }
+}
 
 export interface AuthzActor {
   userId: number;
@@ -130,6 +253,68 @@ export class ResourceAuthzService {
     return { isDelete: false as const, id: { in: allowed } };
   }
 
+  parseMemberRoles(raw: unknown): Record<string, ProjectFinancialRole> {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const result: Record<string, ProjectFinancialRole> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (!/^\d+$/.test(k.trim())) continue;
+      const uid = Number(k.trim());
+      if (!Number.isSafeInteger(uid) || uid < 1 || uid > MAX_INT32) continue;
+      if (
+        typeof v === "string" &&
+        PROJECT_FINANCIAL_ROLES.includes(v as ProjectFinancialRole)
+      ) {
+        result[String(uid)] = v as ProjectFinancialRole;
+      }
+    }
+    return result;
+  }
+
+  resolveProjectFinancialRole(
+    actor: AuthzActor,
+    project: {
+      createdBy: number;
+      managerIds?: unknown;
+      participantIds?: unknown;
+      memberRoles?: unknown;
+    },
+  ): ProjectFinancialRole | null {
+    if (actor.role === "ADMIN") return "DIRECTOR";
+
+    const isOwner = project.createdBy === actor.userId;
+    const isManager = this.parseMemberIds(project.managerIds).includes(
+      actor.userId,
+    );
+    const isParticipant = this.parseMemberIds(project.participantIds).includes(
+      actor.userId,
+    );
+    if (!isOwner && !isManager && !isParticipant) return null;
+
+    const rolesMap = this.parseMemberRoles(project.memberRoles);
+    const explicit = rolesMap[String(actor.userId)];
+    if (explicit) {
+      // Non-ADMIN users can never elevate to global DIRECTOR via project memberRoles.
+      return explicit === "DIRECTOR" ? "PM" : explicit;
+    }
+
+    if (isOwner || isManager) return "PM";
+    return "SITE_ENGINEER";
+  }
+
+  getProjectFinancialPermissions(
+    actor: AuthzActor,
+    project: {
+      createdBy: number;
+      managerIds?: unknown;
+      participantIds?: unknown;
+      memberRoles?: unknown;
+    },
+  ): ProjectFinancialPermissions {
+    const role =
+      this.resolveProjectFinancialRole(actor, project) ?? "SITE_ENGINEER";
+    return computeFinancialPermissions(role);
+  }
+
   async assertProjectAccess(
     actor: AuthzActor,
     projectId: number,
@@ -143,6 +328,7 @@ export class ResourceAuthzService {
         createdBy: true,
         managerIds: true,
         participantIds: true,
+        memberRoles: true,
         isDelete: true,
       },
     });
@@ -166,6 +352,21 @@ export class ResourceAuthzService {
       );
     }
     return project;
+  }
+
+  async assertProjectFinancialRole(
+    actor: AuthzActor,
+    projectId: number,
+    allowedRoles: readonly ProjectFinancialRole[],
+    message = "You do not have financial permission for this action on this project",
+    db: any = this.prisma,
+  ): Promise<{ project: any; role: ProjectFinancialRole }> {
+    const project = await this.assertProjectAccess(actor, projectId, "read", db);
+    const role = this.resolveProjectFinancialRole(actor, project);
+    if (!role || !allowedRoles.includes(role)) {
+      throw new ForbiddenException(message);
+    }
+    return { project, role };
   }
 
   async assertTaskAccess(
