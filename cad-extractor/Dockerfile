@@ -28,7 +28,7 @@ RUN curl -fsSL "https://ftp.gnu.org/gnu/libredwg/libredwg-${LIBREDWG_VERSION}.ta
     && dwg2dxf --version
 
 # Stage 2: Minimal Python runtime with LibreDWG CLI + ezdxf FastAPI sidecar
-FROM python:3.12-slim
+FROM python:3.12-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

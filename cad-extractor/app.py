@@ -47,7 +47,9 @@ def _verify_secret(x_extractor_secret: Optional[str]) -> None:
     expected = (os.getenv("CAD_EXTRACTOR_SECRET") or "").strip()
     if expected:
         provided = (x_extractor_secret or "").strip()
-        if not provided or not hmac.compare_digest(provided, expected):
+        if not provided or not hmac.compare_digest(
+            provided.encode("utf-8"), expected.encode("utf-8")
+        ):
             raise HTTPException(
                 status_code=401,
                 detail="Invalid or missing X-Extractor-Secret header.",
