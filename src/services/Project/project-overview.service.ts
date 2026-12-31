@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
   Optional,
@@ -36,6 +37,7 @@ import type {
   UpdateBudgetAllocationData,
   UpdateExpenseData,
   UpdateMilestoneData,
+  VoidExpenseResult,
 } from "../../IService/IProjectOverviewService";
 import {
   type AuthzActor,
@@ -46,6 +48,16 @@ import {
   computeExpenseBreakdownBySource,
   computeProjectMaterialMetrics,
 } from "../Material/material.service";
+import {
+  assertDirectorApprovalIfRequired,
+  isActiveExpenseRow,
+  isNormalExpenseRow,
+  needsDirectorApprovalForAmount,
+  resolveExpenseNetAmount,
+  resolveExpenseVatAmount,
+  voidAndReverseExpenseInTx,
+  writeFinancialAuditLog,
+} from "./financial-hardening.util";
 import {
   buildDefaultCostConfigData,
   computeQuotationOverviewSummary,
@@ -130,6 +142,12 @@ const EXPENSE_STATUSES: readonly ExpenseStatus[] = [
   "DRAFT",
   "APPROVED",
   "PAID",
+  "VOIDED",
+];
+const MUTABLE_EXPENSE_STATUSES: readonly Exclude<ExpenseStatus, "VOIDED">[] = [
+  "DRAFT",
+  "APPROVED",
+  "PAID",
 ];
 
 const DEFAULT_MILESTONES: ReadonlyArray<{
@@ -202,7 +220,10 @@ export interface AllocationCalcInput {
 export interface ExpenseCalcInput {
   allocationId: number;
   amount: unknown;
-  status: ExpenseStatus;
+  subtotalNet?: unknown;
+  vatAmount?: unknown;
+  status: ExpenseStatus | string;
+  entryType?: string | null;
 }
 
 export function clampProgress(value: number): number {
@@ -376,9 +397,15 @@ export function computeBudgetSummary(
   >();
   let disbursedTotal = 0;
   let approvedTotal = 0;
+  let disbursedVatTotal = 0;
+  let approvedVatTotal = 0;
+  let activeOrDraftCount = 0;
 
   for (const exp of expenses) {
-    const amount = Number(exp.amount ?? 0);
+    if (!isNormalExpenseRow(exp) || exp.status === "VOIDED") continue;
+    activeOrDraftCount += 1;
+    const amount = resolveExpenseNetAmount(exp);
+    const vat = resolveExpenseVatAmount(exp);
     const bucket = totalsByAllocation.get(exp.allocationId) ?? {
       paid: 0,
       approved: 0,
@@ -387,9 +414,11 @@ export function computeBudgetSummary(
     if (exp.status === "PAID") {
       bucket.paid += amount;
       disbursedTotal += amount;
+      disbursedVatTotal += vat;
     } else if (exp.status === "APPROVED") {
       bucket.approved += amount;
       approvedTotal += amount;
+      approvedVatTotal += vat;
     } else if (exp.status === "DRAFT") {
       bucket.draft += amount;
     }
@@ -398,6 +427,8 @@ export function computeBudgetSummary(
 
   disbursedTotal = roundMoney(disbursedTotal);
   approvedTotal = roundMoney(approvedTotal);
+  disbursedVatTotal = roundMoney(disbursedVatTotal);
+  approvedVatTotal = roundMoney(approvedVatTotal);
 
   let allocatedTotal = 0;
   const allocationItems: BudgetAllocationItemData[] = allocations.map((a) => {
@@ -447,12 +478,14 @@ export function computeBudgetSummary(
     unallocatedBudget,
     disbursedTotal,
     approvedTotal,
+    disbursedVatTotal,
+    approvedVatTotal,
     remainingBudget,
     disbursementPct,
     isOverAllocated: allocatedTotal > totalBudget,
     isOverBudget: disbursedTotal > totalBudget,
     hasAllocations: allocations.length > 0,
-    hasExpenses: expenses.length > 0,
+    hasExpenses: activeOrDraftCount > 0,
     allocations: allocationItems,
   };
 }
@@ -501,7 +534,11 @@ export type ExpenseSourceBucket =
 export function classifyExpenseBucket(
   sourceType?: string | null,
 ): ExpenseSourceBucket {
-  if (sourceType === "MATERIAL_PURCHASE" || sourceType === "MATERIAL_ISSUE") {
+  if (
+    sourceType === "MATERIAL_PURCHASE" ||
+    sourceType === "MATERIAL_ISSUE" ||
+    sourceType === "MATERIAL_ADJUSTMENT"
+  ) {
     return "material";
   }
   if (sourceType === "LABOR_TIMESHEET" || sourceType === "SALARY_ALLOCATION") {
@@ -517,7 +554,10 @@ export interface PnlExpenseCalcInput {
   allocationId: number;
   milestoneId?: number | null;
   amount: unknown;
+  subtotalNet?: unknown;
+  vatAmount?: unknown;
   status: ExpenseStatus | string;
+  entryType?: string | null;
   sourceType?: string | null;
   spentDate?: Date | string | null;
 }
@@ -539,6 +579,8 @@ export function computeProjectPnlMetrics(input: {
     progress: number;
     currency?: string | null;
     contractValue?: unknown;
+    contractValueVat?: unknown;
+    contractValueGross?: unknown;
     budget: unknown;
   };
   milestones: readonly MilestoneItemData[];
@@ -552,6 +594,14 @@ export function computeProjectPnlMetrics(input: {
   const contractValue =
     project.contractValue != null
       ? roundMoney(Number(project.contractValue))
+      : null;
+  const contractValueVat =
+    project.contractValueVat != null
+      ? roundMoney(Number(project.contractValueVat))
+      : null;
+  const contractValueGross =
+    project.contractValueGross != null
+      ? roundMoney(Number(project.contractValueGross))
       : null;
   const budgetBaseline = budgetSummary.totalBudget;
   const progress = clampProgress(project.progress);
@@ -573,12 +623,17 @@ export function computeProjectPnlMetrics(input: {
 
   let actualCost = 0;
   let committedCost = 0;
+  let actualVatTotal = 0;
+  let committedVatTotal = 0;
 
   for (const exp of expenses) {
-    const amount = Number(exp.amount ?? 0);
+    if (!isActiveExpenseRow(exp)) continue;
+    const amount = resolveExpenseNetAmount(exp);
+    const vat = resolveExpenseVatAmount(exp);
     const bucket = classifyExpenseBucket(exp.sourceType);
     if (exp.status === "PAID") {
       actualCost += amount;
+      actualVatTotal += vat;
       costBySource[bucket].paid += amount;
       if (exp.milestoneId != null) {
         const mb = milestoneCostMap.get(exp.milestoneId) ?? {
@@ -607,6 +662,7 @@ export function computeProjectPnlMetrics(input: {
       }
     } else if (exp.status === "APPROVED") {
       committedCost += amount;
+      committedVatTotal += vat;
       costBySource[bucket].approved += amount;
       if (exp.milestoneId != null) {
         const mb = milestoneCostMap.get(exp.milestoneId) ?? {
@@ -621,6 +677,8 @@ export function computeProjectPnlMetrics(input: {
 
   actualCost = roundMoney(actualCost);
   committedCost = roundMoney(committedCost);
+  actualVatTotal = roundMoney(actualVatTotal);
+  committedVatTotal = roundMoney(committedVatTotal);
   for (const key of [
     "material",
     "labor",
@@ -825,9 +883,13 @@ export function computeProjectPnlMetrics(input: {
     progress,
     currency,
     contractValue,
+    contractValueVat,
+    contractValueGross,
     budgetBaseline,
     actualCost,
     committedCost,
+    actualVatTotal,
+    committedVatTotal,
     subcontractRemaining,
     totalExposure,
     earnedValue,
@@ -1053,7 +1115,7 @@ export class ProjectOverviewService {
     }
 
     let amount: number | undefined;
-    if (data.amount !== undefined || requireCore) {
+    if (data.amount !== undefined || (requireCore && data.subtotalNet === undefined)) {
       const parsed = parseStrictNumber(data.amount, "amount");
       if (parsed <= 0 || parsed > MAX_DECIMAL_18_2) {
         throw new BadRequestException(
@@ -1063,7 +1125,35 @@ export class ProjectOverviewService {
       amount = roundMoney(parsed);
     }
 
-    if (data.status !== undefined && !EXPENSE_STATUSES.includes(data.status)) {
+    let subtotalNet: number | undefined;
+    if (data.subtotalNet !== undefined) {
+      const parsed = parseStrictNumber(data.subtotalNet, "subtotalNet");
+      if (parsed <= 0 || parsed > MAX_DECIMAL_18_2) {
+        throw new BadRequestException(
+          `Expense subtotalNet must be greater than 0 and at most ${MAX_DECIMAL_18_2}`,
+        );
+      }
+      subtotalNet = roundMoney(parsed);
+      amount = subtotalNet;
+    } else if (amount !== undefined) {
+      subtotalNet = amount;
+    }
+
+    let vatAmount: number | undefined;
+    if (data.vatAmount !== undefined) {
+      const parsed = parseStrictNumber(data.vatAmount, "vatAmount");
+      if (parsed < 0 || parsed > MAX_DECIMAL_18_2) {
+        throw new BadRequestException(
+          `Expense vatAmount must be between 0 and ${MAX_DECIMAL_18_2}`,
+        );
+      }
+      vatAmount = roundMoney(parsed);
+    }
+
+    if (
+      data.status !== undefined &&
+      !MUTABLE_EXPENSE_STATUSES.includes(data.status as any)
+    ) {
       throw new BadRequestException("Invalid expense status");
     }
 
@@ -1098,6 +1188,8 @@ export class ProjectOverviewService {
       ...(allocationId !== undefined ? { allocationId } : {}),
       ...(milestoneId !== undefined ? { milestoneId } : {}),
       ...(amount !== undefined ? { amount } : {}),
+      ...(subtotalNet !== undefined ? { subtotalNet } : {}),
+      ...(vatAmount !== undefined ? { vatAmount } : {}),
       ...(data.status !== undefined ? { status: data.status } : {}),
       ...(spentDate !== undefined ? { spentDate } : {}),
       ...(vendor !== undefined ? { vendor } : {}),
@@ -1106,7 +1198,26 @@ export class ProjectOverviewService {
     };
   }
 
-  private toExpenseItem(row: any): ExpenseItemData {
+  private async getProjectApprovalThreshold(
+    projectId: number,
+    db: any = this.prisma,
+  ): Promise<number | null> {
+    const row = db.projectCostConfig?.findUnique
+      ? await db.projectCostConfig.findUnique({
+          where: { projectId },
+          select: { approvalRequiredAbove: true },
+        })
+      : null;
+    return row?.approvalRequiredAbove != null
+      ? roundMoney(Number(row.approvalRequiredAbove))
+      : null;
+  }
+
+  private toExpenseItem(
+    row: any,
+    approvalRequiredAbove?: number | null,
+  ): ExpenseItemData {
+    const netAmount = resolveExpenseNetAmount(row);
     return {
       id: row.id,
       projectId: row.projectId,
@@ -1117,7 +1228,18 @@ export class ProjectOverviewService {
       milestoneCode: row.milestone?.code ?? null,
       milestoneTitle: row.milestone?.title ?? null,
       amount: roundMoney(Number(row.amount ?? 0)),
+      subtotalNet: netAmount,
+      vatAmount: resolveExpenseVatAmount(row),
       status: row.status,
+      entryType: row.entryType ?? "NORMAL",
+      reversedExpenseId: row.reversedExpenseId ?? null,
+      voidedAt: toIsoOrNull(row.voidedAt),
+      voidedById: row.voidedById ?? null,
+      voidReason: row.voidReason ?? null,
+      needsDirectorApproval: needsDirectorApprovalForAmount(
+        approvalRequiredAbove,
+        netAmount,
+      ),
       spentDate: toIsoOrNull(row.spentDate) ?? new Date().toISOString(),
       vendor: row.vendor ?? null,
       description: row.description ?? null,
@@ -1200,6 +1322,8 @@ export class ProjectOverviewService {
           progress: true,
           budget: true,
           contractValue: true,
+          contractValueVat: true,
+          contractValueGross: true,
           currency: true,
           expectedPersonnel: true,
           imageUrl: true,
@@ -1210,6 +1334,7 @@ export class ProjectOverviewService {
           modifiedBy: true,
           managerIds: true,
           participantIds: true,
+          memberRoles: true,
         },
       }),
       this.prisma.projectMilestone.findMany({
@@ -1226,7 +1351,10 @@ export class ProjectOverviewService {
           allocationId: true,
           milestoneId: true,
           amount: true,
+          subtotalNet: true,
+          vatAmount: true,
           status: true,
+          entryType: true,
           sourceType: true,
           spentDate: true,
         },
@@ -1344,19 +1472,42 @@ export class ProjectOverviewService {
       project.contractValue != null
         ? roundMoney(Number(project.contractValue))
         : null;
+    const contractValueVat =
+      (project as any).contractValueVat != null
+        ? roundMoney(Number((project as any).contractValueVat))
+        : null;
+    const contractValueGross =
+      (project as any).contractValueGross != null
+        ? roundMoney(Number((project as any).contractValueGross))
+        : null;
     const currency = project.currency ?? "VND";
+    const financialPermissions = this.authz.getProjectFinancialPermissions(
+      actor,
+      project,
+    );
+    const canViewMargin = financialPermissions.canViewContractValue;
     const costConfig = costConfigRow
       ? mapCostConfigRow(costConfigRow)
       : buildDefaultCostConfigData(projectId, "CUSTOM");
-    const quotationSummary = computeQuotationOverviewSummary(
+    const rawQuotationSummary = computeQuotationOverviewSummary(
       quotations ?? [],
       contractValue,
       budgetSummary.totalBudget,
     );
+    const quotationSummary = canViewMargin
+      ? rawQuotationSummary
+      : {
+          totalCount: rawQuotationSummary.totalCount,
+          approvedCount: rawQuotationSummary.approvedCount,
+          latestApprovedId: rawQuotationSummary.latestApprovedId,
+          latestApprovedCode: rawQuotationSummary.latestApprovedCode,
+        };
     const expenseBreakdownBySource = computeExpenseBreakdownBySource(
       expenses as Array<{
         amount: unknown;
+        subtotalNet?: unknown;
         status: string;
+        entryType?: string | null;
         sourceType?: string | null;
       }>,
     );
@@ -1378,6 +1529,8 @@ export class ProjectOverviewService {
         progress: effectiveProgress,
         currency,
         contractValue,
+        contractValueVat,
+        contractValueGross,
         budget: project.budget,
       },
       milestones: computedMilestones,
@@ -1386,15 +1539,21 @@ export class ProjectOverviewService {
       subcontracts: (subcontracts ?? []) as PnlSubcontractCalcInput[],
       overPlanMaterialCount: materialSummary.overPlanCount,
     });
-    const pnlSnapshot: OverviewPnlSnapshotData = {
-      actualCost: pnl.actualCost,
-      committedCost: pnl.committedCost,
-      earnedValue: pnl.earnedValue,
-      cpi: pnl.cpi,
-      eac: pnl.eac,
-      projectedMargin: pnl.projectedMargin,
-      healthStatus: pnl.healthStatus,
-    };
+    const pnlSnapshot: OverviewPnlSnapshotData = canViewMargin
+      ? {
+          actualCost: pnl.actualCost,
+          committedCost: pnl.committedCost,
+          earnedValue: pnl.earnedValue,
+          cpi: pnl.cpi,
+          eac: pnl.eac,
+          projectedMargin: pnl.projectedMargin,
+          healthStatus: pnl.healthStatus,
+        }
+      : {
+          actualCost: pnl.actualCost,
+          committedCost: pnl.committedCost,
+          healthStatus: pnl.healthStatus,
+        };
 
     const projectData: ProjectData = {
       id: project.id,
@@ -1404,7 +1563,9 @@ export class ProjectOverviewService {
       status: project.status,
       progress: effectiveProgress,
       budget: Number(project.budget),
-      contractValue,
+      ...(canViewMargin
+        ? { contractValue, contractValueVat, contractValueGross }
+        : {}),
       currency,
       expectedPersonnel: project.expectedPersonnel,
       imageUrl: project.imageUrl ?? undefined,
@@ -1415,6 +1576,8 @@ export class ProjectOverviewService {
       modifiedBy: project.modifiedBy,
       managerIds: project.managerIds,
       participantIds: project.participantIds,
+      memberRoles: this.authz.parseMemberRoles((project as any).memberRoles),
+      financialPermissions,
     };
 
     return {
@@ -1438,7 +1601,12 @@ export class ProjectOverviewService {
   ): Promise<ProjectPnlData> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(projectId, "Project ID");
-    await this.authz.assertProjectAccess(actor, projectId, "read");
+    await this.authz.assertProjectFinancialRole(
+      actor,
+      projectId,
+      ["DIRECTOR", "PM", "QS", "ACCOUNTANT"],
+      "Bạn không có quyền xem báo cáo P&L / EVM của dự án này",
+    );
 
     const [
       project,
@@ -1459,6 +1627,8 @@ export class ProjectOverviewService {
           progress: true,
           budget: true,
           contractValue: true,
+          contractValueVat: true,
+          contractValueGross: true,
           currency: true,
         },
       }),
@@ -1476,7 +1646,10 @@ export class ProjectOverviewService {
           allocationId: true,
           milestoneId: true,
           amount: true,
+          subtotalNet: true,
+          vatAmount: true,
           status: true,
+          entryType: true,
           sourceType: true,
           spentDate: true,
         },
@@ -1565,6 +1738,8 @@ export class ProjectOverviewService {
         progress: weightedProgress ?? project.progress,
         currency: project.currency ?? "VND",
         contractValue: project.contractValue,
+        contractValueVat: (project as any).contractValueVat,
+        contractValueGross: (project as any).contractValueGross,
         budget: project.budget,
       },
       milestones: computedMilestones,
@@ -1592,7 +1767,13 @@ export class ProjectOverviewService {
         progress: true,
         budget: true,
         contractValue: true,
+        contractValueVat: true,
+        contractValueGross: true,
         currency: true,
+        createdBy: true,
+        managerIds: true,
+        participantIds: true,
+        memberRoles: true,
       },
       orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
     });
@@ -1604,9 +1785,13 @@ export class ProjectOverviewService {
           activeProjects: 0,
           averageProgress: 0,
           totalContractValue: 0,
+          totalContractValueVat: 0,
+          totalContractValueGross: 0,
           totalBudgetBaseline: 0,
           totalActualCost: 0,
           totalCommittedCost: 0,
+          totalActualVat: 0,
+          totalCommittedVat: 0,
           totalProjectedMargin: 0,
           atRiskProjectsCount: 0,
           overBudgetProjectsCount: 0,
@@ -1642,6 +1827,7 @@ export class ProjectOverviewService {
       allMaterialPlans,
       allSiteLocations,
       pendingMaterialTxs,
+      pendingQuotations,
     ] = await Promise.all([
       this.prisma.projectMilestone.findMany({
         where: { projectId: { in: projectIds } },
@@ -1658,7 +1844,10 @@ export class ProjectOverviewService {
           allocationId: true,
           milestoneId: true,
           amount: true,
+          subtotalNet: true,
+          vatAmount: true,
           status: true,
+          entryType: true,
           sourceType: true,
           spentDate: true,
         },
@@ -1727,6 +1916,15 @@ export class ProjectOverviewService {
             select: { id: true },
           })
         : Promise.resolve([]),
+      (this.prisma as any).projectQuotation?.findMany
+        ? (this.prisma as any).projectQuotation.findMany({
+            where: {
+              projectId: { in: projectIds },
+              status: { in: ["DRAFT", "SENT"] },
+            },
+            select: { id: true, projectId: true },
+          })
+        : Promise.resolve([]),
     ]);
 
     const locationIds = (allSiteLocations ?? []).map((l: any) => l.id);
@@ -1790,7 +1988,9 @@ export class ProjectOverviewService {
     const globalCostBySource = computeExpenseBreakdownBySource(
       allExpenses as Array<{
         amount: unknown;
+        subtotalNet?: unknown;
         status: string;
+        entryType?: string | null;
         sourceType?: string | null;
       }>,
     );
@@ -1798,10 +1998,15 @@ export class ProjectOverviewService {
     const uniqueActiveWorkerIds = new Set<number>();
     let activeProjects = 0;
     let progressSum = 0;
+    let anyCanViewContractValue = false;
     let totalContractValue = 0;
+    let totalContractValueVat = 0;
+    let totalContractValueGross = 0;
     let totalBudgetBaseline = 0;
     let totalActualCost = 0;
     let totalCommittedCost = 0;
+    let totalActualVat = 0;
+    let totalCommittedVat = 0;
     let totalProjectedMargin = 0;
     let atRiskProjectsCount = 0;
     let overBudgetProjectsCount = 0;
@@ -1809,9 +2014,13 @@ export class ProjectOverviewService {
     let totalOverPlanMaterials = 0;
 
     let pendingApprovalCount =
-      (allSettlements?.length ?? 0) + (pendingMaterialTxs?.length ?? 0);
+      (allSettlements?.length ?? 0) +
+      (pendingMaterialTxs?.length ?? 0) +
+      (pendingQuotations?.length ?? 0);
     for (const exp of allExpenses) {
-      if (exp.status === "DRAFT") pendingApprovalCount += 1;
+      if (isNormalExpenseRow(exp as any) && exp.status === "DRAFT") {
+        pendingApprovalCount += 1;
+      }
     }
     for (const sub of allSubcontracts ?? []) {
       for (const acc of sub.acceptances ?? []) {
@@ -1858,6 +2067,8 @@ export class ProjectOverviewService {
           progress: effectiveProgress,
           currency: p.currency ?? "VND",
           contractValue: p.contractValue,
+          contractValueVat: (p as any).contractValueVat,
+          contractValueGross: (p as any).contractValueGross,
           budget: p.budget,
         },
         milestones: computedMilestones,
@@ -1866,6 +2077,10 @@ export class ProjectOverviewService {
         subcontracts: pSubcontracts as PnlSubcontractCalcInput[],
         overPlanMaterialCount: pMatSummary.overPlanCount,
       });
+
+      const perms = this.authz.getProjectFinancialPermissions(actor, p as any);
+      const canViewMargin = perms.canViewContractValue;
+      if (canViewMargin) anyCanViewContractValue = true;
 
       const projWorkerIds = new Set<number>();
       for (const a of pAssignments) {
@@ -1879,13 +2094,23 @@ export class ProjectOverviewService {
         activeProjects += 1;
       }
       progressSum += effectiveProgress;
-      if (pnl.contractValue != null) totalContractValue += pnl.contractValue;
+      if (canViewMargin) {
+        if (pnl.contractValue != null) totalContractValue += pnl.contractValue;
+        if (pnl.contractValueVat != null) {
+          totalContractValueVat += pnl.contractValueVat;
+        }
+        if (pnl.contractValueGross != null) {
+          totalContractValueGross += pnl.contractValueGross;
+        }
+        if (pnl.projectedMargin != null) {
+          totalProjectedMargin += pnl.projectedMargin;
+        }
+      }
       totalBudgetBaseline += pnl.budgetBaseline;
       totalActualCost += pnl.actualCost;
       totalCommittedCost += pnl.committedCost;
-      if (pnl.projectedMargin != null) {
-        totalProjectedMargin += pnl.projectedMargin;
-      }
+      totalActualVat += pnl.actualVatTotal;
+      totalCommittedVat += pnl.committedVatTotal;
       if (pnl.healthStatus === "AT_RISK") atRiskProjectsCount += 1;
       if (pnl.budgetBaseline > 0 && pnl.actualCost > pnl.budgetBaseline) {
         overBudgetProjectsCount += 1;
@@ -1893,26 +2118,34 @@ export class ProjectOverviewService {
       totalLowStockItems += pMatSummary.lowStockCount;
       totalOverPlanMaterials += pMatSummary.overPlanCount;
 
-      projectRows.push({
+      const row: PortfolioProjectRow = {
         id: p.id,
         projectCode: p.projectCode,
         name: p.name,
         location: p.location,
         status: p.status,
         progress: effectiveProgress,
-        contractValue: pnl.contractValue,
+        ...(canViewMargin
+          ? {
+              contractValue: pnl.contractValue,
+              contractValueVat: pnl.contractValueVat,
+              contractValueGross: pnl.contractValueGross,
+              projectedMargin: pnl.projectedMargin,
+              cpi: pnl.cpi,
+              eac: pnl.eac,
+            }
+          : {}),
         budget: pnl.budgetBaseline,
         actualCost: pnl.actualCost,
         committedCost: pnl.committedCost,
-        cpi: pnl.cpi,
-        eac: pnl.eac,
-        projectedMargin: pnl.projectedMargin,
+        actualVatTotal: pnl.actualVatTotal,
         healthStatus: pnl.healthStatus,
         activeWorkersCount: projWorkerIds.size,
         lowStockCount: pMatSummary.lowStockCount,
         overPlanCount: pMatSummary.overPlanCount,
         overdueTasksCount: pTaskSummary.overdue,
-      });
+      };
+      projectRows.push(row);
 
       if (pnl.budgetBaseline > 0 && pnl.actualCost > pnl.budgetBaseline) {
         alerts.push({
@@ -1924,24 +2157,26 @@ export class ProjectOverviewService {
           message: `Dự án ${p.name} vượt ngân sách dự toán.`,
         });
       }
-      if (pnl.cpi != null && pnl.cpi < 0.9) {
-        alerts.push({
-          projectId: p.id,
-          projectCode: p.projectCode,
-          projectName: p.name,
-          severity: "danger",
-          category: "EVM",
-          message: `Dự án ${p.name} có CPI báo động (${pnl.cpi}).`,
-        });
-      } else if (pnl.cpi != null && pnl.cpi < 1.0) {
-        alerts.push({
-          projectId: p.id,
-          projectCode: p.projectCode,
-          projectName: p.name,
-          severity: "warning",
-          category: "EVM",
-          message: `Dự án ${p.name} có CPI dưới chuẩn (${pnl.cpi}).`,
-        });
+      if (canViewMargin) {
+        if (pnl.cpi != null && pnl.cpi < 0.9) {
+          alerts.push({
+            projectId: p.id,
+            projectCode: p.projectCode,
+            projectName: p.name,
+            severity: "danger",
+            category: "EVM",
+            message: `Dự án ${p.name} có CPI báo động (${pnl.cpi}).`,
+          });
+        } else if (pnl.cpi != null && pnl.cpi < 1.0) {
+          alerts.push({
+            projectId: p.id,
+            projectCode: p.projectCode,
+            projectName: p.name,
+            severity: "warning",
+            category: "EVM",
+            message: `Dự án ${p.name} có CPI dưới chuẩn (${pnl.cpi}).`,
+          });
+        }
       }
       if (pMatSummary.overPlanCount > 0 || pMatSummary.lowStockCount > 0) {
         alerts.push({
@@ -1978,11 +2213,19 @@ export class ProjectOverviewService {
         totalProjects: projects.length,
         activeProjects,
         averageProgress: Math.round(progressSum / projects.length),
-        totalContractValue: roundMoney(totalContractValue),
+        ...(anyCanViewContractValue
+          ? {
+              totalContractValue: roundMoney(totalContractValue),
+              totalContractValueVat: roundMoney(totalContractValueVat),
+              totalContractValueGross: roundMoney(totalContractValueGross),
+              totalProjectedMargin: roundMoney(totalProjectedMargin),
+            }
+          : {}),
         totalBudgetBaseline: roundMoney(totalBudgetBaseline),
         totalActualCost: roundMoney(totalActualCost),
         totalCommittedCost: roundMoney(totalCommittedCost),
-        totalProjectedMargin: roundMoney(totalProjectedMargin),
+        totalActualVat: roundMoney(totalActualVat),
+        totalCommittedVat: roundMoney(totalCommittedVat),
         atRiskProjectsCount,
         overBudgetProjectsCount,
         totalActiveWorkers: uniqueActiveWorkerIds.size,
@@ -2185,7 +2428,14 @@ export class ProjectOverviewService {
       }),
       this.prisma.projectExpense.findMany({
         where: { projectId },
-        select: { allocationId: true, amount: true, status: true },
+        select: {
+          allocationId: true,
+          amount: true,
+          subtotalNet: true,
+          vatAmount: true,
+          status: true,
+          entryType: true,
+        },
       }),
     ]);
 
@@ -2321,7 +2571,14 @@ export class ProjectOverviewService {
       }),
       this.prisma.projectExpense.findMany({
         where: { allocationId },
-        select: { allocationId: true, amount: true, status: true },
+        select: {
+          allocationId: true,
+          amount: true,
+          subtotalNet: true,
+          vatAmount: true,
+          status: true,
+          entryType: true,
+        },
       }),
     ]);
 
@@ -2462,7 +2719,7 @@ export class ProjectOverviewService {
       ...(query.status !== undefined ? { status: query.status } : {}),
     };
 
-    const [rows, total] = await Promise.all([
+    const [rows, total, approvalThreshold] = await Promise.all([
       this.prisma.projectExpense.findMany({
         where,
         skip: (page - 1) * pageSize,
@@ -2474,10 +2731,11 @@ export class ProjectOverviewService {
         },
       }),
       this.prisma.projectExpense.count({ where }),
+      this.getProjectApprovalThreshold(projectId),
     ]);
 
     return {
-      items: rows.map((row) => this.toExpenseItem(row)),
+      items: rows.map((row) => this.toExpenseItem(row, approvalThreshold)),
       total,
       page,
       pageSize,
@@ -2491,7 +2749,12 @@ export class ProjectOverviewService {
   ): Promise<ExpenseItemData> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(projectId, "Project ID");
-    await this.authz.assertProjectAccess(actor, projectId, "manage");
+    await this.authz.assertProjectFinancialRole(
+      actor,
+      projectId,
+      ["DIRECTOR", "PM", "ACCOUNTANT"],
+      "Bạn không có quyền tạo khoản chi cho dự án này",
+    );
 
     const values = this.normalizeExpensePayload(data, true);
     await this.validateExpenseRelations(
@@ -2502,32 +2765,75 @@ export class ProjectOverviewService {
       values.receiptFileId,
     );
 
-    const created = await this.prisma.projectExpense.create({
-      data: {
+    const targetStatus = values.status ?? "DRAFT";
+    const netAmount = values.subtotalNet ?? values.amount!;
+    const approvalThreshold = await this.getProjectApprovalThreshold(projectId);
+    if (targetStatus === "APPROVED" || targetStatus === "PAID") {
+      assertDirectorApprovalIfRequired({
+        approvalRequiredAbove: approvalThreshold,
+        netAmount,
+        actor,
+        message:
+          "Khoản chi vượt ngưỡng phê duyệt — yêu cầu quyền Giám đốc (ADMIN) để duyệt hoặc thanh toán",
+      });
+    }
+
+    const created = await this.prisma.$transaction(async (tx) => {
+      const row = await tx.projectExpense.create({
+        data: {
+          projectId,
+          allocationId: values.allocationId!,
+          milestoneId: values.milestoneId ?? null,
+          amount: netAmount,
+          subtotalNet: netAmount,
+          vatAmount: values.vatAmount ?? 0,
+          status: targetStatus,
+          entryType: "NORMAL",
+          spentDate: values.spentDate!,
+          vendor: values.vendor ?? null,
+          description: values.description ?? null,
+          receiptFileId: values.receiptFileId ?? null,
+          createdBy: actor.userId,
+        },
+        include: {
+          allocation: { select: { name: true, categoryCode: true } },
+          milestone: { select: { code: true, title: true } },
+        },
+      });
+
+      await writeFinancialAuditLog(tx, {
         projectId,
-        allocationId: values.allocationId!,
-        milestoneId: values.milestoneId ?? null,
-        amount: values.amount!,
-        status: values.status ?? "DRAFT",
-        spentDate: values.spentDate!,
-        vendor: values.vendor ?? null,
-        description: values.description ?? null,
-        receiptFileId: values.receiptFileId ?? null,
-        createdBy: actor.userId,
-      },
-      include: {
-        allocation: { select: { name: true, categoryCode: true } },
-        milestone: { select: { code: true, title: true } },
-      },
+        entityType: "PROJECT_EXPENSE",
+        entityId: row.id,
+        action:
+          targetStatus === "PAID"
+            ? "CREATE_AND_PAY"
+            : targetStatus === "APPROVED"
+              ? "CREATE_AND_APPROVE"
+              : "CREATE",
+        actorId: actor.userId,
+        beforeJson: null,
+        afterJson: {
+          id: row.id,
+          allocationId: row.allocationId,
+          amount: netAmount,
+          subtotalNet: netAmount,
+          vatAmount: values.vatAmount ?? 0,
+          status: targetStatus,
+        },
+      });
+
+      return row;
     });
 
-    return this.toExpenseItem(created);
+    return this.toExpenseItem(created, approvalThreshold);
   }
 
   public async updateExpense(
     expenseId: number,
     data: UpdateExpenseData,
     actorUserId?: number,
+    afterInTx?: (tx: any) => Promise<void>,
   ): Promise<ExpenseItemData> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(expenseId, "Expense ID");
@@ -2535,15 +2841,39 @@ export class ProjectOverviewService {
 
     const existing = await this.prisma.projectExpense.findFirst({
       where: { id: expenseId, project: { isDelete: false } },
-      select: { id: true, projectId: true, isAutoGenerated: true },
+      select: {
+        id: true,
+        projectId: true,
+        allocationId: true,
+        amount: true,
+        subtotalNet: true,
+        vatAmount: true,
+        status: true,
+        entryType: true,
+        isAutoGenerated: true,
+      },
     });
     if (!existing) {
       throw new NotFoundException("Expense not found");
     }
-    await this.authz.assertProjectAccess(actor, existing.projectId, "manage");
+    await this.authz.assertProjectFinancialRole(
+      actor,
+      existing.projectId,
+      ["DIRECTOR", "PM", "ACCOUNTANT"],
+      "Bạn không có quyền chỉnh sửa khoản chi của dự án này",
+    );
     if (existing.isAutoGenerated) {
       throw new BadRequestException(
         "Khoản chi tự động từ chứng từ nguồn — vui lòng hủy phiếu gốc thay vì xóa/sửa trực tiếp",
+      );
+    }
+    if (
+      existing.status === "PAID" ||
+      existing.status === "VOIDED" ||
+      (existing as any).entryType === "REVERSAL"
+    ) {
+      throw new ConflictException(
+        "Không thể chỉnh sửa khoản chi đã thanh toán (PAID), đã hủy (VOIDED) hoặc bút toán đảo — vui lòng sử dụng thao tác hủy bút toán (void)",
       );
     }
 
@@ -2555,16 +2885,174 @@ export class ProjectOverviewService {
       values.receiptFileId,
     );
 
-    const updated = await this.prisma.projectExpense.update({
-      where: { id: expenseId },
-      data: values,
-      include: {
-        allocation: { select: { name: true, categoryCode: true } },
-        milestone: { select: { code: true, title: true } },
-      },
+    const existingNet = resolveExpenseNetAmount(existing);
+    const nextStatus = values.status ?? existing.status;
+    const nextNetAmount =
+      values.subtotalNet ?? values.amount ?? existingNet;
+    const approvalThreshold = await this.getProjectApprovalThreshold(
+      existing.projectId,
+    );
+    if (existing.status === "APPROVED") {
+      assertDirectorApprovalIfRequired({
+        approvalRequiredAbove: approvalThreshold,
+        netAmount: Math.max(Math.abs(existingNet), Math.abs(nextNetAmount)),
+        actor,
+        message:
+          "Khoản chi đã duyệt vượt ngưỡng phê duyệt — yêu cầu quyền Giám đốc (ADMIN) để chỉnh sửa hoặc thay đổi trạng thái",
+      });
+    } else if (nextStatus === "APPROVED" || nextStatus === "PAID") {
+      assertDirectorApprovalIfRequired({
+        approvalRequiredAbove: approvalThreshold,
+        netAmount: nextNetAmount,
+        actor,
+        message:
+          "Khoản chi vượt ngưỡng phê duyệt — yêu cầu quyền Giám đốc (ADMIN) để duyệt hoặc thanh toán",
+      });
+    }
+
+    const action =
+      values.status === "PAID"
+        ? "PAY"
+        : values.status === "APPROVED" && existing.status !== "APPROVED"
+          ? "APPROVE"
+          : "UPDATE";
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const row = await tx.projectExpense.update({
+        where: { id: expenseId },
+        data: values,
+        include: {
+          allocation: { select: { name: true, categoryCode: true } },
+          milestone: { select: { code: true, title: true } },
+        },
+      });
+
+      await writeFinancialAuditLog(tx, {
+        projectId: existing.projectId,
+        entityType: "PROJECT_EXPENSE",
+        entityId: expenseId,
+        action,
+        actorId: actor.userId,
+        beforeJson: {
+          allocationId: existing.allocationId,
+          amount: roundMoney(Number(existing.amount ?? 0)),
+          subtotalNet: existingNet,
+          vatAmount: resolveExpenseVatAmount(existing),
+          status: existing.status,
+        },
+        afterJson: {
+          allocationId: row.allocationId,
+          amount: roundMoney(Number(row.amount ?? 0)),
+          subtotalNet: resolveExpenseNetAmount(row),
+          vatAmount: resolveExpenseVatAmount(row),
+          status: row.status,
+        },
+      });
+      if (afterInTx) await afterInTx(tx);
+      return row;
     });
 
-    return this.toExpenseItem(updated);
+    return this.toExpenseItem(updated, approvalThreshold);
+  }
+
+  public async voidExpense(
+    projectId: number,
+    expenseId: number,
+    reasonInput: unknown,
+    actorUserId?: number,
+    afterInTx?: (tx: any) => Promise<void>,
+  ): Promise<VoidExpenseResult> {
+    const actor = await this.authz.loadActor(actorUserId);
+    this.assertPositiveInt(projectId, "Project ID");
+    this.assertPositiveInt(expenseId, "Expense ID");
+
+    if (typeof reasonInput !== "string" || !reasonInput.trim()) {
+      throw new BadRequestException("Void reason is required");
+    }
+    const reason = reasonInput.trim();
+    if (reason.length > 1000) {
+      throw new BadRequestException("Void reason must be at most 1000 characters");
+    }
+
+    await this.authz.assertProjectFinancialRole(
+      actor,
+      projectId,
+      ["DIRECTOR", "PM", "ACCOUNTANT"],
+      "Bạn không có quyền hủy bút toán khoản chi của dự án này",
+    );
+
+    const existing = await this.prisma.projectExpense.findFirst({
+      where: { id: expenseId, projectId, project: { isDelete: false } },
+    });
+    if (!existing) {
+      throw new NotFoundException("Expense not found");
+    }
+    if (existing.isAutoGenerated) {
+      throw new BadRequestException(
+        "Khoản chi tự động từ chứng từ nguồn — vui lòng hủy phiếu gốc thay vì hủy trực tiếp khoản chi",
+      );
+    }
+    if (
+      existing.status === "VOIDED" ||
+      (existing as any).entryType === "REVERSAL"
+    ) {
+      throw new ConflictException(
+        "Khoản chi đã được hủy (VOIDED) hoặc là bút toán đảo trước đó",
+      );
+    }
+
+    const approvalThreshold = await this.getProjectApprovalThreshold(projectId);
+    const netAmount = resolveExpenseNetAmount(existing);
+    if (existing.status === "PAID" || existing.status === "APPROVED") {
+      assertDirectorApprovalIfRequired({
+        approvalRequiredAbove: approvalThreshold,
+        netAmount,
+        actor,
+        message:
+          "Khoản chi vượt ngưỡng phê duyệt — yêu cầu quyền Giám đốc (ADMIN) để hủy bút toán",
+      });
+    }
+
+    const { voidedExpense, reversalExpense } = await this.prisma.$transaction(
+      async (tx) => {
+        const fresh = await tx.projectExpense.findFirst({
+          where: { id: expenseId, projectId, project: { isDelete: false } },
+        });
+        if (!fresh) {
+          throw new NotFoundException("Expense not found");
+        }
+        if (fresh.isAutoGenerated) {
+          throw new BadRequestException(
+            "Khoản chi tự động từ chứng từ nguồn — vui lòng hủy phiếu gốc thay vì hủy trực tiếp khoản chi",
+          );
+        }
+        if (
+          fresh.status === "VOIDED" ||
+          (fresh as any).entryType === "REVERSAL"
+        ) {
+          throw new ConflictException(
+            "Khoản chi đã được hủy (VOIDED) hoặc là bút toán đảo trước đó",
+          );
+        }
+        const freshNet = resolveExpenseNetAmount(fresh);
+        if (fresh.status === "PAID" || fresh.status === "APPROVED") {
+          assertDirectorApprovalIfRequired({
+            approvalRequiredAbove: approvalThreshold,
+            netAmount: freshNet,
+            actor,
+            message:
+              "Khoản chi vượt ngưỡng phê duyệt — yêu cầu quyền Giám đốc (ADMIN) để hủy bút toán",
+          });
+        }
+        const res = await voidAndReverseExpenseInTx(tx, fresh, actor.userId, reason);
+        if (afterInTx) await afterInTx(tx);
+        return res;
+      },
+    );
+
+    return {
+      voidedExpense: this.toExpenseItem(voidedExpense, approvalThreshold),
+      reversalExpense: this.toExpenseItem(reversalExpense, approvalThreshold),
+    };
   }
 
   public async deleteExpense(
@@ -2576,19 +3064,58 @@ export class ProjectOverviewService {
 
     const existing = await this.prisma.projectExpense.findFirst({
       where: { id: expenseId, project: { isDelete: false } },
-      select: { id: true, projectId: true, isAutoGenerated: true },
+      select: {
+        id: true,
+        projectId: true,
+        amount: true,
+        subtotalNet: true,
+        vatAmount: true,
+        status: true,
+        entryType: true,
+        isAutoGenerated: true,
+      },
     });
     if (!existing) {
       throw new NotFoundException("Expense not found");
     }
-    await this.authz.assertProjectAccess(actor, existing.projectId, "manage");
+    await this.authz.assertProjectFinancialRole(
+      actor,
+      existing.projectId,
+      ["DIRECTOR", "PM", "ACCOUNTANT"],
+      "Bạn không có quyền xóa khoản chi của dự án này",
+    );
     if (existing.isAutoGenerated) {
       throw new BadRequestException(
         "Khoản chi tự động từ chứng từ nguồn — vui lòng hủy phiếu gốc thay vì xóa/sửa trực tiếp",
       );
     }
+    if (
+      existing.status !== "DRAFT" ||
+      (existing as any).entryType === "REVERSAL"
+    ) {
+      throw new ConflictException(
+        "Chỉ có thể xóa khoản chi ở trạng thái nháp (DRAFT) — đối với khoản chi đã duyệt (APPROVED), đã thanh toán (PAID) hoặc đã hủy (VOIDED), vui lòng sử dụng thao tác hủy bút toán (voidExpense)",
+      );
+    }
 
-    await this.prisma.projectExpense.delete({ where: { id: expenseId } });
+    await this.prisma.$transaction(async (tx) => {
+      await tx.projectExpense.delete({ where: { id: expenseId } });
+      await writeFinancialAuditLog(tx, {
+        projectId: existing.projectId,
+        entityType: "PROJECT_EXPENSE",
+        entityId: expenseId,
+        action: "DELETE",
+        actorId: actor.userId,
+        beforeJson: {
+          id: existing.id,
+          status: existing.status,
+          amount: roundMoney(Number(existing.amount ?? 0)),
+          subtotalNet: resolveExpenseNetAmount(existing),
+          vatAmount: resolveExpenseVatAmount(existing),
+        },
+        afterJson: null,
+      });
+    });
     return { deleted: true, id: expenseId };
   }
 }

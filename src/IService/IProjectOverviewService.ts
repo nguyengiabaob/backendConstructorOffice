@@ -12,7 +12,8 @@ import type { OverviewLaborSummaryData } from "./ILaborService";
 
 export type MilestoneStatus = "UPCOMING" | "IN_PROGRESS" | "COMPLETED" | "DELAYED";
 export type MilestoneProgressMode = "AUTO_FROM_TASKS" | "MANUAL";
-export type ExpenseStatus = "DRAFT" | "APPROVED" | "PAID";
+export type ExpenseStatus = "DRAFT" | "APPROVED" | "PAID" | "VOIDED";
+export type ExpenseEntryType = "NORMAL" | "REVERSAL";
 export type ProgressSource = "MILESTONES" | "MANUAL";
 
 export interface MilestoneItemData {
@@ -88,6 +89,8 @@ export interface BudgetSummaryData {
   unallocatedBudget: number;
   disbursedTotal: number;
   approvedTotal: number;
+  disbursedVatTotal?: number;
+  approvedVatTotal?: number;
   remainingBudget: number;
   disbursementPct: number;
   isOverAllocated: boolean;
@@ -107,7 +110,15 @@ export interface ExpenseItemData {
   milestoneCode: string | null;
   milestoneTitle: string | null;
   amount: number;
+  subtotalNet: number;
+  vatAmount: number;
   status: ExpenseStatus;
+  entryType: ExpenseEntryType;
+  reversedExpenseId: number | null;
+  voidedAt: string | null;
+  voidedById: number | null;
+  voidReason: string | null;
+  needsDirectorApproval: boolean;
   spentDate: string;
   vendor: string | null;
   description: string | null;
@@ -124,11 +135,22 @@ export interface CreateExpenseData {
   allocationId: number;
   milestoneId?: number | null;
   amount: number;
-  status?: ExpenseStatus;
+  subtotalNet?: number;
+  vatAmount?: number;
+  status?: Exclude<ExpenseStatus, "VOIDED">;
   spentDate: string;
   vendor?: string | null;
   description?: string | null;
   receiptFileId?: number | null;
+}
+
+export interface VoidExpenseData {
+  reason: string;
+}
+
+export interface VoidExpenseResult {
+  voidedExpense: ExpenseItemData;
+  reversalExpense: ExpenseItemData;
 }
 
 export type UpdateExpenseData = Partial<CreateExpenseData>;
@@ -162,10 +184,10 @@ export type ProjectHealthStatus = "HEALTHY" | "WATCH" | "AT_RISK" | "NO_DATA";
 export interface OverviewPnlSnapshotData {
   actualCost: number;
   committedCost: number;
-  earnedValue: number;
-  cpi: number | null;
-  eac: number | null;
-  projectedMargin: number | null;
+  earnedValue?: number;
+  cpi?: number | null;
+  eac?: number | null;
+  projectedMargin?: number | null;
   healthStatus: ProjectHealthStatus;
 }
 
@@ -219,9 +241,13 @@ export interface ProjectPnlData {
   progress: number;
   currency: string;
   contractValue: number | null;
+  contractValueVat: number | null;
+  contractValueGross: number | null;
   budgetBaseline: number;
   actualCost: number;
   committedCost: number;
+  actualVatTotal: number;
+  committedVatTotal: number;
   subcontractRemaining: number;
   totalExposure: number;
   earnedValue: number;
@@ -250,11 +276,15 @@ export interface PortfolioSummaryKpis {
   totalProjects: number;
   activeProjects: number;
   averageProgress: number;
-  totalContractValue: number;
+  totalContractValue?: number;
+  totalContractValueVat?: number;
+  totalContractValueGross?: number;
   totalBudgetBaseline: number;
   totalActualCost: number;
   totalCommittedCost: number;
-  totalProjectedMargin: number;
+  totalActualVat: number;
+  totalCommittedVat: number;
+  totalProjectedMargin?: number;
   atRiskProjectsCount: number;
   overBudgetProjectsCount: number;
   totalActiveWorkers: number;
@@ -270,13 +300,16 @@ export interface PortfolioProjectRow {
   location: string;
   status: string;
   progress: number;
-  contractValue: number | null;
+  contractValue?: number | null;
+  contractValueVat?: number | null;
+  contractValueGross?: number | null;
   budget: number;
   actualCost: number;
   committedCost: number;
-  cpi: number | null;
-  eac: number | null;
-  projectedMargin: number | null;
+  actualVatTotal: number;
+  cpi?: number | null;
+  eac?: number | null;
+  projectedMargin?: number | null;
   healthStatus: ProjectHealthStatus;
   activeWorkersCount: number;
   lowStockCount: number;
@@ -304,6 +337,48 @@ export interface PortfolioSummaryData {
   taskSummary: TaskSummaryData;
   projects: PortfolioProjectRow[];
   alerts: PortfolioAlert[];
+}
+
+export type PendingApprovalEntityType =
+  | "QUOTATION"
+  | "EXPENSE"
+  | "MATERIAL_TRANSACTION"
+  | "LABOR_SETTLEMENT"
+  | "SUBCONTRACT_ACCEPTANCE";
+
+export interface PendingApprovalItem {
+  entityType: PendingApprovalEntityType;
+  entityId: number;
+  projectId: number;
+  projectName: string;
+  projectCode?: string;
+  title: string;
+  amountNet: number;
+  vatAmount: number;
+  status: string;
+  needsDirectorApproval: boolean;
+  createdAt: string;
+}
+
+export interface PendingApprovalListData {
+  items: PendingApprovalItem[];
+  total: number;
+}
+
+export type ApprovalDecisionAction = "APPROVE" | "REJECT";
+
+export interface ApprovalDecisionData {
+  action: ApprovalDecisionAction;
+  reason?: string;
+}
+
+export interface ApprovalDecisionResult {
+  entityType: PendingApprovalEntityType;
+  entityId: number;
+  projectId: number;
+  action: ApprovalDecisionAction;
+  status: string;
+  result: unknown;
 }
 
 export interface ProjectOverviewData {

@@ -40,6 +40,12 @@ import type { ProjectCostConfigData } from "../../IService/IProjectQuotationServ
 import { ResourceAuthzService } from "../Auth/resource-authz.service";
 import { round4 } from "../Material/material.service";
 import {
+  assertDirectorApprovalIfRequired,
+  needsDirectorApprovalForAmount,
+  voidAndReverseExpenseInTx,
+  writeFinancialAuditLog,
+} from "../Project/financial-hardening.util";
+import {
   MAX_DECIMAL_14_4,
   MAX_DECIMAL_18_2,
   parseOptionalDate,
@@ -664,6 +670,10 @@ export class LaborService {
     costConfig: ProjectCostConfigData,
   ): LaborSettlementItem {
     const totalAmount = round2(Number(row.totalAmount ?? 0));
+    const needsDirectorApproval = needsDirectorApprovalForAmount(
+      costConfig.approvalRequiredAbove,
+      totalAmount,
+    );
     return {
       id: row.id,
       code: row.code,
@@ -677,10 +687,8 @@ export class LaborService {
       totalWorkUnits: round2(Number(row.totalWorkUnits ?? 0)),
       totalAmount,
       status: row.status,
-      requiresDirectorApproval: Boolean(
-        costConfig.approvalRequiredAbove != null &&
-          totalAmount >= costConfig.approvalRequiredAbove,
-      ),
+      requiresDirectorApproval: needsDirectorApproval,
+      needsDirectorApproval,
       note: row.note ?? null,
       createdBy: row.createdBy,
       approvedBy: row.approvedBy ?? null,
@@ -696,6 +704,10 @@ export class LaborService {
     const grossAmount = round2(Number(row.grossAmount ?? 0));
     const netPayable = round2(Number(row.netPayable ?? 0));
     const approvalBase = Math.max(grossAmount, netPayable);
+    const needsDirectorApproval = needsDirectorApprovalForAmount(
+      costConfig.approvalRequiredAbove,
+      approvalBase,
+    );
     return {
       id: row.id,
       subcontractId: row.subcontractId,
@@ -711,10 +723,8 @@ export class LaborService {
       retentionAmount: round2(Number(row.retentionAmount ?? 0)),
       netPayable,
       status: row.status,
-      requiresDirectorApproval: Boolean(
-        costConfig.approvalRequiredAbove != null &&
-          approvalBase >= costConfig.approvalRequiredAbove,
-      ),
+      requiresDirectorApproval: needsDirectorApproval,
+      needsDirectorApproval,
       acceptanceFileId: row.acceptanceFileId ?? null,
       note: row.note ?? null,
       createdBy: row.createdBy,
@@ -1727,7 +1737,12 @@ export class LaborService {
   ): Promise<LaborSettlementItem> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(projectId, "Project ID");
-    await this.authz.assertProjectAccess(actor, projectId, "manage");
+    await this.authz.assertProjectFinancialRole(
+      actor,
+      projectId,
+      ["DIRECTOR", "PM", "ACCOUNTANT"],
+      "Bạn không có quyền tạo bảng chốt công / phân bổ lương của dự án này",
+    );
 
     if (!data || typeof data !== "object" || Array.isArray(data)) {
       throw new BadRequestException("Settlement data is required");
@@ -1942,7 +1957,7 @@ export class LaborService {
           }, 0),
         );
 
-        return tx.laborSettlement.create({
+        const row = await tx.laborSettlement.create({
           data: {
             code,
             projectId,
@@ -1960,6 +1975,22 @@ export class LaborService {
             allocation: { select: { name: true, categoryCode: true } },
           },
         });
+        await writeFinancialAuditLog(tx, {
+          projectId,
+          entityType: "LABOR_SETTLEMENT",
+          entityId: row.id,
+          action: "CREATE",
+          actorId: actor.userId,
+          beforeJson: null,
+          afterJson: {
+            id: row.id,
+            code: row.code,
+            settlementType: row.settlementType,
+            totalAmount: round2(Number(row.totalAmount ?? 0)),
+            status: row.status,
+          },
+        });
+        return row;
       });
 
       return this.mapSettlement(created, costConfig);
@@ -1972,6 +2003,7 @@ export class LaborService {
     settlementId: number,
     status: Exclude<SettlementStatus, "DRAFT">,
     actorUserId?: number,
+    afterInTx?: (tx: any) => Promise<void>,
   ): Promise<LaborSettlementItem> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(settlementId, "Settlement ID");
@@ -1987,31 +2019,39 @@ export class LaborService {
     if (!existing) {
       throw new NotFoundException("Labor settlement not found");
     }
-    await this.authz.assertProjectAccess(actor, existing.projectId, "manage");
+    await this.authz.assertProjectFinancialRole(
+      actor,
+      existing.projectId,
+      ["DIRECTOR", "PM", "ACCOUNTANT"],
+      "Bạn không có quyền cập nhật trạng thái bảng chốt công của dự án này",
+    );
 
     const costConfig = await this.getProjectCostConfig(existing.projectId);
     const totalAmount = round2(Number(existing.totalAmount ?? 0));
-    const requiresDirector = Boolean(
-      costConfig.approvalRequiredAbove != null &&
-        totalAmount >= costConfig.approvalRequiredAbove,
+    const requiresDirector = needsDirectorApprovalForAmount(
+      costConfig.approvalRequiredAbove,
+      totalAmount,
     );
-    if (
-      (status === "APPROVED" || status === "PAID") &&
-      requiresDirector &&
-      actor.role !== "ADMIN"
-    ) {
-      throw new ForbiddenException(
-        "Bảng chốt công vượt ngưỡng phê duyệt — yêu cầu quyền Giám đốc (ADMIN) để duyệt hoặc thanh toán",
-      );
+    if (status === "APPROVED" || status === "PAID") {
+      assertDirectorApprovalIfRequired({
+        approvalRequiredAbove: costConfig.approvalRequiredAbove,
+        netAmount: totalAmount,
+        actor,
+        message:
+          "Bảng chốt công vượt ngưỡng phê duyệt — yêu cầu quyền Giám đốc (ADMIN) để duyệt hoặc thanh toán",
+      });
     }
     if (
       status === "CANCELLED" &&
       (existing.status === "PAID" || requiresDirector) &&
       actor.role !== "ADMIN"
     ) {
-      throw new ForbiddenException(
-        "Chỉ Giám đốc (ADMIN) mới có quyền hủy bảng chốt công đã thanh toán hoặc vượt ngưỡng phê duyệt",
-      );
+      throw new ForbiddenException({
+        statusCode: 403,
+        code: "DIRECTOR_APPROVAL_REQUIRED",
+        message:
+          "Chỉ Giám đốc (ADMIN) mới có quyền hủy bảng chốt công đã thanh toán hoặc vượt ngưỡng phê duyệt",
+      });
     }
 
     const allowedFrom = getAllowedSettlementFromStatuses(status);
@@ -2043,17 +2083,41 @@ export class LaborService {
       }
 
       if (status === "CANCELLED") {
-        await tx.projectExpense.deleteMany({
+        // P0.1: Void & reverse auto-generated ProjectExpense instead of hard delete.
+        const linkedExpenses = await tx.projectExpense.findMany({
           where: {
             sourceType,
             sourceRefId: existing.id,
             isAutoGenerated: true,
+            entryType: "NORMAL",
+            status: { not: "VOIDED" },
           },
         });
+        for (const exp of linkedExpenses) {
+          await voidAndReverseExpenseInTx(
+            tx,
+            exp,
+            actor.userId,
+            `Hủy bảng chốt công ${existing.code}`,
+          );
+        }
         await tx.dailyAttendance.updateMany({
           where: { settlementId: existing.id },
           data: { settlementId: null },
         });
+        await writeFinancialAuditLog(tx, {
+          projectId: existing.projectId,
+          entityType: "LABOR_SETTLEMENT",
+          entityId: existing.id,
+          action: "STATUS_CANCELLED",
+          actorId: actor.userId,
+          beforeJson: { status: existing.status, totalAmount },
+          afterJson: {
+            status: "CANCELLED",
+            voidedExpenseIds: linkedExpenses.map((e) => e.id),
+          },
+        });
+        if (afterInTx) await afterInTx(tx);
         return tx.laborSettlement.findUnique({
           where: { id: existing.id },
           include: {
@@ -2069,9 +2133,10 @@ export class LaborService {
 
       await tx.projectExpense.upsert({
         where: {
-          sourceType_sourceRefId: {
+          sourceType_sourceRefId_entryType: {
             sourceType,
             sourceRefId: existing.id,
+            entryType: "NORMAL",
           },
         },
         create: {
@@ -2079,7 +2144,10 @@ export class LaborService {
           allocationId: existing.allocationId,
           milestoneId: null,
           amount: totalAmount,
+          subtotalNet: totalAmount,
+          vatAmount: 0,
           status,
+          entryType: "NORMAL",
           spentDate: existing.periodEnd,
           vendor: null,
           description,
@@ -2092,12 +2160,25 @@ export class LaborService {
         update: {
           allocationId: existing.allocationId,
           amount: totalAmount,
+          subtotalNet: totalAmount,
+          vatAmount: 0,
           status,
           spentDate: existing.periodEnd,
           description,
           isAutoGenerated: true,
         },
       });
+
+      await writeFinancialAuditLog(tx, {
+        projectId: existing.projectId,
+        entityType: "LABOR_SETTLEMENT",
+        entityId: existing.id,
+        action: `STATUS_${status}`,
+        actorId: actor.userId,
+        beforeJson: { status: existing.status, totalAmount },
+        afterJson: { status, totalAmount },
+      });
+      if (afterInTx) await afterInTx(tx);
 
       return tx.laborSettlement.findUnique({
         where: { id: existing.id },
@@ -2595,24 +2676,45 @@ export class LaborService {
 
     const costConfig = await this.getProjectCostConfig(subcontract.projectId);
 
-    const created = await this.prisma.subcontractAcceptance.create({
-      data: {
-        subcontractId,
-        milestoneId,
-        acceptanceDate,
-        acceptedQty: calc.acceptedQty,
-        acceptedPct: calc.acceptedPct,
-        grossAmount: calc.grossAmount,
-        retentionAmount: calc.retentionAmount,
-        netPayable: calc.netPayable,
-        status: "DRAFT",
-        acceptanceFileId,
-        note: this.parseOptionalString(data.note, "note") ?? null,
-        createdBy: actor.userId,
-      },
-      include: {
-        milestone: { select: { code: true, title: true } },
-      },
+    const created = await (this.prisma as any).$transaction(async (tx: any) => {
+      const row = await tx.subcontractAcceptance.create({
+        data: {
+          subcontractId,
+          milestoneId,
+          acceptanceDate,
+          acceptedQty: calc.acceptedQty,
+          acceptedPct: calc.acceptedPct,
+          grossAmount: calc.grossAmount,
+          retentionAmount: calc.retentionAmount,
+          netPayable: calc.netPayable,
+          status: "DRAFT",
+          acceptanceFileId,
+          note: this.parseOptionalString(data.note, "note") ?? null,
+          createdBy: actor.userId,
+        },
+        include: {
+          milestone: { select: { code: true, title: true } },
+        },
+      });
+
+      await writeFinancialAuditLog(tx, {
+        projectId: subcontract.projectId,
+        entityType: "SUBCONTRACT_ACCEPTANCE",
+        entityId: row.id,
+        action: "CREATE",
+        actorId: actor.userId,
+        beforeJson: null,
+        afterJson: {
+          id: row.id,
+          subcontractId,
+          grossAmount: calc.grossAmount,
+          retentionAmount: calc.retentionAmount,
+          netPayable: calc.netPayable,
+          status: row.status,
+        },
+      });
+
+      return row;
     });
 
     return this.mapAcceptance(created, costConfig);
@@ -2622,6 +2724,7 @@ export class LaborService {
     acceptanceId: number,
     status: Exclude<SettlementStatus, "DRAFT">,
     actorUserId?: number,
+    afterInTx?: (tx: any) => Promise<void>,
   ): Promise<SubcontractAcceptanceItem> {
     const actor = await this.authz.loadActor(actorUserId);
     this.assertPositiveInt(acceptanceId, "Acceptance ID");
@@ -2648,37 +2751,41 @@ export class LaborService {
     }
 
     const subcontract = existing.subcontract;
-    await this.authz.assertProjectAccess(
+    await this.authz.assertProjectFinancialRole(
       actor,
       subcontract.projectId,
-      "manage",
+      ["DIRECTOR", "PM", "ACCOUNTANT"],
+      "Bạn không có quyền cập nhật trạng thái đợt nghiệm thu khoán của dự án này",
     );
 
     const costConfig = await this.getProjectCostConfig(subcontract.projectId);
     const grossAmount = round2(Number(existing.grossAmount ?? 0));
     const netPayable = round2(Number(existing.netPayable ?? 0));
     const approvalBase = Math.max(grossAmount, netPayable);
-    const requiresDirector = Boolean(
-      costConfig.approvalRequiredAbove != null &&
-        approvalBase >= costConfig.approvalRequiredAbove,
+    const requiresDirector = needsDirectorApprovalForAmount(
+      costConfig.approvalRequiredAbove,
+      approvalBase,
     );
-    if (
-      (status === "APPROVED" || status === "PAID") &&
-      requiresDirector &&
-      actor.role !== "ADMIN"
-    ) {
-      throw new ForbiddenException(
-        "Đợt nghiệm thu vượt ngưỡng phê duyệt — yêu cầu quyền Giám đốc (ADMIN) để duyệt hoặc thanh toán",
-      );
+    if (status === "APPROVED" || status === "PAID") {
+      assertDirectorApprovalIfRequired({
+        approvalRequiredAbove: costConfig.approvalRequiredAbove,
+        netAmount: approvalBase,
+        actor,
+        message:
+          "Đợt nghiệm thu vượt ngưỡng phê duyệt — yêu cầu quyền Giám đốc (ADMIN) để duyệt hoặc thanh toán",
+      });
     }
     if (
       status === "CANCELLED" &&
       (existing.status === "PAID" || requiresDirector) &&
       actor.role !== "ADMIN"
     ) {
-      throw new ForbiddenException(
-        "Chỉ Giám đốc (ADMIN) mới có quyền hủy đợt nghiệm thu đã thanh toán hoặc vượt ngưỡng phê duyệt",
-      );
+      throw new ForbiddenException({
+        statusCode: 403,
+        code: "DIRECTOR_APPROVAL_REQUIRED",
+        message:
+          "Chỉ Giám đốc (ADMIN) mới có quyền hủy đợt nghiệm thu đã thanh toán hoặc vượt ngưỡng phê duyệt",
+      });
     }
 
     const allowedFrom = getAllowedSettlementFromStatuses(status);
@@ -2747,13 +2854,37 @@ export class LaborService {
       }
 
       if (status === "CANCELLED") {
-        await tx.projectExpense.deleteMany({
+        // P0.1: Void & reverse auto-generated ProjectExpense instead of hard delete.
+        const linkedExpenses = await tx.projectExpense.findMany({
           where: {
             sourceType: "SUBCONTRACT_PAYMENT",
             sourceRefId: existing.id,
             isAutoGenerated: true,
+            entryType: "NORMAL",
+            status: { not: "VOIDED" },
           },
         });
+        for (const exp of linkedExpenses) {
+          await voidAndReverseExpenseInTx(
+            tx,
+            exp,
+            actor.userId,
+            `Hủy nghiệm thu khoán ${freshSubcontract.code} (#${existing.id})`,
+          );
+        }
+        await writeFinancialAuditLog(tx, {
+          projectId: freshSubcontract.projectId,
+          entityType: "SUBCONTRACT_ACCEPTANCE",
+          entityId: existing.id,
+          action: "STATUS_CANCELLED",
+          actorId: actor.userId,
+          beforeJson: { status: existing.status, grossAmount, netPayable },
+          afterJson: {
+            status: "CANCELLED",
+            voidedExpenseIds: linkedExpenses.map((e) => e.id),
+          },
+        });
+        if (afterInTx) await afterInTx(tx);
         return tx.subcontractAcceptance.findUnique({
           where: { id: existing.id },
           include: {
@@ -2768,9 +2899,10 @@ export class LaborService {
 
       await tx.projectExpense.upsert({
         where: {
-          sourceType_sourceRefId: {
+          sourceType_sourceRefId_entryType: {
             sourceType: "SUBCONTRACT_PAYMENT",
             sourceRefId: existing.id,
+            entryType: "NORMAL",
           },
         },
         create: {
@@ -2778,7 +2910,10 @@ export class LaborService {
           allocationId: freshSubcontract.allocationId,
           milestoneId,
           amount: netPayable,
+          subtotalNet: netPayable,
+          vatAmount: 0,
           status,
+          entryType: "NORMAL",
           spentDate: existing.acceptanceDate,
           vendor: freshSubcontract.subcontractorName,
           description,
@@ -2792,6 +2927,8 @@ export class LaborService {
           allocationId: freshSubcontract.allocationId,
           milestoneId,
           amount: netPayable,
+          subtotalNet: netPayable,
+          vatAmount: 0,
           status,
           spentDate: existing.acceptanceDate,
           vendor: freshSubcontract.subcontractorName,
@@ -2800,6 +2937,17 @@ export class LaborService {
           isAutoGenerated: true,
         },
       });
+
+      await writeFinancialAuditLog(tx, {
+        projectId: freshSubcontract.projectId,
+        entityType: "SUBCONTRACT_ACCEPTANCE",
+        entityId: existing.id,
+        action: `STATUS_${status}`,
+        actorId: actor.userId,
+        beforeJson: { status: existing.status, grossAmount, netPayable },
+        afterJson: { status, grossAmount, netPayable },
+      });
+      if (afterInTx) await afterInTx(tx);
 
       return tx.subcontractAcceptance.findUnique({
         where: { id: existing.id },

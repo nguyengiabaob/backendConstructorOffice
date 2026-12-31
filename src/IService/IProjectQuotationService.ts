@@ -15,6 +15,7 @@ export type ExpenseSourceType =
   | "MANUAL"
   | "MATERIAL_PURCHASE"
   | "MATERIAL_ISSUE"
+  | "MATERIAL_ADJUSTMENT"
   | "LABOR_TIMESHEET"
   | "SUBCONTRACT_PAYMENT"
   | "SALARY_ALLOCATION";
@@ -198,6 +199,7 @@ export interface ProjectQuotationSummary {
   createdAt: string;
   updatedAt: string;
   sectionCount?: number;
+  needsDirectorApproval?: boolean;
 }
 
 export interface ProjectQuotationDetail extends ProjectQuotationSummary {
@@ -262,10 +264,19 @@ export interface ApplyQuotationBaselineResult {
     id: number;
     budget: number;
     contractValue: number | null;
+    contractValueVat: number | null;
+    contractValueGross: number | null;
     currency: string;
   };
   allocationsCreated: number;
   allocationsUpdated: number;
+}
+
+export type ImportQuotationItemsMode = "REPLACE" | "APPEND";
+
+export interface ImportQuotationItemsData {
+  mode: ImportQuotationItemsMode;
+  sections: QuotationSectionInput[];
 }
 
 export interface ExportQuotationExcelResult {
@@ -280,7 +291,7 @@ export interface OverviewQuotationSummaryData {
   approvedCount: number;
   latestApprovedId: number | null;
   latestApprovedCode: string | null;
-  latestApprovedGrandTotal: number | null;
-  targetMargin: number | null;
-  targetMarginPct: number | null;
+  latestApprovedGrandTotal?: number | null;
+  targetMargin?: number | null;
+  targetMarginPct?: number | null;
 }

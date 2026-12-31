@@ -1,4 +1,8 @@
 import type { ProjectProfileCode } from "./IProjectQuotationService";
+import type {
+  ProjectFinancialPermissions,
+  ProjectFinancialRole,
+} from "../services/Auth/resource-authz.service";
 
 export interface CreateProjectData {
   name: string;
@@ -22,11 +26,15 @@ export interface CreateProjectData {
 export interface ProjectData
   extends Omit<CreateProjectData, "managerIds" | "participantIds" | "profileCode"> {
   id: number;
+  contractValueVat?: number | null;
+  contractValueGross?: number | null;
   description?: string | null;
   createdBy?: number;
   modifiedBy?: number | null;
   managerIds?: unknown;
   participantIds?: unknown;
+  memberRoles?: Record<string, ProjectFinancialRole>;
+  financialPermissions?: ProjectFinancialPermissions;
 }
 
 export interface ProjectUserOption {
@@ -39,6 +47,11 @@ export interface ProjectUserOption {
 export interface UpdateProjectPermissionsData {
   managerIds?: number[];
   participantIds?: number[];
+  memberRoles?: Record<string, ProjectFinancialRole>;
+}
+
+export interface UpdateProjectMemberRolesData {
+  memberRoles: Record<string, ProjectFinancialRole>;
 }
 
 export interface ProjectListData {
@@ -58,6 +71,11 @@ export interface IprojectService {
   updateProjectPermissions(
     id: number,
     data: UpdateProjectPermissionsData,
+    actorUserId?: number,
+  ): Promise<ProjectData>;
+  updateProjectMemberRoles(
+    id: number,
+    data: UpdateProjectMemberRolesData,
     actorUserId?: number,
   ): Promise<ProjectData>;
   deleteProject(id: string, actorUserId?: number): Promise<void>;

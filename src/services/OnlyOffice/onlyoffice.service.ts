@@ -81,6 +81,10 @@ export class OnlyOfficeService {
     this.fileShare = fileShare ?? new FileShareService(prisma, this.authz);
   }
 
+  private async isQuotationExportOrReadOnlyFile(file: any): Promise<boolean> {
+    return this.authz.isQuotationExportFile(file, this.prisma);
+  }
+
   private async hasWriteAccess(actor: { userId: number; role: "USER" | "ADMIN" }, fileId: number): Promise<boolean> {
     try {
       await this.authz.assertFileAccess(actor, fileId, "write");
@@ -137,7 +141,11 @@ export class OnlyOfficeService {
       }
     }
 
-    const canEdit = !external && (await this.hasWriteAccess(actor, file.id));
+    const isReadOnlyExport = await this.isQuotationExportOrReadOnlyFile(file);
+    const canEdit =
+      !external &&
+      !isReadOnlyExport &&
+      (await this.hasWriteAccess(actor, file.id));
     const userRow = await this.prisma.user.findUnique({
       where: { id: actor.userId },
       select: { name: true, email: true },
@@ -427,6 +435,9 @@ export class OnlyOfficeService {
         where: { id: ctxPayload.fileId },
       });
       if (!file || !file.url || isExternalUrl(file.url)) {
+        return { error: 1 };
+      }
+      if (await this.isQuotationExportOrReadOnlyFile(file)) {
         return { error: 1 };
       }
 

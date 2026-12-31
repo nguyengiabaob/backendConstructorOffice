@@ -162,6 +162,7 @@ export interface LaborSettlementItem {
   totalAmount: number;
   status: SettlementStatus;
   requiresDirectorApproval: boolean;
+  needsDirectorApproval: boolean;
   note: string | null;
   createdBy: number;
   approvedBy: number | null;
@@ -197,6 +198,7 @@ export interface SubcontractAcceptanceItem {
   netPayable: number;
   status: SettlementStatus;
   requiresDirectorApproval: boolean;
+  needsDirectorApproval: boolean;
   acceptanceFileId: number | null;
   note: string | null;
   createdBy: number;

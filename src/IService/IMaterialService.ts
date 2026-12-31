@@ -196,9 +196,12 @@ export interface MaterialTransactionData {
   allocationName: string | null;
   transactionDate: string;
   vatPct: number;
+  vatAmount: number;
   freightCost: number;
   subtotalAmount: number;
+  netAmount: number;
   totalAmount: number;
+  needsDirectorApproval?: boolean;
   invoiceFileId: number | null;
   note: string | null;
   createdBy: number;
