@@ -18,10 +18,18 @@ from tcvn3_vni import decode_cad_text
 
 class TestTcvn3VniDecoding(unittest.TestCase):
     def test_preserves_standard_utf8_and_ascii(self) -> None:
-        utf8_sample = "Mặt bằng tầng 1 - Diện tích 120m² Ø10 ±0.000"
-        decoded, enc = decode_cad_text(utf8_sample)
-        self.assertEqual(enc, "utf-8")
-        self.assertEqual(decoded, utf8_sample)
+        for sample in (
+            "Mặt bằng tầng 1 - Diện tích 120m² Ø10 ±0.000",
+            "Sàn bê tông",
+            "Móng",
+            "Thép Ø10",
+            "Báo giá",
+            "Hoà phát",
+            "Toán khối lượng quán cà phê xuân quê buôn luôn quý",
+        ):
+            decoded, enc = decode_cad_text(sample)
+            self.assertEqual(enc, "utf-8", f"Expected utf-8 for {sample!r}, got {enc!r}")
+            self.assertEqual(decoded, sample, f"UTF-8 text was mangled for {sample!r}")
 
         ascii_sample = "WALL_200MM 4500x3200"
         decoded_ascii, enc_ascii = decode_cad_text(ascii_sample)
@@ -35,12 +43,27 @@ class TestTcvn3VniDecoding(unittest.TestCase):
         self.assertEqual(enc, "tcvn3")
         self.assertEqual(decoded, "Mặt bằng tầng 1")
 
+        # "B¸o gi¸" in TCVN3 -> "Báo giá"
+        decoded_bg, enc_bg = decode_cad_text("B\u00b8o gi\u00b8")
+        self.assertEqual(enc_bg, "tcvn3")
+        self.assertEqual(decoded_bg, "Báo giá")
+
+        # Explicit .VnArial font hint decodes even Latin-1-only TCVN3 text ("Mãng" -> "Móng")
+        decoded_hint, enc_hint = decode_cad_text("M\u00e3ng", font_name=".VnArial")
+        self.assertEqual(enc_hint, "tcvn3")
+        self.assertEqual(decoded_hint, "Móng")
+
     def test_decodes_vni_windows_to_utf8(self) -> None:
         # "Maët baèng taàng 1 - Ñaø kieàng" in VNI-Windows
         vni_sample = "Ma\u00ebt ba\u00e8ng ta\u00e0ng 1 - \u00d1a\u00f8 kie\u00e0ng"
         decoded, enc = decode_cad_text(vni_sample)
         self.assertEqual(enc, "vni")
         self.assertEqual(decoded, "Mặt bằng tầng 1 - Đà kiềng")
+
+        # "Saøn beâ toâng" in VNI-Windows -> "Sàn bê tông"
+        decoded_sb, enc_sb = decode_cad_text("Sa\u00f8n be\u00e2 to\u00e2ng")
+        self.assertEqual(enc_sb, "vni")
+        self.assertEqual(decoded_sb, "Sàn bê tông")
 
     def test_strips_mtext_codes(self) -> None:
         raw = r"{\fArial|b1;Cột BTCT %%c200\PTầng 1}"

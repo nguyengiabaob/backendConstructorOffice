@@ -755,7 +755,7 @@ export class McpToolsService {
       "get_project_cost_config",
       {
         description:
-          "Get cost configuration defaults (pricing mode, overhead/contingency/profit/VAT percentages) for a project.",
+          "Get cost configuration defaults (pricing mode, overhead/contingency/profit/VAT percentages) for a project (requires DIRECTOR, PM, QS, or ACCOUNTANT role).",
         inputSchema: {
           projectId: positiveInt,
         },
@@ -768,7 +768,19 @@ export class McpToolsService {
           "READ",
           "read",
           args,
-          () => this.projectQuotation.getCostConfig(args.projectId, actor.userId),
+          async () => {
+            const authzActor = await this.authz.loadActor(actor.userId);
+            await this.authz.assertProjectFinancialRole(
+              authzActor,
+              args.projectId,
+              ["DIRECTOR", "PM", "QS", "ACCOUNTANT"],
+              "Bạn không có quyền xem cấu hình chi phí của dự án này",
+            );
+            return this.projectQuotation.getCostConfig(
+              args.projectId,
+              actor.userId,
+            );
+          },
         ),
     );
 

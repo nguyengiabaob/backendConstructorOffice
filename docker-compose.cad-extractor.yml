@@ -8,7 +8,10 @@ services:
     ports:
       - "127.0.0.1:8090:8000"
     environment:
+      # Set a strong CAD_EXTRACTOR_SECRET in production.
+      # Only set CAD_EXTRACTOR_ALLOW_UNAUTHENTICATED=true for local loopback-only development.
       CAD_EXTRACTOR_SECRET: "${CAD_EXTRACTOR_SECRET:-}"
+      CAD_EXTRACTOR_ALLOW_UNAUTHENTICATED: "${CAD_EXTRACTOR_ALLOW_UNAUTHENTICATED:-false}"
       CAD_EXTRACTOR_MAX_MB: "${CAD_EXTRACTOR_MAX_MB:-50}"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]

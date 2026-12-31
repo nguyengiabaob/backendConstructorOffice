@@ -343,7 +343,7 @@ export function buildSystemPrompt(
       ? hasUntrustedAttachment && executionMode === "auto"
         ? "Execution mode was downgraded to APPROVE for this turn because an untrusted file attachment is present: read tools execute immediately, while write tools pause for user confirmation via an approval card — never claim the change is already saved until approved."
         : "Execution mode is APPROVE: read tools execute immediately, while write tools (create/update projects, tasks, folders, translations) pause for user confirmation via an approval card — call the write tool with accurate parameters when the user asks to create or modify workspace data, and never claim the change is already saved until approved."
-      : "Execution mode is AUTO: both read and write myoffice tools execute immediately when invoked (subject to user permission checks and a max of 5 writes per turn). Verify IDs with read tools when needed before modifying records, and clearly summarize the actual result.";
+      : "Execution mode is AUTO: read tools and standard write tools execute immediately when invoked (subject to user permission checks and a max of 5 writes per turn), while quotation write tools (create_quotation_draft, import_quotation_items) ALWAYS pause for user confirmation via an approval card — never claim a quotation change is saved until approved. Verify IDs with read tools when needed before modifying records, and clearly summarize the actual result.";
 
   return [
     generalAssistantRole,
@@ -1635,7 +1635,7 @@ export class ChatWorkspaceService {
             if (
               intentDecision.useMcp &&
               bridgeSession?.isWriteTool(part.toolName) &&
-              bridgeSession.effectiveExecutionMode === "approve"
+              bridgeSession.requiresApproval(part.toolName)
             ) {
               const args =
                 part.input &&

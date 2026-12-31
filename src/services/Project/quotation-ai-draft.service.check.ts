@@ -2,23 +2,32 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { BadRequestException, ForbiddenException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ForbiddenException,
+  HttpException,
+} from "@nestjs/common";
 import ExcelJS from "exceljs";
 import type { LanguageModelV4StreamPart } from "@ai-sdk/provider";
 import { MockLanguageModelV4, simulateReadableStream } from "ai/test";
-import type { Response } from "express";
+import type { Request, Response } from "express";
 import type { PrismaService } from "../../../shared/Database/prisma.service";
 import type { IFileService } from "../../IService/IFileService";
 import type { ILanguageService } from "../../IService/ILanguageService";
 import type { IprojectService } from "../../IService/IProjectService";
 import type { ITaskService } from "../../IService/ITaskService";
+import { ProjectQuotationAiController } from "../../controllers/project-quotation-ai.controller";
 import { ResourceAuthzService } from "../Auth/resource-authz.service";
 import { ByokModelFactory } from "../ChatWorkspace/byok-model.factory";
 import { ChatWorkspaceService } from "../ChatWorkspace/chat-workspace.service";
 import { LlmKeyVaultService } from "../ChatWorkspace/llm-key-vault.service";
-import { McpBridgeService } from "../ChatWorkspace/mcp-bridge.service";
+import {
+  ALWAYS_APPROVE_TOOLS,
+  McpBridgeService,
+} from "../ChatWorkspace/mcp-bridge.service";
 import { shouldAttachMcpTools } from "../ChatWorkspace/mcp-intent-router";
 import { McpToolsService } from "../MCP/mcp-tools.service";
+import { RateLimitService } from "../RateLimit/rate-limit.service";
 import {
   extractBoqSpreadsheet,
   formatSpreadsheetForLlm,
@@ -28,7 +37,7 @@ import { ProjectQuotationService } from "./project-quotation.service";
 import {
   QuotationAiDraftService,
   recomputeAiQuotationDraft,
-  type AiGeneratedQuotationDraft,
+  type AiGeneratedQuotationDraftLlm,
 } from "./quotation-ai-draft.service";
 
 process.env.LLM_KEY_ENCRYPTION_SECRET =
@@ -120,7 +129,7 @@ async function checkBoqSpreadsheetExtractor() {
 }
 
 async function checkDeterministicDraftRecomputation() {
-  const rawDraft: AiGeneratedQuotationDraft = {
+  const rawDraft: AiGeneratedQuotationDraftLlm = {
     suggestedTitle: "Báo giá phần thô (AI)",
     suggestedNote: "Bóc tách từ bản vẽ KT-01",
     isVariationOrder: false, // should be overridden to true in ADDENDUM mode
@@ -188,10 +197,25 @@ async function checkDeterministicDraftRecomputation() {
     defaultProfitPct: 10,
     defaultVatPct: 8,
     validMaterialCatalogIds: new Set([101, 102]),
+    extractedFiles: [
+      {
+        fileId: 501,
+        fileName: "plan.dxf",
+        fileType: "dxf",
+        status: "EXTRACTED",
+        layerCount: 4,
+        blockCount: 2,
+        textCount: 10,
+        warnings: [],
+      },
+    ],
   });
 
   assert.equal(draft.isVariationOrder, true);
   assert.equal(draft.parentQuotationId, 42);
+  assert.equal(draft.extractionSummary.files.length, 1);
+  assert.equal(draft.extractionSummary.files[0].fileName, "plan.dxf");
+  assert.equal(draft.extractionSummary.summaryText, "2 hạng mục chính");
   // Item 1: 10 * (1,500,000 + 400,000 + 100,000) = 20,000,000
   assert.equal(draft.sections[0].items[0].unitPrice, 2_000_000);
   assert.equal(draft.sections[0].items[0].lineTotal, 20_000_000);
@@ -547,6 +571,29 @@ async function checkParentQuotationAndAiJobAndMcp() {
   assert.equal(addendum.parentQuotationId, baseQuotation.id);
   assert.equal(addendum.isVariationOrder, true);
 
+  // Non-VO quotation with parentQuotationId must fail with 400
+  await assert.rejects(
+    quotationService.createQuotation(
+      10,
+      {
+        title: "Not a VO",
+        isVariationOrder: false,
+        parentQuotationId: baseQuotation.id,
+      },
+      2,
+    ),
+    BadRequestException,
+  );
+  // Clearing isVariationOrder=false on an addendum that keeps parentQuotationId must fail
+  await assert.rejects(
+    quotationService.updateQuotation(
+      addendum.id,
+      { isVariationOrder: false },
+      2,
+    ),
+    BadRequestException,
+  );
+
   // Cross-project parentQuotationId must fail
   const otherProjQ = await quotationService.createQuotation(
     20,
@@ -556,7 +603,11 @@ async function checkParentQuotationAndAiJobAndMcp() {
   await assert.rejects(
     quotationService.createQuotation(
       10,
-      { title: "Cross parent", parentQuotationId: otherProjQ.id },
+      {
+        title: "Cross parent",
+        isVariationOrder: true,
+        parentQuotationId: otherProjQ.id,
+      },
       2,
     ),
     BadRequestException,
@@ -568,6 +619,42 @@ async function checkParentQuotationAndAiJobAndMcp() {
       { parentQuotationId: addendum.id },
       2,
     ),
+    BadRequestException,
+  );
+  // Multi-hop cycle (Q1 -> Q2 -> Q3 -> Q1) must fail
+  const q1 = await quotationService.createQuotation(
+    10,
+    { title: "VO-1", isVariationOrder: true, pricingMode: "UNIT_RATE", sections: [] },
+    2,
+  );
+  const q2 = await quotationService.createQuotation(
+    10,
+    {
+      title: "VO-2",
+      isVariationOrder: true,
+      parentQuotationId: q1.id,
+      pricingMode: "UNIT_RATE",
+      sections: [],
+    },
+    2,
+  );
+  const q3 = await quotationService.createQuotation(
+    10,
+    {
+      title: "VO-3",
+      isVariationOrder: true,
+      parentQuotationId: q2.id,
+      pricingMode: "UNIT_RATE",
+      sections: [],
+    },
+    2,
+  );
+  await assert.rejects(
+    quotationService.updateQuotation(q1.id, { parentQuotationId: q2.id }, 2),
+    BadRequestException,
+  );
+  await assert.rejects(
+    quotationService.updateQuotation(q1.id, { parentQuotationId: q3.id }, 2),
     BadRequestException,
   );
 
@@ -749,11 +836,44 @@ async function checkParentQuotationAndAiJobAndMcp() {
     await sse.waitEnded();
 
     const events = sse.parseEvents();
-    assert.ok(events.some((e) => e.event === "progress"));
+    const progressWithExtraction = events.find(
+      (e) => e.event === "progress" && e.data?.extractionSummary,
+    );
+    assert.ok(
+      progressWithExtraction,
+      "Expected progress SSE event with structured extractionSummary",
+    );
+    assert.equal(progressWithExtraction.data.extractionSummary.files.length, 1);
+    assert.equal(
+      progressWithExtraction.data.extractionSummary.files[0].fileId,
+      501,
+    );
+    assert.equal(
+      progressWithExtraction.data.extractionSummary.files[0].fileName,
+      "boq-input.csv",
+    );
+    assert.equal(
+      progressWithExtraction.data.extractionSummary.files[0].fileType,
+      "csv",
+    );
+    assert.equal(
+      progressWithExtraction.data.extractionSummary.files[0].status,
+      "EXTRACTED",
+    );
+
     const resultEvent = events.find((e) => e.event === "result");
     assert.ok(resultEvent, "Expected SSE result event");
     assert.equal(resultEvent.data.draft.isVariationOrder, true);
     assert.equal(resultEvent.data.draft.parentQuotationId, baseQuotation.id);
+    assert.equal(resultEvent.data.draft.extractionSummary.files.length, 1);
+    assert.equal(
+      resultEvent.data.draft.extractionSummary.files[0].fileName,
+      "boq-input.csv",
+    );
+    assert.equal(
+      resultEvent.data.draft.extractionSummary.summaryText,
+      "Trích xuất 1 hạng mục từ CSV",
+    );
     assert.equal(
       resultEvent.data.draft.sections[0].items[0].lineTotal,
       33_000_000,
@@ -762,10 +882,187 @@ async function checkParentQuotationAndAiJobAndMcp() {
     // Verify untrusted data nonce wrapping was used
     assert.match(capturedUntrustedPrompt, /<untrusted_data_[a-f0-9]{12} source="spreadsheet:boq-input\.csv">/);
 
-    // Polling fallback matches completed job
+    // Polling fallback matches completed job and exposes structured extractionSummary
     const polled = await aiService.getJobStatus(2, 10, started.jobId);
     assert.equal(polled.status, "COMPLETED");
+    assert.equal(polled.extractionSummary?.files.length, 1);
     assert.equal(polled.result?.totals.directCostTotal, 33_000_000);
+
+    // 2b. Verify controller RateLimit (429), active job concurrency cap (429), and active job eviction (JOB_EVICTED SSE)
+    const rateLimit = new RateLimitService();
+    const prevRateLimitEnv = process.env.QUOTATION_AI_RATE_LIMIT;
+    process.env.QUOTATION_AI_RATE_LIMIT = "2";
+    try {
+      const ctrl = new ProjectQuotationAiController(aiService, rateLimit);
+      const fakeReq = { user: { sub: 1 } } as unknown as Request;
+      const fakeRes = { setHeader: () => {} } as unknown as Response;
+      // Call 1 & 2 succeed (or fail later in service, rate limit allows 2)
+      const r1 = await ctrl.startAiGenerate(
+        10,
+        {
+          fileIds: [501],
+          mode: "NEW_QUOTATION",
+          pricingMode: "UNIT_RATE",
+          provider: "google",
+          model: "gemini-3.5-flash-lite",
+          ephemeralApiKey: "test-ephemeral-key-123456",
+        },
+        fakeReq,
+        fakeRes,
+      );
+      assert.ok(r1.jobId);
+      const r2 = await ctrl.startAiGenerate(
+        10,
+        {
+          fileIds: [501],
+          mode: "NEW_QUOTATION",
+          pricingMode: "UNIT_RATE",
+          provider: "google",
+          model: "gemini-3.5-flash-lite",
+          ephemeralApiKey: "test-ephemeral-key-123456",
+        },
+        fakeReq,
+        fakeRes,
+      );
+      assert.ok(r2.jobId);
+      // Wait for r1/r2 to finish so we test rate limit cleanly (not concurrency)
+      const sseR1 = createMockSseResponse();
+      await aiService.streamJob(1, 10, r1.jobId, sseR1.res);
+      await sseR1.waitEnded();
+      const sseR2 = createMockSseResponse();
+      await aiService.streamJob(1, 10, r2.jobId, sseR2.res);
+      await sseR2.waitEnded();
+
+      // Call 3 within same window must be rejected with 429 RATE_LIMITED
+      await assert.rejects(
+        ctrl.startAiGenerate(
+          10,
+          {
+            fileIds: [501],
+            mode: "NEW_QUOTATION",
+            pricingMode: "UNIT_RATE",
+            provider: "google",
+            model: "gemini-3.5-flash-lite",
+            ephemeralApiKey: "test-ephemeral-key-123456",
+          },
+          fakeReq,
+          fakeRes,
+        ),
+        (err: unknown) =>
+          err instanceof HttpException && err.getStatus() === 429,
+      );
+    } finally {
+      rateLimit.onModuleDestroy();
+      if (prevRateLimitEnv === undefined) delete process.env.QUOTATION_AI_RATE_LIMIT;
+      else process.env.QUOTATION_AI_RATE_LIMIT = prevRateLimitEnv;
+    }
+
+    // Concurrency cap & eviction test with deferred generator
+    let releaseDeferred!: () => void;
+    const deferredDone = new Promise<void>((resolve) => {
+      releaseDeferred = resolve;
+    });
+    const slowAiService = new QuotationAiDraftService(
+      prisma,
+      keyVault,
+      modelFactory,
+      cadClient,
+      authz,
+      async () => {
+        await deferredDone;
+        return {
+          suggestedTitle: "Slow Draft",
+          isVariationOrder: false,
+          pricingMode: "UNIT_RATE",
+          overheadPct: 5,
+          contingencyPct: 3,
+          profitPct: 10,
+          vatPct: 8,
+          extractionSummary: "slow",
+          warnings: [],
+          sections: [],
+        };
+      },
+      { maxRetainedJobs: 2, maxUserActiveJobs: 1, maxGlobalActiveJobs: 2 },
+    );
+
+    const activeJob1 = await slowAiService.startGenerationJob(2, 10, {
+      fileIds: [501],
+      mode: "NEW_QUOTATION",
+      pricingMode: "UNIT_RATE",
+      provider: "google",
+      model: "gemini-3.5-flash-lite",
+      ephemeralApiKey: "test-ephemeral-key-123456",
+    });
+    // Same user (2) starting second concurrent job -> 429 CONCURRENCY_LIMITED
+    await assert.rejects(
+      slowAiService.startGenerationJob(2, 10, {
+        fileIds: [501],
+        mode: "NEW_QUOTATION",
+        pricingMode: "UNIT_RATE",
+        provider: "google",
+        model: "gemini-3.5-flash-lite",
+        ephemeralApiKey: "test-ephemeral-key-123456",
+      }),
+      (err: unknown) =>
+        err instanceof HttpException && err.getStatus() === 429,
+    );
+
+    // Subscribe SSE listener to activeJob1, then force capacity eviction via admin (user 1) + higher cap
+    const evictionService = new QuotationAiDraftService(
+      prisma,
+      keyVault,
+      modelFactory,
+      cadClient,
+      authz,
+      async () => {
+        await deferredDone;
+        return {
+          suggestedTitle: "Evict Draft",
+          isVariationOrder: false,
+          pricingMode: "UNIT_RATE",
+          overheadPct: 5,
+          contingencyPct: 3,
+          profitPct: 10,
+          vatPct: 8,
+          extractionSummary: "evict",
+          warnings: [],
+          sections: [],
+        };
+      },
+      { maxRetainedJobs: 1, maxUserActiveJobs: 2, maxGlobalActiveJobs: 2 },
+    );
+    const evictJob1 = await evictionService.startGenerationJob(2, 10, {
+      fileIds: [501],
+      mode: "NEW_QUOTATION",
+      pricingMode: "UNIT_RATE",
+      provider: "google",
+      model: "gemini-3.5-flash-lite",
+      ephemeralApiKey: "test-ephemeral-key-123456",
+    });
+    const evictSse = createMockSseResponse();
+    await evictionService.streamJob(2, 10, evictJob1.jobId, evictSse.res);
+    // Starting second job with maxRetainedJobs=1 evicts evictJob1 and emits JOB_EVICTED
+    const evictJob2 = await evictionService.startGenerationJob(1, 10, {
+      fileIds: [501],
+      mode: "NEW_QUOTATION",
+      pricingMode: "UNIT_RATE",
+      provider: "google",
+      model: "gemini-3.5-flash-lite",
+      ephemeralApiKey: "test-ephemeral-key-123456",
+    });
+    await evictSse.waitEnded();
+    const evictEvents = evictSse.parseEvents();
+    const evictedErr = evictEvents.find((e) => e.event === "error");
+    assert.ok(evictedErr, "Expected JOB_EVICTED SSE error on active job eviction");
+    assert.equal(evictedErr.data.code, "JOB_EVICTED");
+    releaseDeferred();
+    const waitSlow1 = createMockSseResponse();
+    await slowAiService.streamJob(2, 10, activeJob1.jobId, waitSlow1.res);
+    await waitSlow1.waitEnded();
+    const waitEvict2 = createMockSseResponse();
+    await evictionService.streamJob(1, 10, evictJob2.jobId, waitEvict2.res);
+    await waitEvict2.waitEnded();
 
     // Verify no quotation was auto-approved or auto-applied
     for (const q of quotations.values()) {
@@ -834,8 +1131,27 @@ async function checkParentQuotationAndAiJobAndMcp() {
       );
       assert.match(String(cfgRes), /TOWNHOUSE_TURNKEY/);
 
-      // create_quotation_draft creates DRAFT only with parentQuotationId
-      const createdDraft = await (session.tools.create_quotation_draft as any).execute(
+      // ALWAYS_APPROVE_TOOLS: create_quotation_draft and import_quotation_items MUST NOT have execute in auto mode
+      assert.equal(ALWAYS_APPROVE_TOOLS.has("create_quotation_draft"), true);
+      assert.equal(ALWAYS_APPROVE_TOOLS.has("import_quotation_items"), true);
+      assert.equal(
+        (session.tools.create_quotation_draft as any).execute,
+        undefined,
+        "create_quotation_draft must omit execute even in auto mode",
+      );
+      assert.equal(
+        (session.tools.import_quotation_items as any).execute,
+        undefined,
+        "import_quotation_items must omit execute even in auto mode",
+      );
+      assert.equal(session.requiresApproval("create_quotation_draft"), true);
+      assert.equal(session.requiresApproval("import_quotation_items"), true);
+
+      // Execute quotation write tools through HITL approved execution path
+      const qsMcpActor = { userId: 2, scopes: ["read", "write"] as ("read" | "write")[], authType: "jwt" as const };
+      const createdRes = await bridge.executeApprovedTool(
+        qsMcpActor,
+        "create_quotation_draft",
         {
           projectId: 10,
           title: "Phụ lục từ MCP",
@@ -850,14 +1166,17 @@ async function checkParentQuotationAndAiJobAndMcp() {
             },
           ],
         },
-        { toolCallId: "tc-create-draft" },
       );
+      assert.equal(createdRes.ok, true);
+      const createdDraft = createdRes.data as any;
       assert.equal(createdDraft.status, "DRAFT");
       assert.equal(createdDraft.parentQuotationId, baseQuotation.id);
       assert.equal(createdDraft.directCostTotal, 2_700_000);
 
       // import_quotation_items APPEND works on DRAFT
-      const imported = await (session.tools.import_quotation_items as any).execute(
+      const importedRes = await bridge.executeApprovedTool(
+        qsMcpActor,
+        "import_quotation_items",
         {
           projectId: 10,
           quotationId: createdDraft.id,
@@ -870,14 +1189,17 @@ async function checkParentQuotationAndAiJobAndMcp() {
             },
           ],
         },
-        { toolCallId: "tc-import-items" },
       );
+      assert.equal(importedRes.ok, true);
+      const imported = importedRes.data as any;
       assert.equal(imported.sections.length, 2);
       assert.equal(imported.directCostTotal, 3_050_000);
 
       // import_quotation_items rejects non-DRAFT quotation
       quotations.get(createdDraft.id)!.status = "SENT";
-      const nonDraftRes = await (session.tools.import_quotation_items as any).execute(
+      const nonDraftRes = await bridge.executeApprovedTool(
+        qsMcpActor,
+        "import_quotation_items",
         {
           projectId: 10,
           quotationId: createdDraft.id,
@@ -890,12 +1212,27 @@ async function checkParentQuotationAndAiJobAndMcp() {
             },
           ],
         },
-        { toolCallId: "tc-import-non-draft" },
       );
-      assert.equal(nonDraftRes.isError, true);
-      assert.match(String(nonDraftRes.error), /DRAFT/);
+      assert.equal(nonDraftRes.ok, false);
+      assert.match(String(nonDraftRes.data), /DRAFT/);
     } finally {
       await session.close();
+    }
+
+    // 3b. SITE_ENGINEER (user 4) is blocked (403) on get_project_cost_config
+    const seSession = await bridge.openSession(
+      { userId: 4, scopes: ["read"], authType: "jwt" },
+      "approve",
+    );
+    try {
+      const seCfg = await (seSession.tools.get_project_cost_config as any).execute(
+        { projectId: 10 },
+        { toolCallId: "tc-se-cfg" },
+      );
+      assert.equal(seCfg.isError, true);
+      assert.equal(seCfg.code, "PERMISSION_DENIED");
+    } finally {
+      await seSession.close();
     }
 
     // 4. Test mcp-intent-router quotation/BOQ/DWG keywords
@@ -977,6 +1314,29 @@ async function checkParentQuotationAndAiJobAndMcp() {
     );
     assert.equal(approvalEvt.data.toolName, "create_quotation_draft");
     assert.equal(approvals.size, 1);
+
+    // 5b. Even WITHOUT attachments or fileIds, executionMode="auto" STILL requires HITL approval for create_quotation_draft!
+    const chatSseNoFiles = createMockSseResponse();
+    await chatService.streamChat(
+      { userId: 2, email: "qs@ldn.vn" },
+      {
+        message: "Tạo báo giá nháp cho dự án 10",
+        provider: "google",
+        model: "gemini-3.5-flash-lite",
+        ephemeralApiKey: "test-ephemeral-key-123456",
+        executionMode: "auto",
+        mcpEnabled: true,
+      },
+      chatSseNoFiles.res,
+    );
+    const noFilesEvents = chatSseNoFiles.parseEvents();
+    const noFilesApproval = noFilesEvents.find((e) => e.event === "action_approval");
+    assert.ok(
+      noFilesApproval,
+      "create_quotation_draft must ALWAYS emit action_approval in auto mode even without attachments/fileIds",
+    );
+    assert.equal(noFilesApproval.data.toolName, "create_quotation_draft");
+    assert.equal(approvals.size, 2);
   } finally {
     await rm(testDir, { recursive: true, force: true }).catch(() => undefined);
   }

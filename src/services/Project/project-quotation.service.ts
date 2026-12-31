@@ -1197,11 +1197,17 @@ export class ProjectQuotationService {
   private async validateParentQuotation(
     projectId: number,
     parentQuotationId: unknown,
+    isVariationOrder: boolean,
     selfQuotationId?: number,
     db: any = this.prisma,
   ): Promise<number | null> {
     if (parentQuotationId === undefined || parentQuotationId === null) {
       return null;
+    }
+    if (!isVariationOrder) {
+      throw new BadRequestException(
+        "parentQuotationId can only be set on variation orders / addenda (isVariationOrder=true)",
+      );
     }
     const parsedId = parseStrictPositiveInt(
       parentQuotationId,
@@ -1215,16 +1221,49 @@ export class ProjectQuotationService {
     if (!db.projectQuotation?.findUnique) {
       return parsedId;
     }
-    const parent = await db.projectQuotation.findUnique({
-      where: { id: parsedId },
-      select: { id: true, projectId: true },
-    });
-    if (!parent || parent.projectId !== projectId) {
-      throw new BadRequestException(
-        "parentQuotationId must reference an existing quotation in the same project",
-      );
+
+    const MAX_PARENT_DEPTH = 32;
+    const visited = new Set<number>(
+      selfQuotationId !== undefined ? [selfQuotationId] : [],
+    );
+    let currentId: number | null = parsedId;
+    let depth = 0;
+
+    while (currentId !== null) {
+      if (visited.has(currentId)) {
+        throw new BadRequestException(
+          "parentQuotationId creates a circular quotation hierarchy",
+        );
+      }
+      if (depth >= MAX_PARENT_DEPTH) {
+        throw new BadRequestException(
+          "Quotation parent hierarchy exceeds maximum allowed depth",
+        );
+      }
+      visited.add(currentId);
+
+      const node: {
+        id: number;
+        projectId: number;
+        parentQuotationId?: number | null;
+      } | null = await db.projectQuotation.findUnique({
+        where: { id: currentId },
+        select: { id: true, projectId: true, parentQuotationId: true },
+      });
+      if (!node || node.projectId !== projectId) {
+        if (depth === 0) {
+          throw new BadRequestException(
+            "parentQuotationId must reference an existing quotation in the same project",
+          );
+        }
+        break;
+      }
+
+      currentId = node.parentQuotationId ?? null;
+      depth += 1;
     }
-    return parent.id;
+
+    return parsedId;
   }
 
   private async getProjectApprovalThreshold(
@@ -2015,6 +2054,7 @@ export class ProjectQuotationService {
         const parentQuotationId = await this.validateParentQuotation(
           projectId,
           data.parentQuotationId,
+          isVariationOrder,
           undefined,
           tx,
         );
@@ -2248,11 +2288,17 @@ export class ProjectQuotationService {
     });
 
     const updated = await (this.prisma as any).$transaction(async (tx: any) => {
-      const parentQuotationId =
+      const nextParentInput =
         data.parentQuotationId !== undefined
+          ? data.parentQuotationId
+          : (existing.parentQuotationId ?? null);
+      const parentQuotationId =
+        data.parentQuotationId !== undefined ||
+        data.isVariationOrder !== undefined
           ? await this.validateParentQuotation(
               existing.projectId,
-              data.parentQuotationId,
+              nextParentInput,
+              isVariationOrder,
               quotationId,
               tx,
             )

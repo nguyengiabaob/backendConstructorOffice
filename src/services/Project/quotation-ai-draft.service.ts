@@ -1,6 +1,9 @@
 import {
   BadRequestException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
+  Inject,
   Injectable,
   NotFoundException,
   Optional,
@@ -68,8 +71,17 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_CAD_BYTES = 50 * 1024 * 1024;
 const JOB_TTL_MS = 30 * 60 * 1000;
-const MAX_RETAINED_JOBS = 200;
+const DEFAULT_MAX_RETAINED_JOBS = 200;
+const DEFAULT_MAX_USER_ACTIVE_JOBS = 2;
+const DEFAULT_MAX_GLOBAL_ACTIVE_JOBS = 8;
 const SSE_KEEPALIVE_MS = 15_000;
+
+function readPositiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : fallback;
+}
 
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 const TEXT_EXTENSIONS = new Set([".txt", ".md", ".json", ".xml", ".yaml", ".yml"]);
@@ -127,7 +139,27 @@ export const AiDraftSectionSchema = z.object({
   items: z.array(AiDraftItemSchema),
 });
 
-export const AiGeneratedQuotationDraftSchema = z.object({
+export type ExtractedFileStatus = "EXTRACTED" | "CACHED" | "SKIPPED" | "FAILED";
+
+export interface ExtractedFileSummaryItem {
+  fileId: number;
+  fileName: string;
+  fileType: string;
+  status: ExtractedFileStatus;
+  layerCount?: number;
+  blockCount?: number;
+  textCount?: number;
+  sheetCount?: number;
+  rowCount?: number;
+  warnings: string[];
+}
+
+export interface AiExtractionSummary {
+  files: ExtractedFileSummaryItem[];
+  summaryText?: string;
+}
+
+export const AiGeneratedQuotationDraftLlmSchema = z.object({
   suggestedTitle: z.string().min(1),
   suggestedNote: z.string().nullable().optional(),
   isVariationOrder: z.boolean(),
@@ -142,9 +174,17 @@ export const AiGeneratedQuotationDraftSchema = z.object({
   sections: z.array(AiDraftSectionSchema),
 });
 
-export type AiGeneratedQuotationDraft = z.infer<
-  typeof AiGeneratedQuotationDraftSchema
+export type AiGeneratedQuotationDraftLlm = z.infer<
+  typeof AiGeneratedQuotationDraftLlmSchema
 >;
+
+export const AiGeneratedQuotationDraftSchema =
+  AiGeneratedQuotationDraftLlmSchema;
+
+export interface AiGeneratedQuotationDraft
+  extends Omit<AiGeneratedQuotationDraftLlm, "extractionSummary"> {
+  extractionSummary: AiExtractionSummary;
+}
 
 export interface AiQuotationComputedTotals {
   directCostTotal: number;
@@ -173,6 +213,7 @@ export interface AiQuotationProgressEvent {
   stage: string;
   progress: number;
   message: string;
+  extractionSummary?: AiExtractionSummary;
 }
 
 interface InternalAiJob {
@@ -185,6 +226,7 @@ interface InternalAiJob {
   stage: string;
   progress: number;
   message: string;
+  extractionSummary: AiExtractionSummary | null;
   result: AiQuotationJobResult | null;
   error: { code: string; message: string } | null;
   emitter: EventEmitter;
@@ -197,7 +239,13 @@ export type DraftGeneratorFn = (params: {
   model: LanguageModel;
   system: string;
   messages: ModelMessage[];
-}) => Promise<AiGeneratedQuotationDraft>;
+}) => Promise<AiGeneratedQuotationDraftLlm | AiGeneratedQuotationDraft>;
+
+export interface QuotationAiDraftServiceOptions {
+  maxRetainedJobs?: number;
+  maxUserActiveJobs?: number;
+  maxGlobalActiveJobs?: number;
+}
 
 function parsePositiveInt(value: unknown, label: string): number {
   const n = Number(value);
@@ -233,7 +281,7 @@ function writeSse(res: Response, event: string, payload: unknown): void {
 }
 
 export function recomputeAiQuotationDraft(
-  rawDraft: AiGeneratedQuotationDraft,
+  rawDraft: AiGeneratedQuotationDraftLlm | AiGeneratedQuotationDraft,
   context: {
     mode: AiQuotationMode;
     parentQuotationId: number | null;
@@ -243,6 +291,7 @@ export function recomputeAiQuotationDraft(
     defaultProfitPct: number;
     defaultVatPct: number;
     validMaterialCatalogIds: ReadonlySet<number>;
+    extractedFiles?: ExtractedFileSummaryItem[];
     extraWarnings?: string[];
   },
 ): {
@@ -395,6 +444,18 @@ export function recomputeAiQuotationDraft(
     };
   });
 
+  const rawSummaryText =
+    typeof rawDraft.extractionSummary === "string"
+      ? rawDraft.extractionSummary.trim()
+      : (rawDraft.extractionSummary?.summaryText?.trim() ?? "");
+  const structuredFiles: ExtractedFileSummaryItem[] =
+    context.extractedFiles ??
+    (typeof rawDraft.extractionSummary === "object" &&
+    rawDraft.extractionSummary !== null &&
+    Array.isArray(rawDraft.extractionSummary.files)
+      ? rawDraft.extractionSummary.files
+      : []);
+
   const draft: AiGeneratedQuotationDraft = {
     suggestedTitle: (
       rawDraft.suggestedTitle ||
@@ -412,7 +473,10 @@ export function recomputeAiQuotationDraft(
     contingencyPct,
     profitPct,
     vatPct,
-    extractionSummary: (rawDraft.extractionSummary || "").trim(),
+    extractionSummary: {
+      files: structuredFiles,
+      ...(rawSummaryText ? { summaryText: rawSummaryText } : {}),
+    },
     warnings: Array.from(new Set(warnings)),
     sections: finalSections,
   };
@@ -437,6 +501,9 @@ export function recomputeAiQuotationDraft(
 export class QuotationAiDraftService {
   private readonly authz: ResourceAuthzService;
   private readonly jobs = new Map<string, InternalAiJob>();
+  private readonly maxRetainedJobs: number;
+  private readonly maxUserActiveJobs: number;
+  private readonly maxGlobalActiveJobs: number;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -444,24 +511,127 @@ export class QuotationAiDraftService {
     private readonly modelFactory: ByokModelFactory,
     private readonly cadExtractor: CadExtractorClientService,
     @Optional() authz?: ResourceAuthzService,
-    @Optional() private readonly customGenerator?: DraftGeneratorFn,
+    @Optional()
+    @Inject("QUOTATION_AI_DRAFT_GENERATOR")
+    private readonly customGenerator?: DraftGeneratorFn,
+    @Optional()
+    @Inject("QUOTATION_AI_DRAFT_OPTIONS")
+    options?: QuotationAiDraftServiceOptions,
   ) {
     this.authz = authz ?? new ResourceAuthzService(prisma);
+    this.maxRetainedJobs =
+      options?.maxRetainedJobs ?? DEFAULT_MAX_RETAINED_JOBS;
+    this.maxUserActiveJobs =
+      options?.maxUserActiveJobs ??
+      readPositiveIntEnv(
+        "QUOTATION_AI_MAX_USER_CONCURRENCY",
+        DEFAULT_MAX_USER_ACTIVE_JOBS,
+      );
+    this.maxGlobalActiveJobs =
+      options?.maxGlobalActiveJobs ??
+      readPositiveIntEnv(
+        "QUOTATION_AI_MAX_GLOBAL_CONCURRENCY",
+        DEFAULT_MAX_GLOBAL_ACTIVE_JOBS,
+      );
   }
 
-  private pruneExpiredJobs(): void {
+  private isTerminalJob(job: InternalAiJob): boolean {
+    return job.status === "COMPLETED" || job.status === "FAILED";
+  }
+
+  private evictJob(
+    id: string,
+    job: InternalAiJob,
+    reasonCode: string,
+    reasonMessage: string,
+  ): void {
+    if (!this.isTerminalJob(job)) {
+      job.status = "FAILED";
+      job.stage = "FAILED";
+      job.error = { code: reasonCode, message: reasonMessage };
+      job.message = reasonMessage;
+      job.updatedAt = new Date().toISOString();
+      job.emitter.emit("job_error", {
+        jobId: job.jobId,
+        code: reasonCode,
+        message: reasonMessage,
+      });
+    }
+    job.emitter.removeAllListeners();
+    this.jobs.delete(id);
+  }
+
+  private pruneExpiredJobs(reserveSlot = false): void {
     const now = Date.now();
     for (const [id, job] of this.jobs.entries()) {
       if (now >= job.expiresAtMs) {
-        job.emitter.removeAllListeners();
-        this.jobs.delete(id);
+        this.evictJob(id, job, "JOB_EXPIRED", "AI quotation job expired.");
       }
     }
-    while (this.jobs.size >= MAX_RETAINED_JOBS) {
-      const oldestKey = this.jobs.keys().next().value;
-      if (!oldestKey) break;
-      this.jobs.get(oldestKey)?.emitter.removeAllListeners();
-      this.jobs.delete(oldestKey);
+
+    const targetLimit = reserveSlot
+      ? Math.max(0, this.maxRetainedJobs - 1)
+      : this.maxRetainedJobs;
+
+    // Prioritize evicting terminal jobs (COMPLETED | FAILED) first.
+    if (this.jobs.size > targetLimit) {
+      for (const [id, job] of this.jobs.entries()) {
+        if (this.jobs.size <= targetLimit) break;
+        if (this.isTerminalJob(job)) {
+          job.emitter.removeAllListeners();
+          this.jobs.delete(id);
+        }
+      }
+    }
+
+    // If still over limit, evict oldest active job cleanly and notify SSE listeners.
+    while (this.jobs.size > targetLimit) {
+      const oldest = this.jobs.entries().next().value as
+        | [string, InternalAiJob]
+        | undefined;
+      if (!oldest) break;
+      this.evictJob(
+        oldest[0],
+        oldest[1],
+        "JOB_EVICTED",
+        "AI quotation job was evicted due to server capacity limits.",
+      );
+    }
+  }
+
+  private assertConcurrencyAvailable(userId: number): void {
+    let userActive = 0;
+    let globalActive = 0;
+    for (const job of this.jobs.values()) {
+      if (!this.isTerminalJob(job)) {
+        globalActive += 1;
+        if (job.userId === userId) {
+          userActive += 1;
+        }
+      }
+    }
+    if (userActive >= this.maxUserActiveJobs) {
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.TOO_MANY_REQUESTS,
+          code: "CONCURRENCY_LIMITED",
+          message: `You already have ${userActive} active AI quotation job(s) running (max ${this.maxUserActiveJobs}). Please wait for one to finish.`,
+          retryAfterSec: 5,
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    if (globalActive >= this.maxGlobalActiveJobs) {
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.TOO_MANY_REQUESTS,
+          code: "CONCURRENCY_LIMITED",
+          message:
+            "Server AI quotation generation queue is currently at capacity. Please retry shortly.",
+          retryAfterSec: 10,
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
     }
   }
 
@@ -470,11 +640,16 @@ export class QuotationAiDraftService {
     stage: string,
     progress: number,
     message: string,
+    extractionSummary?: AiExtractionSummary,
   ): void {
+    if (this.isTerminalJob(job)) return;
     job.status = "RUNNING";
     job.stage = stage;
     job.progress = Math.max(0, Math.min(100, Math.round(progress)));
     job.message = message;
+    if (extractionSummary) {
+      job.extractionSummary = extractionSummary;
+    }
     job.updatedAt = new Date().toISOString();
     const payload: AiQuotationProgressEvent = {
       jobId: job.jobId,
@@ -482,27 +657,33 @@ export class QuotationAiDraftService {
       stage: job.stage,
       progress: job.progress,
       message: job.message,
+      ...(job.extractionSummary
+        ? { extractionSummary: job.extractionSummary }
+        : {}),
     };
     job.emitter.emit("progress", payload);
   }
 
   private emitResult(job: InternalAiJob, result: AiQuotationJobResult): void {
+    if (this.isTerminalJob(job)) return;
     job.status = "COMPLETED";
     job.stage = "COMPLETED";
     job.progress = 100;
     job.message = "Completed AI quotation draft generation.";
+    job.extractionSummary = result.draft.extractionSummary;
     job.result = result;
     job.updatedAt = new Date().toISOString();
     job.emitter.emit("result", result);
   }
 
   private emitError(job: InternalAiJob, code: string, message: string): void {
+    if (this.isTerminalJob(job)) return;
     job.status = "FAILED";
     job.stage = "FAILED";
     job.error = { code, message };
     job.message = message;
     job.updatedAt = new Date().toISOString();
-    job.emitter.emit("error", { jobId: job.jobId, code, message });
+    job.emitter.emit("job_error", { jobId: job.jobId, code, message });
   }
 
   public async startGenerationJob(
@@ -676,7 +857,8 @@ export class QuotationAiDraftService {
       );
     }
 
-    this.pruneExpiredJobs();
+    this.pruneExpiredJobs(true);
+    this.assertConcurrencyAvailable(actor.userId);
     const nowIso = new Date().toISOString();
     const job: InternalAiJob = {
       jobId: randomUUID(),
@@ -688,6 +870,7 @@ export class QuotationAiDraftService {
       stage: "QUEUED",
       progress: 0,
       message: "Job queued for AI quotation generation.",
+      extractionSummary: null,
       result: null,
       error: null,
       emitter: new EventEmitter(),
@@ -758,6 +941,7 @@ export class QuotationAiDraftService {
       stage: job.stage,
       progress: job.progress,
       message: job.message,
+      extractionSummary: job.extractionSummary,
       result: job.result,
       error: job.error,
       createdAt: job.createdAt,
@@ -796,6 +980,9 @@ export class QuotationAiDraftService {
       stage: job.stage,
       progress: job.progress,
       message: job.message,
+      ...(job.extractionSummary
+        ? { extractionSummary: job.extractionSummary }
+        : {}),
     });
 
     const keepalive = setInterval(() => {
@@ -808,7 +995,7 @@ export class QuotationAiDraftService {
       clearInterval(keepalive);
       job.emitter.off("progress", onProgress);
       job.emitter.off("result", onResult);
-      job.emitter.off("error", onError);
+      job.emitter.off("job_error", onError);
     };
 
     const onProgress = (evt: AiQuotationProgressEvent) => {
@@ -827,7 +1014,7 @@ export class QuotationAiDraftService {
 
     job.emitter.on("progress", onProgress);
     job.emitter.on("result", onResult);
-    job.emitter.on("error", onError);
+    job.emitter.on("job_error", onError);
     res.on("close", cleanup);
   }
 
@@ -851,6 +1038,7 @@ export class QuotationAiDraftService {
     try {
       const nonce = createContextNonce();
       const extraWarnings: string[] = [];
+      const extractedFiles: ExtractedFileSummaryItem[] = [];
       const userParts: Array<TextPart | ImagePart | FilePart> = [];
 
       // Stage 1: Extract attached project files.
@@ -863,6 +1051,7 @@ export class QuotationAiDraftService {
 
       for (let idx = 0; idx < params.files.length; idx++) {
         const file = params.files[idx];
+        const fileId = Number(file.id);
         const name = getDisplayFileName(file);
         const ext = getFileExtension(file);
         const mime = (file.mimeType ?? "").toLowerCase().split(";")[0].trim();
@@ -876,6 +1065,7 @@ export class QuotationAiDraftService {
         );
 
         if (isCadDrawingFile(name) || isCadDrawingFile(ext)) {
+          const fileType = ext ? ext.slice(1) : "dxf";
           if (this.cadExtractor.isConfigured()) {
             const buf = await readStoredFileBuffer(file, {
               maxBytes: MAX_CAD_BYTES,
@@ -889,6 +1079,16 @@ export class QuotationAiDraftService {
               },
             );
             const summary = this.cadExtractor.summarizeForLlm(extracted);
+            extractedFiles.push({
+              fileId,
+              fileName: name,
+              fileType,
+              status: "EXTRACTED",
+              layerCount: extracted.layer_count,
+              blockCount: extracted.block_type_count,
+              textCount: extracted.texts?.length ?? 0,
+              warnings: [...(extracted.warnings ?? [])],
+            });
             userParts.push({
               type: "text",
               text: wrapUntrustedData(summary, `cad_file:${name}`, nonce, 40_000),
@@ -897,9 +1097,32 @@ export class QuotationAiDraftService {
             file.previewMetaJson &&
             typeof file.previewMetaJson === "object"
           ) {
-            extraWarnings.push(
-              `CAD_EXTRACTOR_URL is not configured; used cached previewMetaJson for "${name}".`,
-            );
+            const cacheWarn = `CAD_EXTRACTOR_URL is not configured; used cached previewMetaJson for "${name}".`;
+            extraWarnings.push(cacheWarn);
+            const meta = file.previewMetaJson as Record<string, unknown>;
+            const metaWarnings = Array.isArray(meta.warnings)
+              ? meta.warnings.filter((w): w is string => typeof w === "string")
+              : [];
+            extractedFiles.push({
+              fileId,
+              fileName: name,
+              fileType,
+              status: "CACHED",
+              layerCount:
+                typeof meta.layerCount === "number"
+                  ? meta.layerCount
+                  : Array.isArray(meta.layers)
+                    ? meta.layers.length
+                    : undefined,
+              blockCount:
+                typeof meta.blockTypeCount === "number"
+                  ? meta.blockTypeCount
+                  : Array.isArray(meta.blocks)
+                    ? meta.blocks.length
+                    : undefined,
+              textCount: Array.isArray(meta.texts) ? meta.texts.length : undefined,
+              warnings: [cacheWarn, ...metaWarnings],
+            });
             userParts.push({
               type: "text",
               text: wrapUntrustedData(
@@ -920,6 +1143,18 @@ export class QuotationAiDraftService {
           });
           const extracted = await extractBoqSpreadsheet(buf, name);
           const formatted = formatSpreadsheetForLlm(extracted);
+          const fileWarnings = extracted.truncated
+            ? [`Spreadsheet "${name}" was truncated to safe row/sheet limits.`]
+            : [];
+          extractedFiles.push({
+            fileId,
+            fileName: name,
+            fileType: extracted.format,
+            status: "EXTRACTED",
+            sheetCount: extracted.sheetCount,
+            rowCount: extracted.totalRows,
+            warnings: fileWarnings,
+          });
           userParts.push({
             type: "text",
             text: wrapUntrustedData(formatted, `spreadsheet:${name}`, nonce, 40_000),
@@ -927,6 +1162,13 @@ export class QuotationAiDraftService {
         } else if (ext === ".pdf" || mime === "application/pdf") {
           const buf = await readStoredFileBuffer(file, {
             maxBytes: MAX_PDF_BYTES,
+          });
+          extractedFiles.push({
+            fileId,
+            fileName: name,
+            fileType: "pdf",
+            status: "EXTRACTED",
+            warnings: [],
           });
           userParts.push({
             type: "file",
@@ -938,6 +1180,13 @@ export class QuotationAiDraftService {
           const buf = await readStoredFileBuffer(file, {
             maxBytes: MAX_IMAGE_BYTES,
           });
+          extractedFiles.push({
+            fileId,
+            fileName: name,
+            fileType: ext ? ext.slice(1) : "image",
+            status: "EXTRACTED",
+            warnings: [],
+          });
           userParts.push({
             type: "image",
             image: buf,
@@ -946,6 +1195,13 @@ export class QuotationAiDraftService {
         } else if (TEXT_EXTENSIONS.has(ext) || mime.startsWith("text/")) {
           const buf = await readStoredFileBuffer(file, {
             maxBytes: MAX_TEXT_FILE_BYTES,
+          });
+          extractedFiles.push({
+            fileId,
+            fileName: name,
+            fileType: ext ? ext.slice(1) : "text",
+            status: "EXTRACTED",
+            warnings: [],
           });
           userParts.push({
             type: "text",
@@ -957,9 +1213,15 @@ export class QuotationAiDraftService {
             ),
           });
         } else {
-          extraWarnings.push(
-            `Skipped unsupported file "${name}" (${ext || mime || "unknown type"}). Supported: .dwg, .dxf, .xlsx, .csv, .pdf, .png, .jpg, .webp, .txt.`,
-          );
+          const skipWarn = `Skipped unsupported file "${name}" (${ext || mime || "unknown type"}). Supported: .dwg, .dxf, .xlsx, .csv, .pdf, .png, .jpg, .webp, .txt.`;
+          extraWarnings.push(skipWarn);
+          extractedFiles.push({
+            fileId,
+            fileName: name,
+            fileType: ext ? ext.slice(1) : mime || "unknown",
+            status: "SKIPPED",
+            warnings: [skipWarn],
+          });
         }
       }
 
@@ -969,12 +1231,16 @@ export class QuotationAiDraftService {
         );
       }
 
-      // Stage 2: Load project & pricing DB context.
+      // Stage 2: Load project & pricing DB context (emit structured extractionSummary now).
+      const extractionSummaryProgress: AiExtractionSummary = {
+        files: extractedFiles,
+      };
       this.emitProgress(
         job,
         "LOADING_CONTEXT",
         50,
         "Loading project cost config, material catalog, labor and subcontract rates...",
+        extractionSummaryProgress,
       );
 
       const dbContext = await this.loadProjectDbContext(
@@ -1056,6 +1322,7 @@ export class QuotationAiDraftService {
         defaultProfitPct: dbContext.costConfig.defaultProfitPct,
         defaultVatPct: dbContext.costConfig.defaultVatPct,
         validMaterialCatalogIds: dbContext.validMaterialCatalogIds,
+        extractedFiles,
         extraWarnings,
       });
 
@@ -1081,11 +1348,11 @@ export class QuotationAiDraftService {
     model: LanguageModel,
     system: string,
     messages: ModelMessage[],
-  ): Promise<AiGeneratedQuotationDraft> {
+  ): Promise<AiGeneratedQuotationDraftLlm> {
     const result = await generateText({
       model,
       output: Output.object({
-        schema: AiGeneratedQuotationDraftSchema,
+        schema: AiGeneratedQuotationDraftLlmSchema,
       }),
       system,
       messages,

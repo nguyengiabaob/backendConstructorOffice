@@ -12,6 +12,13 @@ import {
 
 export const MAX_AUTO_WRITES_PER_TURN = 5;
 
+// Financial / BOQ quotation write tools ALWAYS require explicit HITL approval,
+// even when executionMode === "auto" and no untrusted files are attached.
+export const ALWAYS_APPROVE_TOOLS: ReadonlySet<string> = new Set([
+  "create_quotation_draft",
+  "import_quotation_items",
+]);
+
 export type ChatExecutionMode = "approve" | "auto";
 
 export interface ChatToolEvent {
@@ -40,6 +47,7 @@ export interface McpBridgeSession {
   discoveredTools: DiscoveredMcpTool[];
   effectiveExecutionMode: ChatExecutionMode;
   isWriteTool: (toolName: string) => boolean;
+  requiresApproval: (toolName: string) => boolean;
   checkWritePermission: (
     toolName: string,
     args: Record<string, unknown>,
@@ -87,7 +95,7 @@ function buildPermissionDeniedPayload(
 }
 
 function isPermissionDeniedText(text: string): boolean {
-  return /permission denied|do not have permission|admin role required|forbidden|account is not active/i.test(
+  return /permission denied|do not have permission|admin role required|forbidden|account is not active|không có quyền/i.test(
     text,
   );
 }
@@ -326,7 +334,9 @@ export class McpBridgeService {
         );
 
         const shouldAttachExecute =
-          readOnly || effectiveExecutionMode === "auto";
+          readOnly ||
+          (effectiveExecutionMode === "auto" &&
+            !ALWAYS_APPROVE_TOOLS.has(mcpTool.name));
 
         if (shouldAttachExecute) {
           tools[mcpTool.name] = tool({
@@ -485,6 +495,10 @@ export class McpBridgeService {
         discoveredTools,
         effectiveExecutionMode,
         isWriteTool: (toolName: string) => writeToolNames.has(toolName),
+        requiresApproval: (toolName: string) =>
+          writeToolNames.has(toolName) &&
+          (effectiveExecutionMode === "approve" ||
+            ALWAYS_APPROVE_TOOLS.has(toolName)),
         checkWritePermission: (toolName, args, checkOpts) =>
           this.mcpToolsService.checkWritePermission(
             actor,

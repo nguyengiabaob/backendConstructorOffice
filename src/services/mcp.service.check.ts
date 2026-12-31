@@ -221,6 +221,13 @@ function createInMemoryPrisma() {
       findMany: async () => [
         { id: 1, createdBy: 7, managerIds: [], participantIds: [9], isDelete: false },
       ],
+      findUnique: async ({ where }: { where: { id: number } }) =>
+        where.id === 1
+          ? { id: 1, createdBy: 7, managerIds: [], participantIds: [9], memberRoles: null, isDelete: false }
+          : null,
+    },
+    projectCostConfig: {
+      findUnique: async () => null,
     },
     session: {
       findUnique: async ({ where }: { where: { id: string } }) => {
@@ -915,10 +922,35 @@ async function checkLiveStreamableHttpAndScopeEnforcement() {
     assert.equal(Boolean(okFolderResp.json?.result?.isError), false);
     assert.equal(serviceCalls[serviceCalls.length - 1]?.name, "createFolder");
 
+    // 9b. get_project_cost_config blocks SITE_ENGINEER (user 9) with DENIED audit log, allows owner/PM (user 7)
+    const siteEngKey = await authService.createKey(9, {
+      name: "Site Engineer Read Key",
+      scopes: ["read"],
+    });
+    const seCostCfgResp = await mcpPost(siteEngKey.rawToken, {
+      jsonrpc: "2.0",
+      id: 81,
+      method: "tools/call",
+      params: { name: "get_project_cost_config", arguments: { projectId: 1 } },
+    });
+    assert.equal(seCostCfgResp.status, 200);
+    assert.equal(seCostCfgResp.json?.result?.isError, true);
+    assert.equal(auditLogs[auditLogs.length - 1]?.toolName, "get_project_cost_config");
+    assert.equal(auditLogs[auditLogs.length - 1]?.status, "DENIED");
+
+    const pmCostCfgResp = await mcpPost(readKey.rawToken, {
+      jsonrpc: "2.0",
+      id: 82,
+      method: "tools/call",
+      params: { name: "get_project_cost_config", arguments: { projectId: 1 } },
+    });
+    assert.equal(pmCostCfgResp.status, 200);
+    assert.equal(Boolean(pmCostCfgResp.json?.result?.isError), false);
+
     // 10. Audit list endpoint logic respects limit clamping
     const auditResult = await authService.listAuditLogs(7, 2);
     assert.equal(auditResult.items.length, 2);
-    assert.equal(auditResult.items[0].toolName, "create_folder");
+    assert.equal(auditResult.items[0].toolName, "get_project_cost_config");
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

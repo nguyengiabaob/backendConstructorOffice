@@ -292,7 +292,22 @@ def extract_dxf(
             ) from exc
 
     raw_insunits = int(doc.header.get("$INSUNITS", 0) or 0)
+    dwg_codepage = str(doc.header.get("$DWGCODEPAGE", "") or "") or None
     insunits_info = INSUNITS_MAP.get(raw_insunits)
+
+    style_fonts: dict[str, str] = {}
+    try:
+        for style in doc.styles:
+            sname = str(getattr(style.dxf, "name", "") or "")
+            sfont = str(getattr(style.dxf, "font", "") or "")
+            if sname and sfont:
+                style_fonts[sname.lower()] = sfont
+    except Exception:
+        pass
+
+    def _entity_font(entity: Any) -> str | None:
+        style_name = str(getattr(entity.dxf, "style", "") or "").lower()
+        return style_fonts.get(style_name) if style_name else None
 
     override = (drawing_unit or "").strip().lower() or None
     if override is not None:
@@ -393,7 +408,9 @@ def extract_dxf(
 
         raw_text = _extract_entity_text(entity)
         if raw_text:
-            decoded, enc = decode_cad_text(raw_text)
+            decoded, enc = decode_cad_text(
+                raw_text, font_name=_entity_font(entity), codepage=dwg_codepage
+            )
             if enc != "utf-8":
                 encoding_counts[enc] += 1
             if decoded:
@@ -415,7 +432,9 @@ def extract_dxf(
             ps_entity_count += 1
             raw_text = _extract_entity_text(entity)
             if raw_text:
-                decoded, enc = decode_cad_text(raw_text)
+                decoded, enc = decode_cad_text(
+                    raw_text, font_name=_entity_font(entity), codepage=dwg_codepage
+                )
                 if enc != "utf-8":
                     encoding_counts[enc] += 1
                 if decoded:

@@ -651,7 +651,7 @@ async function checkMcpBridgeModesAndAudit() {
     await approveSession.close();
   }
 
-  // 2. Auto mode: write tools DO have execute and write to McpAuditLog.
+  // 2. Auto mode: standard write tools DO have execute, while ALWAYS_APPROVE quotation write tools still omit execute.
   const autoEvents: ChatToolEvent[] = [];
   const autoSession = await bridge.openSession(actor, "auto", (evt) =>
     autoEvents.push(evt),
@@ -661,6 +661,19 @@ async function checkMcpBridgeModesAndAudit() {
       typeof (autoSession.tools.create_task as any).execute,
       "function",
     );
+    assert.equal(autoSession.requiresApproval("create_task"), false);
+    assert.equal(
+      (autoSession.tools.create_quotation_draft as any).execute,
+      undefined,
+      "create_quotation_draft must ALWAYS omit execute even in auto mode",
+    );
+    assert.equal(
+      (autoSession.tools.import_quotation_items as any).execute,
+      undefined,
+      "import_quotation_items must ALWAYS omit execute even in auto mode",
+    );
+    assert.equal(autoSession.requiresApproval("create_quotation_draft"), true);
+    assert.equal(autoSession.requiresApproval("import_quotation_items"), true);
     const created = await (autoSession.tools.create_task as any).execute(
       { projectId: 1, summary: "Auto mode concrete check" },
       { toolCallId: "tc-write-1" },

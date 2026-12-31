@@ -1,17 +1,22 @@
 """Legacy Vietnamese TCVN3 (ABC) and VNI-Windows CAD text decoder.
 
 Converts TCVN3/VNI-encoded AutoCAD TEXT/MTEXT/ATTRIB strings to UTF-8 while
-leaving standard ASCII and already-valid Vietnamese UTF-8 untouched.
+never mangling standard ASCII or valid Vietnamese UTF-8 (including strings
+whose Vietnamese accents happen to fall in Latin-1, such as "Sàn bê tông",
+"Móng", "Thép Ø10", "Báo giá", "Hoà phát").
 """
 
 from __future__ import annotations
 
 import re
 
-# Standard Unicode Vietnamese characters outside Latin-1; presence means text is already UTF-8.
+# Standard Unicode Vietnamese characters outside Latin-1; presence guarantees UTF-8.
 _UNICODE_VI_RE = re.compile(
     r"[\u0102\u0103\u0110\u0111\u0128\u0129\u0168\u0169\u01A0\u01A1\u01AF\u01B0\u1EA0-\u1EF9]"
 )
+
+# Embedded MTEXT font prefix detector (e.g. \f.VnArial|b0|i0; or \fVNI-Times|b0;).
+_MTEXT_FONT_RE = re.compile(r"\\[fF]([^;|]+)")
 
 # AutoCAD MTEXT formatting escape sequences (e.g. \fArial|b0|i0; \H2.5; \C1; \W0.8; { }).
 _MTEXT_INLINE_CODE_RE = re.compile(r"\\(?:[fFAcCHpPQTW][^;]*;|[LlOoKk~])")
@@ -236,19 +241,58 @@ _VNI_ONE_CHAR: dict[str, str] = {
     "\u00ce": "Ỵ",
 }
 
-_VNI_PAIR_KEYS = set(_VNI_TWO_CHAR.keys())
-
-# TCVN3-only characters that never appear as standard ASCII/common symbols (excluding ° ± Ø × etc.).
-_TCVN3_STRONG_SIGNATURES = set(
-    "\u00a1\u00a2\u00a3\u00a4\u00a5\u00a6\u00a7\u00a8\u00a9\u00aa\u00ab\u00ac\u00ad\u00ae"
-    "\u00b5\u00b6\u00b8\u00b9\u00bb\u00bc\u00bd\u00be\u00c6\u00c7\u00c8\u00c9\u00ca\u00cb"
-    "\u00cc\u00ce\u00cf\u00d0\u00d1\u00d2\u00d3\u00d4\u00d5\u00d6\u00d8\u00dc\u00dd\u00de"
-    "\u00df\u00e1\u00e2\u00e3\u00e4\u00e5\u00e6\u00e7\u00e8\u00e9\u00ea\u00eb\u00ec\u00ed"
-    "\u00ee\u00ef\u00f1\u00f2\u00f3\u00f4\u00f5\u00f6\u00f7\u00f8\u00f9\u00fa\u00fb\u00fc\u00fd\u00fe"
+# Valid Latin-1 Vietnamese vowels (must NEVER trigger TCVN3/VNI detection on their own).
+_LATIN1_VI_VOWELS = set(
+    "àáâãèéêìíòóôõùúý"
+    "ÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚÝ"
 )
 
-# Common engineering symbols in Latin-1 that should not trigger TCVN3 decoding alone.
+# Common engineering symbols in Latin-1 that must NEVER trigger TCVN3/VNI detection.
 _ENGINEERING_SYMBOLS = set("°±²³×÷Øøµ·")
+
+# TCVN3 codepoints that NEVER occur in valid Vietnamese UTF-8 or common engineering symbols.
+_TCVN3_STRONG_SIGNATURES = (
+    set(_TCVN3_MAP.keys()) - _LATIN1_VI_VOWELS - _ENGINEERING_SYMBOLS
+)
+
+# Valid Vietnamese UTF-8 vowel digraphs that overlap with VNI 2-char encodings (e.g. "Hoà", "Toán", "Quá").
+_VALID_VI_UTF8_DIGRAPHS = {
+    "oà", "oá", "oã", "oè", "oé",
+    "OÀ", "OÁ", "OÃ", "OÈ", "OÉ",
+    "Oà", "Oá", "Oã", "Oè", "Oé",
+    "uà", "uá", "uâ", "uê", "uô", "uý", "uỳ",
+    "UÀ", "UÁ", "UÂ", "UÊ", "UÔ", "UÝ", "UỲ",
+    "Uà", "Uá", "Uâ", "Uê", "Uô", "Uý", "Uỳ",
+    "iê", "yê", "IÊ", "YÊ", "Iê", "Yê",
+}
+
+# Unambiguous VNI 2-char sequences (never occur in valid Vietnamese UTF-8 spelling).
+_VNI_UNAMBIGUOUS_PAIRS = set(_VNI_TWO_CHAR.keys()) - _VALID_VI_UTF8_DIGRAPHS
+
+# Legacy font patterns (.VnArial, .VnTime, VnAvant -> TCVN3; VNI-Times, VNI-Helve -> VNI).
+_TCVN3_FONT_RE = re.compile(r"^(?:\.?vn|tcvn)", re.IGNORECASE)
+_VNI_FONT_RE = re.compile(r"^vni[-_ ]", re.IGNORECASE)
+
+
+def _hint_from_font(font_name: str | None) -> str | None:
+    if not font_name:
+        return None
+    name = font_name.strip()
+    if not name:
+        return None
+    if _VNI_FONT_RE.match(name):
+        return "vni"
+    if _TCVN3_FONT_RE.match(name):
+        return "tcvn3"
+    return None
+
+
+def _extract_mtext_font_hint(raw: str) -> str | None:
+    for match in _MTEXT_FONT_RE.finditer(raw or ""):
+        hint = _hint_from_font(match.group(1))
+        if hint:
+            return hint
+    return None
 
 
 def strip_mtext_formatting(text: str) -> str:
@@ -266,11 +310,16 @@ def strip_mtext_formatting(text: str) -> str:
     return re.sub(r"[ \t]+", " ", cleaned).strip()
 
 
-def detect_legacy_encoding(text: str) -> str:
-    """Detect whether text is UTF-8, VNI-Windows, or TCVN3 without mangling UTF-8."""
+def detect_legacy_encoding(
+    text: str,
+    font_name: str | None = None,
+    codepage: str | None = None,
+) -> str:
+    """Detect whether text is UTF-8, VNI-Windows, or TCVN3 without mangling valid UTF-8."""
     if not text or text.isascii():
         return "utf-8"
 
+    # Non-Latin-1 Vietnamese Unicode codepoints prove the string is already UTF-8.
     if _UNICODE_VI_RE.search(text):
         return "utf-8"
 
@@ -282,30 +331,30 @@ def detect_legacy_encoding(text: str) -> str:
     if all(ch in _ENGINEERING_SYMBOLS for ch in non_ascii):
         return "utf-8"
 
-    # Check VNI 2-character vowel+tone pairs first (highly distinctive).
-    vni_pair_hits = 0
-    for i in range(len(text) - 1):
-        if text[i : i + 2] in _VNI_PAIR_KEYS:
-            vni_pair_hits += 1
-    vni_d_hits = len(re.findall(r"[\u00f1\u00d1][aeiouyAEIOUY\u00f4\u00d4\u00f6\u00d6]", text))
+    # Explicit legacy font hint (.Vn* -> TCVN3, VNI-* -> VNI) overrides heuristics.
+    font_hint = _hint_from_font(font_name)
+    if font_hint:
+        return font_hint
 
-    # TCVN3 hits (exclude pure engineering symbols like µ, ·, ×).
-    tcvn3_hits = sum(
-        1 for ch in non_ascii if ch in _TCVN3_STRONG_SIGNATURES and ch not in _ENGINEERING_SYMBOLS
+    # If every non-ASCII character is either a valid Latin-1 Vietnamese vowel or
+    # engineering symbol AND there are no unambiguous VNI pairs, treat as UTF-8.
+    vni_pair_hits = sum(
+        1 for i in range(len(text) - 1) if text[i : i + 2] in _VNI_UNAMBIGUOUS_PAIRS
     )
+    vni_d_hits = len(
+        re.findall(r"[\u00f1\u00d1][aeiouyAEIOUY\u00f4\u00d4\u00f6\u00d6]", text)
+    )
+    tcvn3_hits = sum(1 for ch in non_ascii if ch in _TCVN3_STRONG_SIGNATURES)
 
     if vni_pair_hits > 0 or (vni_d_hits > 0 and tcvn3_hits == 0):
-        # Distinguish VNI from TCVN3 when a TCVN3 word accidentally contains a VNI pair.
-        # TCVN3 vowels never combine an ASCII vowel immediately before a TCVN3 tone mark
-        # in the same way VNI does (e.g. "aù", "eâ", "oâ").
-        if vni_pair_hits >= 1:
-            return "vni"
-        if vni_d_hits >= 1:
-            return "vni"
+        return "vni"
 
     if tcvn3_hits > 0:
         return "tcvn3"
 
+    # Legacy ANSI_1258 / ANSI_1252 codepage alone is NOT sufficient to flip valid
+    # Latin-1 Vietnamese UTF-8 without strong legacy signatures or font hints.
+    _ = codepage
     return "utf-8"
 
 
@@ -331,16 +380,27 @@ def vni_to_utf8(text: str) -> str:
     return "".join(out)
 
 
-def decode_cad_text(raw: str) -> tuple[str, str]:
+def decode_cad_text(
+    raw: str,
+    font_name: str | None = None,
+    codepage: str | None = None,
+) -> tuple[str, str]:
     """Strip MTEXT formatting and decode TCVN3/VNI legacy text if detected.
 
     Returns (decoded_text, encoding) where encoding is 'utf-8', 'tcvn3', or 'vni'.
     """
+    inline_hint = _extract_mtext_font_hint(raw)
+    effective_font = font_name
+    if not effective_font and inline_hint == "tcvn3":
+        effective_font = ".VnArial"
+    elif not effective_font and inline_hint == "vni":
+        effective_font = "VNI-Times"
+
     cleaned = strip_mtext_formatting(raw)
     if not cleaned:
         return "", "utf-8"
 
-    enc = detect_legacy_encoding(cleaned)
+    enc = detect_legacy_encoding(cleaned, font_name=effective_font, codepage=codepage)
     if enc == "tcvn3":
         return tcvn3_to_utf8(cleaned), "tcvn3"
     if enc == "vni":
