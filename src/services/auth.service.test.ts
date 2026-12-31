@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
-import { UnauthorizedException } from "@nestjs/common";
+import { BadRequestException, UnauthorizedException } from "@nestjs/common";
 import { JwtService } from "@nestjs/jwt";
+import * as bcrypt from "bcrypt";
 import type { Request, Response } from "express";
 import type { PrismaService } from "../../shared/Database/prisma.service";
 import { OAuth2Client } from "google-auth-library";
 import { validateRequiredSecrets } from "../config/secrets";
+import { authController } from "../controllers/auth.controller";
 import { GuardMiddleware } from "../middlewares/guard.middleware";
 import { McpAuthService } from "./MCP/mcp-auth.service";
+import { RateLimitService } from "./RateLimit/rate-limit.service";
 import { authServices, hashRefreshToken } from "./auth.service";
 
 const TEST_ACCESS_SECRET =
@@ -199,7 +202,12 @@ function createAuthHarness() {
 function makeFakeRes() {
   let statusCode = 200;
   let body: unknown;
+  const headers: Record<string, string> = {};
   const res = {
+    setHeader(name: string, value: string | number) {
+      headers[name.toLowerCase()] = String(value);
+      return this;
+    },
     status(code: number) {
       statusCode = code;
       return this;
@@ -213,6 +221,7 @@ function makeFakeRes() {
     res,
     getStatus: () => statusCode,
     getBody: () => body as Record<string, unknown>,
+    getHeader: (name: string) => headers[name.toLowerCase()],
   };
 }
 
@@ -570,10 +579,134 @@ async function checkDeletedAndRetiredUserGaps() {
   }
 }
 
+async function checkLoginValidationEnumerationRateLimitAndBigInt() {
+  setValidSecrets();
+  const { prisma, users, jwtService, auth } = createAuthHarness();
+  users.get(7)!.password = await bcrypt.hash("CorrectPass!23", 4);
+  users.get(7)!.setupTokenExpires = BigInt(Date.now() + 60_000);
+  users.get(8)!.password = await bcrypt.hash("CorrectPass!23", 4);
+
+  const fakeReq = {
+    ip: "127.0.0.1",
+    headers: { "user-agent": "auth-test" },
+  } as unknown as Request;
+
+  // 1. Missing/non-string email or password throws 400 BEFORE querying Prisma (no undefined-filter match)
+  let findFirstCalls = 0;
+  const origFindFirst = prisma.user.findFirst;
+  prisma.user.findFirst = (async (args: any) => {
+    findFirstCalls++;
+    return origFindFirst(args);
+  }) as any;
+  try {
+    for (const [email, password] of [
+      [undefined, "SomePass"],
+      ["", "SomePass"],
+      ["   ", "SomePass"],
+      [123, "SomePass"],
+      ["bao@ldn.vn", undefined],
+      ["bao@ldn.vn", ""],
+      ["bao@ldn.vn", 123],
+      [undefined, undefined],
+    ] as Array<[any, any]>) {
+      await assert.rejects(
+        auth.login(email, password, fakeReq, makeFakeRes().res),
+        BadRequestException,
+      );
+    }
+    await assert.rejects(
+      auth.setupPassword(undefined as any, "NewPass123!", makeFakeRes().res),
+      BadRequestException,
+    );
+    await assert.rejects(
+      auth.setupPassword("tok", "" as any, makeFakeRes().res),
+      BadRequestException,
+    );
+    await assert.rejects(
+      auth.forgetPassword(undefined as any, makeFakeRes().res),
+      BadRequestException,
+    );
+    assert.equal(findFirstCalls, 0);
+  } finally {
+    prisma.user.findFirst = origFindFirst;
+  }
+
+  // 2. Non-existent email, wrong password, and inactive user all return identical 401 Invalid email or password
+  const errMissing = await auth
+    .login("missing@ldn.vn", "WrongPass!23", fakeReq, makeFakeRes().res)
+    .catch((e) => e);
+  const errWrongPw = await auth
+    .login("bao@ldn.vn", "WrongPass!23", fakeReq, makeFakeRes().res)
+    .catch((e) => e);
+  const errInactive = await auth
+    .login("disabled@ldn.vn", "CorrectPass!23", fakeReq, makeFakeRes().res)
+    .catch((e) => e);
+  for (const err of [errMissing, errWrongPw, errInactive]) {
+    assert.ok(err instanceof UnauthorizedException);
+    assert.equal(err.message, "Invalid email or password");
+  }
+
+  // 3. Valid login succeeds (trimmed email) and returns tokens
+  const okRes = makeFakeRes();
+  await auth.login("  bao@ldn.vn  ", "CorrectPass!23", fakeReq, okRes.res);
+  assert.equal(okRes.getStatus(), 200);
+  assert.ok(okRes.getBody().accessToken);
+  assert.ok(okRes.getBody().refreshToken);
+
+  // 4. getCurrentUserLogin strips setupTokenExpires (BigInt) so JSON.stringify never fails
+  const activeAccess = jwtService.sign(
+    { sub: 7, email: "bao@ldn.vn", typ: "access" },
+    { secret: TEST_ACCESS_SECRET, expiresIn: "15m" },
+  );
+  const meRes = makeFakeRes();
+  await auth.getCurrentUserLogin(activeAccess, meRes.res);
+  assert.equal(meRes.getStatus(), 200);
+  assert.equal("setupTokenExpires" in meRes.getBody(), false);
+  assert.equal("password" in meRes.getBody(), false);
+  assert.equal("verificationToken" in meRes.getBody(), false);
+  assert.doesNotThrow(() => JSON.stringify(meRes.getBody()));
+
+  // 5. authController login handles undefined body safely (400) and enforces rate limit (429 + Retry-After)
+  const prevLimit = process.env.AUTH_LOGIN_RATE_LIMIT;
+  process.env.AUTH_LOGIN_RATE_LIMIT = "2";
+  try {
+    const controller = new authController(auth, new RateLimitService());
+    await assert.rejects(
+      controller.loginWithUsernameAndPassword(
+        undefined,
+        fakeReq,
+        makeFakeRes().res,
+      ),
+      BadRequestException,
+    );
+    await assert.rejects(
+      controller.loginWithUsernameAndPassword(
+        { email: "bao@ldn.vn", password: "Wrong" },
+        fakeReq,
+        makeFakeRes().res,
+      ),
+      UnauthorizedException,
+    );
+    const blockedRes = makeFakeRes();
+    await controller.loginWithUsernameAndPassword(
+      { email: "bao@ldn.vn", password: "CorrectPass!23" },
+      fakeReq,
+      blockedRes.res,
+    );
+    assert.equal(blockedRes.getStatus(), 429);
+    assert.equal(blockedRes.getBody().code, "RATE_LIMITED");
+    assert.ok(Number(blockedRes.getHeader("retry-after")) >= 1);
+  } finally {
+    if (prevLimit === undefined) delete process.env.AUTH_LOGIN_RATE_LIMIT;
+    else process.env.AUTH_LOGIN_RATE_LIMIT = prevLimit;
+  }
+}
+
 void (async () => {
   checkFailFastSecrets();
   await checkRefreshRotationAndAuthHardening();
   await checkDeletedAndRetiredUserGaps();
+  await checkLoginValidationEnumerationRateLimitAndBigInt();
   console.log("All Auth & Guard H-01 verification checks passed.");
 })().catch((err) => {
   console.error(err);

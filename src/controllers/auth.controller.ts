@@ -6,10 +6,17 @@ import {
   Get,
   HttpCode,
   Injectable,
+  Optional,
   Post,
   Req,
   Res,
 } from "@nestjs/common";
+import {
+  applyRateLimitHeaders,
+  DEFAULT_RATE_LIMIT_WINDOW_MS,
+  RateLimitService,
+  sendRestRateLimitError,
+} from "../services/RateLimit/rate-limit.service";
 interface AccessCodeDoc {
   code: number;
   expiresAt: number;
@@ -22,7 +29,14 @@ export interface LoginData {
 @Controller("auth")
 @Injectable()
 export class authController {
-  constructor(private authService: authServices) {}
+  private readonly rateLimiter: RateLimitService;
+
+  constructor(
+    private authService: authServices,
+    @Optional() rateLimit?: RateLimitService,
+  ) {
+    this.rateLimiter = rateLimit ?? new RateLimitService();
+  }
 
   // static createAccesscode = async (req: Request, res: Response) => {
   //   const { phoneNumber } = req.body;
@@ -95,37 +109,62 @@ export class authController {
   //   }
   // };
   @Post("login")
-  loginWithUsernameAndPassword(
-    @Body() body: any,
+  async loginWithUsernameAndPassword(
+    @Body() body: Record<string, unknown> | undefined,
     @Req() req: Request,
     @Res() res: Response,
   ) {
-    return this.authService.login(body.email, body.password, req, res);
+    const maxAttempts = Math.max(
+      1,
+      Number(process.env.AUTH_LOGIN_RATE_LIMIT) || 10,
+    );
+    const rl = this.rateLimiter.checkAndIncrement(
+      `auth:login:ip:${req?.ip || "unknown"}`,
+      maxAttempts,
+      DEFAULT_RATE_LIMIT_WINDOW_MS,
+    );
+    applyRateLimitHeaders(res, rl);
+    if (!rl.allowed) {
+      sendRestRateLimitError(
+        res,
+        rl,
+        "RATE_LIMITED",
+        "Too many login attempts. Please try again later.",
+      );
+      return;
+    }
+
+    return await this.authService.login(
+      body?.email as string,
+      body?.password as string,
+      req,
+      res,
+    );
   }
 
   @Post("google")
   loginWithGoogle(
-    @Body() body: LoginData,
+    @Body() body: LoginData | undefined,
     @Req() req: Request,
     @Res() res: Response,
   ) {
-    return this.authService.loginWithGoogle(body.token, req, res);
+    return this.authService.loginWithGoogle(body?.token as string, req, res);
   }
 
   @Post("logout")
   @HttpCode(200)
-  logout(@Body() body: { refreshToken: string }) {
-    return this.authService.logout(body.refreshToken);
+  logout(@Body() body: { refreshToken?: string } | undefined) {
+    return this.authService.logout(body?.refreshToken as string);
   }
 
   @Post("check-token")
   @HttpCode(200)
   checkAccessToken(
-    @Body() body: { accessToken: string; refreshToken: string },
+    @Body() body: { accessToken?: string; refreshToken?: string } | undefined,
   ) {
     return this.authService.checkAccessToken(
-      body.accessToken,
-      body.refreshToken,
+      body?.accessToken as string,
+      body?.refreshToken as string,
     );
   }
 
@@ -134,14 +173,23 @@ export class authController {
     return this.authService.registerUser(req, res);
   }
   @Post("setupPassword")
-  setupPassword(@Body() body: any, @Res() res: Response) {
-    return this.authService.setupPassword(body.token, body.password, res);
+  setupPassword(
+    @Body() body: Record<string, unknown> | undefined,
+    @Res() res: Response,
+  ) {
+    return this.authService.setupPassword(
+      body?.token as string,
+      body?.password as string,
+      res,
+    );
   }
 
   @Post("forgetPassword")
-  resetPassword(@Body() body: any, @Res() res: Response) {
-    let email = body.email;
-    return this.authService.forgetPassword(email, res);
+  resetPassword(
+    @Body() body: Record<string, unknown> | undefined,
+    @Res() res: Response,
+  ) {
+    return this.authService.forgetPassword(body?.email as string, res);
   }
   @Get("currentUser")
   getCurrentUser(@Req() req: Request, @Res() res: Response) {
@@ -152,7 +200,7 @@ export class authController {
     return this.authService.getCurrentUserLogin(accessToken, res);
   }
   @Post("refresh")
-  refreshAccessToken(@Body() body: any) {
-    return this.authService.refresh(body.refreshToken);
+  refreshAccessToken(@Body() body: { refreshToken?: string } | undefined) {
+    return this.authService.refresh(body?.refreshToken as string);
   }
 }

@@ -36,22 +36,20 @@ export class authServices {
   };
 
   async login(email: string, password: string, req: Request, res: Response) {
-    const user = await this.prisma.user.findFirst({ where: { email } });
-
-    if (!user) {
-      return res.status(400).json({
-        message: "User not found",
-      });
+    const normalizedEmail = typeof email === "string" ? email.trim() : "";
+    if (!normalizedEmail || typeof password !== "string" || password.length === 0) {
+      throw new BadRequestException("Email and password are required");
     }
-    if (user.isActive !== true)
-      throw new UnauthorizedException(
-        "User is not active. Please set up your password.",
-      );
-    const match = await bcrypt.compare(password, user.password ?? "");
-    if (match === false) {
-      return res.status(400).json({
-        message: "Wrong password",
-      });
+
+    const user = await this.prisma.user.findFirst({
+      where: { email: normalizedEmail },
+    });
+    const match =
+      user && user.isActive === true && user.password
+        ? await bcrypt.compare(password, user.password)
+        : false;
+    if (!user || !match) {
+      throw new UnauthorizedException("Invalid email or password");
     }
 
     return this.createLoginSession(user, req, res);
@@ -389,8 +387,17 @@ export class authServices {
   }
 
   async setupPassword(token: string, password: string, Res: Response) {
+    const normalizedToken = typeof token === "string" ? token.trim() : "";
+    if (
+      !normalizedToken ||
+      typeof password !== "string" ||
+      password.length === 0
+    ) {
+      throw new BadRequestException("Token and password are required");
+    }
+
     const user = await this.prisma.user.findFirst({
-      where: { verificationToken: token },
+      where: { verificationToken: normalizedToken },
     });
     if (!user) {
       throw new Error("Invalid token");
@@ -423,8 +430,13 @@ export class authServices {
   }
 
   async forgetPassword(email: string, res: Response) {
+    const normalizedEmail = typeof email === "string" ? email.trim() : "";
+    if (!normalizedEmail) {
+      throw new BadRequestException("Email is required");
+    }
+
     const user = await this.prisma.user.findFirst({
-      where: { email: email },
+      where: { email: normalizedEmail },
     });
     if (!user || user.isActive !== true) {
       throw new UnauthorizedException("Account is not active");
@@ -445,7 +457,7 @@ export class authServices {
         },
       });
 
-      sendSetupPasswordEmail(email, token);
+      sendSetupPasswordEmail(normalizedEmail, token);
       return res.status(200).json({
         message: "Please check your email to set up your password.",
       });
@@ -499,6 +511,7 @@ export class authServices {
     const {
       password: _password,
       verificationToken: _verificationToken,
+      setupTokenExpires: _setupTokenExpires,
       ...safeUser
     } = user;
     return Res.status(200).json(safeUser);
