@@ -1,4 +1,4 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, Optional } from "@nestjs/common";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -24,6 +24,7 @@ import {
   resolveSafeInsideUploads,
   resolveStoredUploadPath,
 } from "./upload-path.util";
+import { CadExtractorClientService } from "../Project/cad-extractor-client.service";
 
 const execFileAsync = promisify(execFile);
 
@@ -46,6 +47,8 @@ export const CAD_EXTENSIONS = new Set([
   ".glb",
   ".gltf",
   ".ifc",
+  ".dwg",
+  ".dxf",
 ]);
 
 export type CadConversionStatus =
@@ -613,14 +616,115 @@ class RevitCadConverter implements ICadConverter {
   }
 }
 
+class DwgDxfConverter implements ICadConverter {
+  readonly id = "dwg-dxf-sidecar";
+
+  constructor(private readonly client: CadExtractorClientService) {}
+
+  supports(ext: string): boolean {
+    return ext === ".dwg" || ext === ".dxf";
+  }
+
+  async convert(ctx: CadConversionContext): Promise<CadPreviewResult> {
+    const format = ctx.ext === ".dwg" ? "dwg" : "dxf";
+    if (!this.client.isConfigured()) {
+      return {
+        previewUrl: null,
+        previewMimeType: null,
+        previewMetaJson: {
+          format,
+          converter: this.id,
+          has3d: false,
+          note: "CAD_EXTRACTOR_URL is not configured; DWG/DXF extraction skipped.",
+        },
+        conversionStatus: "NONE",
+        conversionError: null,
+      };
+    }
+
+    let sourceBuf: Buffer;
+    try {
+      sourceBuf = await loadSourceBytes(ctx);
+    } catch (err) {
+      return {
+        previewUrl: null,
+        previewMimeType: null,
+        previewMetaJson: { format, converter: this.id, has3d: false },
+        conversionStatus: "FAILED",
+        conversionError: sanitizeErrorMessage(
+          err,
+          `Source ${ctx.ext} file is missing`,
+        ),
+      };
+    }
+
+    try {
+      const fileName =
+        ctx.file.originalName || ctx.file.fileName || `drawing${ctx.ext}`;
+      const extracted = await this.client.extractFromBuffer(
+        sourceBuf,
+        fileName,
+        { renderPreview: true },
+      );
+
+      let previewUrl: string | null = null;
+      let previewMimeType: string | null = null;
+      if (extracted.preview_png_base64) {
+        const pngBuf = Buffer.from(extracted.preview_png_base64, "base64");
+        if (
+          pngBuf.length >= 24 &&
+          pngBuf.length <= MAX_EXTRACTED_PNG_BYTES &&
+          pngBuf.subarray(0, 8).equals(PNG_SIGNATURE)
+        ) {
+          previewUrl = await savePreviewBuffer(
+            ctx.uploadDir,
+            `${format}-preview.png`,
+            pngBuf,
+          );
+          previewMimeType = "image/png";
+        }
+      }
+
+      const meta = this.client.buildCompactPreviewMeta(extracted, format);
+      return {
+        previewUrl,
+        previewMimeType,
+        previewMetaJson: {
+          ...meta,
+          hasThumbnail: Boolean(previewUrl),
+        },
+        conversionStatus: previewUrl ? "READY" : "PARTIAL",
+        conversionError: null,
+      };
+    } catch (err) {
+      return {
+        previewUrl: null,
+        previewMimeType: null,
+        previewMetaJson: { format, converter: this.id, has3d: false },
+        conversionStatus: "FAILED",
+        conversionError: sanitizeErrorMessage(
+          err,
+          "CAD extractor sidecar is unavailable or failed to parse drawing",
+        ),
+      };
+    }
+  }
+}
+
 @Injectable()
 export class CadPreviewService {
   // Ordered pluggable adapters; future Autodesk APS / Trimble providers can register here.
-  private readonly converters: ICadConverter[] = [
-    new WebNative3dConverter(),
-    new OpenSkpConverter(),
-    new RevitCadConverter(),
-  ];
+  private readonly converters: ICadConverter[];
+
+  constructor(@Optional() cadExtractorClient?: CadExtractorClientService) {
+    const client = cadExtractorClient ?? new CadExtractorClientService();
+    this.converters = [
+      new WebNative3dConverter(),
+      new OpenSkpConverter(),
+      new RevitCadConverter(),
+      new DwgDxfConverter(client),
+    ];
+  }
 
   public registerConverter(converter: ICadConverter): void {
     this.converters.unshift(converter);

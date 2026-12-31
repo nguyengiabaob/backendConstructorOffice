@@ -54,6 +54,7 @@
     "check:project-overview": "ts-node src/services/Project/project-overview.service.check.ts",
     "check:project-pnl": "ts-node src/services/Project/project-pnl.service.check.ts",
     "check:project-quotation": "ts-node src/services/Project/project-quotation.service.check.ts",
+    "check:quotation-ai": "ts-node src/services/Project/quotation-ai-draft.service.check.ts",
     "check:phase5a": "ts-node src/services/Project/phase5a-financial-hardening.check.ts",
     "check:material": "ts-node src/services/Material/material.service.check.ts",
     "check:labor": "ts-node src/services/Labor/labor.service.check.ts",

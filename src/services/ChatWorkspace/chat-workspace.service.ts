@@ -6,6 +6,7 @@ import {
   HttpException,
   Injectable,
   NotFoundException,
+  Optional,
 } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import {
@@ -20,7 +21,22 @@ import {
 } from "ai";
 import type { Response } from "express";
 import { PrismaService } from "../../../shared/Database/prisma.service";
+import { ResourceAuthzService } from "../Auth/resource-authz.service";
 import type { McpActorContext } from "../MCP/mcp-auth.service";
+import {
+  extractBoqSpreadsheet,
+  formatSpreadsheetForLlm,
+  isSpreadsheetFile,
+} from "../Project/boq-spreadsheet-extractor";
+import {
+  CadExtractorClientService,
+  isCadDrawingFile,
+} from "../Project/cad-extractor-client.service";
+import {
+  getDisplayFileName,
+  getFileExtension,
+  readStoredFileBuffer,
+} from "../Project/project-file-loader.util";
 import {
   ByokModelFactory,
   type LlmModelCatalogItem,
@@ -55,8 +71,11 @@ const HISTORY_MESSAGE_LIMIT = 30;
 const APPROVAL_TTL_MS = 30 * 60 * 1000;
 const MODEL_DISCOVERY_TIMEOUT_MS = 6_000;
 const OPENROUTER_MAX_MODELS = 40;
-const MYOFFICE_MCP_TOOL_COUNT = 15;
+const MYOFFICE_MCP_TOOL_COUNT = 22;
 const MAX_SOURCE_CITATIONS = 12;
+const MAX_PROJECT_FILES_IN_CHAT = 4;
+const MAX_PROJECT_CAD_CHAT_BYTES = 15 * 1024 * 1024;
+const CHAT_IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 const DEFAULT_THREAD_TITLES = new Set(["New Chat", "Cuộc trò chuyện mới"]);
 
 export interface ChatSourceCitation {
@@ -86,6 +105,8 @@ export interface StreamChatInput {
   executionMode?: unknown;
   language?: unknown;
   attachments?: unknown;
+  projectId?: unknown;
+  fileIds?: unknown;
 }
 
 export interface CreateThreadInput {
@@ -327,8 +348,8 @@ export function buildSystemPrompt(
   return [
     generalAssistantRole,
     langInstruction,
-    "You also have live access to the user's myoffice (ConstructorOffice) workspace via built-in MCP tools for projects, tasks, files, folders, workspace users, and UI translations.",
-    "Do NOT call myoffice tools for unrelated general questions. Whenever the user asks about their myoffice workspace data (projects, tasks, files, folders, team users, translations) or asks to create or update them, ALWAYS call the corresponding myoffice MCP tool(s) to get live data or execute the action — never guess workspace data or say you lack access.",
+    "You also have live access to the user's myoffice (ConstructorOffice) workspace via built-in MCP tools for projects, tasks, files, folders, workspace users, UI translations, material catalog, project cost configs, CAD/BOQ extraction, and DRAFT quotation/addendum creation & item import.",
+    "Do NOT call myoffice tools for unrelated general questions. Whenever the user asks about their myoffice workspace data (projects, tasks, files, folders, team users, translations, quotations/BOQ/addenda, DWG/DXF drawings, material prices) or asks to create or update them, ALWAYS call the corresponding myoffice MCP tool(s) to get live data or execute the action — never guess workspace data or say you lack access.",
     modeNote,
     securityRule,
   ].join(" ");
@@ -606,12 +627,20 @@ export class ChatWorkspaceService {
     }
   >();
 
+  private readonly authz: ResourceAuthzService;
+  private readonly cadExtractor: CadExtractorClientService;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly keyVault: LlmKeyVaultService,
     private readonly modelFactory: ByokModelFactory,
     private readonly mcpBridge: McpBridgeService,
-  ) {}
+    @Optional() authz?: ResourceAuthzService,
+    @Optional() cadExtractor?: CadExtractorClientService,
+  ) {
+    this.authz = authz ?? new ResourceAuthzService(prisma);
+    this.cadExtractor = cadExtractor ?? new CadExtractorClientService();
+  }
 
   public async getProviders(userId: number) {
     const statusMap = await this.keyVault.listProviderStatus(userId);
@@ -1107,8 +1136,241 @@ export class ChatWorkspaceService {
         input?.mcpEnabled !== undefined ? Boolean(input.mcpEnabled) : true;
       const language = normalizeLanguage(input?.language);
       const nonce = createContextNonce();
-      const { parsed: parsedAttachments, hasUntrustedAttachment } =
-        parseAttachments(input?.attachments, nonce);
+      const parsedAttResult = parseAttachments(input?.attachments, nonce);
+      const parsedAttachments: ParsedAttachment[] = [...parsedAttResult.parsed];
+      let hasUntrustedAttachment = parsedAttResult.hasUntrustedAttachment;
+
+      // Optional projectId & project fileIds context (CAD/XLSX/PDF/Image).
+      let contextProjectId: number | null = null;
+      if (input?.projectId !== undefined && input?.projectId !== null && input?.projectId !== "") {
+        const pid = Number(input.projectId);
+        if (!Number.isSafeInteger(pid) || pid < 1 || pid > 2147483647) {
+          throw new BadRequestException("projectId must be a positive integer");
+        }
+        contextProjectId = pid;
+      }
+
+      let contextFileIds: number[] = [];
+      if (input?.fileIds !== undefined && input?.fileIds !== null) {
+        if (!Array.isArray(input.fileIds)) {
+          throw new BadRequestException("fileIds must be an array");
+        }
+        if (input.fileIds.length > MAX_PROJECT_FILES_IN_CHAT) {
+          throw new BadRequestException(
+            `At most ${MAX_PROJECT_FILES_IN_CHAT} project files can be attached per chat turn`,
+          );
+        }
+        contextFileIds = Array.from(
+          new Set(
+            input.fileIds.map((rawId) => {
+              const fid = Number(rawId);
+              if (!Number.isSafeInteger(fid) || fid < 1 || fid > 2147483647) {
+                throw new BadRequestException(
+                  "Each fileId must be a positive integer",
+                );
+              }
+              return fid;
+            }),
+          ),
+        );
+      }
+
+      let projectContextNote: string | null = null;
+      if (contextProjectId !== null || contextFileIds.length > 0) {
+        const authzActor = await this.authz.loadActor(actor.userId);
+        if (contextProjectId !== null) {
+          await this.authz.assertProjectAccess(
+            authzActor,
+            contextProjectId,
+            "read",
+          );
+          const proj = await (this.prisma as any).project?.findUnique?.({
+            where: { id: contextProjectId },
+            select: {
+              id: true,
+              name: true,
+              projectCode: true,
+              location: true,
+              status: true,
+            },
+          });
+          if (proj) {
+            projectContextNote = `Active project context: projectId=${proj.id}, code="${proj.projectCode}", name="${proj.name}", location="${proj.location ?? ""}", status="${proj.status ?? ""}".`;
+          } else {
+            projectContextNote = `Active project context: projectId=${contextProjectId}.`;
+          }
+        }
+
+        for (const fid of contextFileIds) {
+          const checked = await this.authz.assertFileAccess(
+            authzActor,
+            fid,
+            "read",
+          );
+          if (contextProjectId !== null) {
+            let fileProjectId: number | null = checked.projectId ?? null;
+            if (fileProjectId === null && checked.taskId != null) {
+              const t = await this.prisma.task.findUnique({
+                where: { id: checked.taskId },
+                select: { projectId: true },
+              });
+              fileProjectId = t?.projectId ?? null;
+            }
+            if (fileProjectId !== contextProjectId) {
+              throw new ForbiddenException(
+                `File #${fid} does not belong to project #${contextProjectId}`,
+              );
+            }
+          }
+
+          const file = await this.prisma.file.findUnique({ where: { id: fid } });
+          if (!file) {
+            throw new NotFoundException(`File #${fid} not found`);
+          }
+          const name = getDisplayFileName(file);
+          const ext = getFileExtension(file);
+          const mime = (file.mimeType ?? "application/octet-stream")
+            .toLowerCase()
+            .split(";")[0]
+            .trim();
+          const meta: ChatAttachmentMeta = {
+            name,
+            mimeType: mime,
+            size: Math.max(0, Math.round(Number(file.size ?? 0))),
+          };
+
+          if (isCadDrawingFile(name) || isCadDrawingFile(ext)) {
+            hasUntrustedAttachment = true;
+            if (this.cadExtractor.isConfigured()) {
+              const buf = await readStoredFileBuffer(file, {
+                maxBytes: MAX_PROJECT_CAD_CHAT_BYTES,
+              });
+              const extracted = await this.cadExtractor.extractFromBuffer(
+                buf,
+                name,
+                { renderPreview: false },
+              );
+              parsedAttachments.push({
+                meta,
+                part: {
+                  type: "text",
+                  text: wrapUntrustedData(
+                    this.cadExtractor.summarizeForLlm(extracted),
+                    `project_cad_file:${name}`,
+                    nonce,
+                    30_000,
+                  ),
+                },
+              });
+            } else if (
+              file.previewMetaJson &&
+              typeof file.previewMetaJson === "object"
+            ) {
+              parsedAttachments.push({
+                meta,
+                part: {
+                  type: "text",
+                  text: wrapUntrustedData(
+                    file.previewMetaJson,
+                    `project_cad_cached:${name}`,
+                    nonce,
+                    24_000,
+                  ),
+                },
+              });
+            } else {
+              parsedAttachments.push({
+                meta,
+                part: {
+                  type: "text",
+                  text: wrapUntrustedData(
+                    {
+                      fileId: file.id,
+                      fileName: name,
+                      note: "CAD_EXTRACTOR_URL is not configured and no cached CAD metadata exists for this drawing.",
+                    },
+                    `project_cad_unavailable:${name}`,
+                    nonce,
+                  ),
+                },
+              });
+            }
+          } else if (isSpreadsheetFile(name) || isSpreadsheetFile(ext)) {
+            hasUntrustedAttachment = true;
+            const buf = await readStoredFileBuffer(file, {
+              maxBytes: MAX_PROJECT_CAD_CHAT_BYTES,
+            });
+            const extracted = await extractBoqSpreadsheet(buf, name);
+            parsedAttachments.push({
+              meta,
+              part: {
+                type: "text",
+                text: wrapUntrustedData(
+                  formatSpreadsheetForLlm(extracted),
+                  `project_spreadsheet:${name}`,
+                  nonce,
+                  30_000,
+                ),
+              },
+            });
+          } else if (ext === ".pdf" || mime === "application/pdf") {
+            hasUntrustedAttachment = true;
+            const buf = await readStoredFileBuffer(file, {
+              maxBytes: MAX_ATTACHMENT_BYTES,
+            });
+            parsedAttachments.push({
+              meta,
+              part: {
+                type: "file",
+                data: buf,
+                filename: name,
+                mediaType: "application/pdf",
+              },
+            });
+          } else if (CHAT_IMAGE_EXTENSIONS.has(ext) || mime.startsWith("image/")) {
+            hasUntrustedAttachment = true;
+            const buf = await readStoredFileBuffer(file, {
+              maxBytes: MAX_ATTACHMENT_BYTES,
+            });
+            const imageMime = mime.startsWith("image/")
+              ? mime
+              : ext === ".png"
+                ? "image/png"
+                : ext === ".webp"
+                  ? "image/webp"
+                  : "image/jpeg";
+            parsedAttachments.push({
+              meta,
+              part: {
+                type: "image",
+                image: buf,
+                mediaType: imageMime,
+              },
+            });
+          } else if (isTextMimeType(mime)) {
+            hasUntrustedAttachment = true;
+            const buf = await readStoredFileBuffer(file, {
+              maxBytes: MAX_ATTACHMENT_BYTES,
+            });
+            parsedAttachments.push({
+              meta,
+              part: {
+                type: "text",
+                text: wrapUntrustedData(
+                  buf.toString("utf8"),
+                  `project_file:${name}`,
+                  nonce,
+                  30_000,
+                ),
+              },
+            });
+          } else {
+            throw new BadRequestException(
+              `Unsupported project file type "${ext || mime}" for "${name}" in chat`,
+            );
+          }
+        }
+      }
 
       const message =
         typeof input?.message === "string" ? input.message.trim() : "";
@@ -1259,6 +1521,8 @@ export class ChatWorkspaceService {
         mcpEnabled,
         previousAssistantUsedTools,
         hasPendingApproval,
+        hasProjectContext:
+          contextProjectId !== null || contextFileIds.length > 0,
       });
 
       await this.prisma.chatMessage.create({
@@ -1280,8 +1544,11 @@ export class ChatWorkspaceService {
           content: m.content,
         }));
 
-      if (parsedAttachments.length > 0) {
+      if (parsedAttachments.length > 0 || projectContextNote) {
         const parts: Array<TextPart | ImagePart | FilePart> = [];
+        if (projectContextNote) {
+          parts.push({ type: "text", text: projectContextNote });
+        }
         if (message) {
           parts.push({ type: "text", text: message });
         }

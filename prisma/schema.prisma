@@ -376,6 +376,7 @@ model QuotationTemplate {
 model ProjectQuotation {
   id                Int                  @id @default(autoincrement())
   projectId         Int
+  parentQuotationId Int?
   code              String               @unique
   version           Int                  @default(1)
   title             String
@@ -402,11 +403,14 @@ model ProjectQuotation {
   createdAt         DateTime             @default(now())
   updatedAt         DateTime             @updatedAt
 
-  project      Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  exportedFile File?              @relation("QuotationExportFile", fields: [exportedFileId], references: [id], onDelete: SetNull)
-  sections     QuotationSection[]
+  project         Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  parentQuotation ProjectQuotation?  @relation("QuotationAddenda", fields: [parentQuotationId], references: [id], onDelete: SetNull)
+  addenda         ProjectQuotation[] @relation("QuotationAddenda")
+  exportedFile    File?              @relation("QuotationExportFile", fields: [exportedFileId], references: [id], onDelete: SetNull)
+  sections        QuotationSection[]
 
   @@index([projectId, version])
+  @@index([parentQuotationId])
   @@index([exportedFileId])
 }
 

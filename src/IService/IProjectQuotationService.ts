@@ -173,6 +173,7 @@ export interface QuotationCategoryBreakdownItem {
 export interface ProjectQuotationSummary {
   id: number;
   projectId: number;
+  parentQuotationId: number | null;
   code: string;
   version: number;
   title: string;
@@ -219,6 +220,7 @@ export interface CreateProjectQuotationData {
   clientAddress?: string | null;
   pricingMode?: QuotationPricingMode;
   isVariationOrder?: boolean;
+  parentQuotationId?: number | null;
   overheadPct?: number;
   contingencyPct?: number;
   profitPct?: number;
@@ -235,6 +237,7 @@ export interface UpdateProjectQuotationData {
   clientAddress?: string | null;
   pricingMode?: QuotationPricingMode;
   isVariationOrder?: boolean;
+  parentQuotationId?: number | null;
   overheadPct?: number;
   contingencyPct?: number;
   profitPct?: number;

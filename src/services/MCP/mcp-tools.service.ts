@@ -5,6 +5,7 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from "@nestjs/common";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -24,12 +25,58 @@ import {
 } from "../../TokenServices/Project.Token";
 import { isValidSegmentName } from "../File/upload-path.util";
 import { ResourceAuthzService } from "../Auth/resource-authz.service";
+import {
+  extractBoqSpreadsheet,
+  isSpreadsheetFile,
+} from "../Project/boq-spreadsheet-extractor";
+import {
+  CadExtractorClientService,
+  isCadDrawingFile,
+} from "../Project/cad-extractor-client.service";
+import {
+  getDisplayFileName,
+  getFileExtension,
+  readStoredFileBuffer,
+} from "../Project/project-file-loader.util";
+import { ProjectQuotationService } from "../Project/project-quotation.service";
 import type { McpActorContext, McpScope } from "./mcp-auth.service";
 
 const positiveInt = z.number().int().min(1).max(2147483647);
 const taskTypeEnum = z.enum(["TASK", "STORY", "BUG", "EPIC", "SUBTASK"]);
 const taskStatusEnum = z.enum(["TODO", "IN_PROGRESS", "IN_REVIEW", "DONE"]);
 const taskPriorityEnum = z.enum(["LOWEST", "LOW", "MEDIUM", "HIGH", "HIGHEST"]);
+const quotationPricingModeEnum = z.enum([
+  "DETAILED_BREAKDOWN",
+  "UNIT_RATE",
+  "AREA_PACKAGE",
+]);
+const drawingUnitEnum = z.enum(["mm", "cm", "m"]);
+
+const quotationItemInputSchema = z.object({
+  code: z.string().trim().max(80).nullable().optional(),
+  name: z.string().trim().min(1).max(191),
+  unit: z.string().trim().min(1).max(40),
+  quantity: z.number().finite().min(0).optional(),
+  areaFactor: z.number().finite().positive().optional(),
+  materialUnitPrice: z.number().finite().min(0).optional(),
+  laborUnitPrice: z.number().finite().min(0).optional(),
+  machineUnitPrice: z.number().finite().min(0).optional(),
+  unitPrice: z.number().finite().min(0).optional(),
+  budgetCategoryCode: z.string().trim().max(80).nullable().optional(),
+  materialCatalogId: positiveInt.nullable().optional(),
+  sortOrder: z.number().int().min(0).optional(),
+  note: z.string().max(2000).nullable().optional(),
+});
+
+const quotationSectionInputSchema = z.object({
+  code: z.string().trim().max(40).optional(),
+  title: z.string().trim().min(1).max(191),
+  pricingMode: quotationPricingModeEnum.nullable().optional(),
+  milestoneId: positiveInt.nullable().optional(),
+  budgetCategoryCode: z.string().trim().max(80).nullable().optional(),
+  sortOrder: z.number().int().min(0).optional(),
+  items: z.array(quotationItemInputSchema).max(200).optional(),
+});
 
 const MAX_AUDIT_STRING_LENGTH = 500;
 const MAX_AUDIT_JSON_CHARS = 4096;
@@ -112,6 +159,8 @@ function extractErrorMessage(error: unknown): string {
 @Injectable()
 export class McpToolsService {
   private readonly authz: ResourceAuthzService;
+  private readonly projectQuotation: ProjectQuotationService;
+  private readonly cadExtractor: CadExtractorClientService;
 
   constructor(
     @Inject(PROJECT_SERVICE) private readonly projectService: IprojectService,
@@ -120,9 +169,15 @@ export class McpToolsService {
     @Inject(LANGUAGE_SERVICE)
     private readonly languageService: ILanguageService,
     private readonly prisma: PrismaService,
-    authz?: ResourceAuthzService,
+    @Optional() authz?: ResourceAuthzService,
+    @Optional() projectQuotation?: ProjectQuotationService,
+    @Optional() cadExtractor?: CadExtractorClientService,
   ) {
     this.authz = authz ?? new ResourceAuthzService(prisma);
+    this.projectQuotation =
+      projectQuotation ??
+      new ProjectQuotationService(prisma, fileService, this.authz);
+    this.cadExtractor = cadExtractor ?? new CadExtractorClientService();
   }
 
   public async checkWritePermission(
@@ -208,6 +263,30 @@ export class McpToolsService {
           const companyId =
             args?.companyId !== undefined ? toPosInt(args.companyId) : undefined;
           this.authz.resolveCompanyId(companyId === null ? undefined : companyId);
+          return { allowed: true };
+        }
+        case "create_quotation_draft": {
+          const projectId = toPosInt(args?.projectId);
+          if (projectId !== null) {
+            await this.authz.assertProjectFinancialRole(
+              authzActor,
+              projectId,
+              ["DIRECTOR", "PM", "QS"],
+              "Bạn không có quyền tạo báo giá nháp cho dự án này",
+            );
+          }
+          return { allowed: true };
+        }
+        case "import_quotation_items": {
+          const projectId = toPosInt(args?.projectId);
+          if (projectId !== null) {
+            await this.authz.assertProjectFinancialRole(
+              authzActor,
+              projectId,
+              ["DIRECTOR", "PM", "QS"],
+              "Bạn không có quyền import hạng mục BOQ vào báo giá của dự án này",
+            );
+          }
           return { allowed: true };
         }
         default:
@@ -493,7 +572,207 @@ export class McpToolsService {
         }),
     );
 
-    // --- 6 Write tools ---
+    // --- 5 Quotation / BOQ / CAD Read tools ---
+    server.registerTool(
+      "extract_cad_summary",
+      {
+        description:
+          "Extract structured geometry, layer lengths/areas, block counts, texts (from .dwg/.dxf) or BOQ tables (from .xlsx/.csv) for a project file by fileId.",
+        inputSchema: {
+          fileId: positiveInt,
+          drawingUnit: drawingUnitEnum.optional(),
+        },
+        annotations: readAnnotations,
+      },
+      (args) =>
+        this.runTool(actor, "extract_cad_summary", "READ", "read", args, async () => {
+          const authzActor = await this.authz.loadActor(actor.userId);
+          await this.authz.assertFileAccess(authzActor, args.fileId, "read");
+          const file = await this.prisma.file.findUnique({
+            where: { id: args.fileId },
+          });
+          if (!file) {
+            throw new NotFoundException(`File #${args.fileId} not found`);
+          }
+          const fileName = getDisplayFileName(file);
+          const ext = getFileExtension(file);
+
+          if (isCadDrawingFile(fileName) || isCadDrawingFile(ext)) {
+            if (this.cadExtractor.isConfigured()) {
+              const buffer = await readStoredFileBuffer(file, {
+                maxBytes: 50 * 1024 * 1024,
+              });
+              const extracted = await this.cadExtractor.extractFromBuffer(
+                buffer,
+                fileName,
+                { drawingUnit: args.drawingUnit, renderPreview: false },
+              );
+              return {
+                fileId: file.id,
+                fileName,
+                kind: "cad",
+                summary: this.cadExtractor.summarizeForLlm(extracted),
+              };
+            }
+            if (
+              file.previewMetaJson &&
+              typeof file.previewMetaJson === "object"
+            ) {
+              return {
+                fileId: file.id,
+                fileName,
+                kind: "cad_cached_meta",
+                warning:
+                  "CAD_EXTRACTOR_URL is not configured; returning cached previewMetaJson.",
+                summary: file.previewMetaJson,
+              };
+            }
+            throw new BadRequestException(
+              "CAD_EXTRACTOR_URL is not configured and no cached CAD metadata is available for this file.",
+            );
+          }
+
+          if (isSpreadsheetFile(fileName) || isSpreadsheetFile(ext)) {
+            const buffer = await readStoredFileBuffer(file, {
+              maxBytes: 20 * 1024 * 1024,
+            });
+            const extracted = await extractBoqSpreadsheet(buffer, fileName);
+            return {
+              fileId: file.id,
+              fileName,
+              kind: "spreadsheet",
+              summary: extracted,
+            };
+          }
+
+          throw new BadRequestException(
+            `File "${fileName}" (${ext || "unknown"}) is not a supported CAD (.dwg/.dxf) or BOQ spreadsheet (.xlsx/.csv) file.`,
+          );
+        }),
+    );
+
+    server.registerTool(
+      "list_project_quotations",
+      {
+        description:
+          "List quotations and variation orders (phụ lục phát sinh) for a construction project.",
+        inputSchema: {
+          projectId: positiveInt,
+        },
+        annotations: readAnnotations,
+      },
+      (args) =>
+        this.runTool(
+          actor,
+          "list_project_quotations",
+          "READ",
+          "read",
+          args,
+          () => this.projectQuotation.listQuotations(args.projectId, actor.userId),
+        ),
+    );
+
+    server.registerTool(
+      "get_quotation_detail",
+      {
+        description:
+          "Get full details of a project quotation including sections, BOQ items, and totals.",
+        inputSchema: {
+          quotationId: positiveInt,
+        },
+        annotations: readAnnotations,
+      },
+      (args) =>
+        this.runTool(
+          actor,
+          "get_quotation_detail",
+          "READ",
+          "read",
+          args,
+          () => this.projectQuotation.getQuotation(args.quotationId, actor.userId),
+        ),
+    );
+
+    server.registerTool(
+      "search_material_catalog",
+      {
+        description:
+          "Search active construction materials in MaterialCatalog by name, code, or category to look up reference prices and units.",
+        inputSchema: {
+          search: z.string().optional(),
+          category: z.string().optional(),
+          limit: z.number().int().min(1).max(50).default(20),
+        },
+        annotations: readAnnotations,
+      },
+      (args) =>
+        this.runTool(
+          actor,
+          "search_material_catalog",
+          "READ",
+          "read",
+          args,
+          async () => {
+            await this.authz.loadActor(actor.userId);
+            const term = args.search?.trim() ?? "";
+            const category = args.category?.trim() ?? "";
+            const rows = await (this.prisma as any).materialCatalog.findMany({
+              where: {
+                isActive: true,
+                ...(category ? { category: { contains: category } } : {}),
+                ...(term
+                  ? {
+                      OR: [
+                        { name: { contains: term } },
+                        { code: { contains: term } },
+                        { specs: { contains: term } },
+                      ],
+                    }
+                  : {}),
+              },
+              take: args.limit,
+              orderBy: { id: "asc" },
+              select: {
+                id: true,
+                code: true,
+                name: true,
+                category: true,
+                unit: true,
+                referencePrice: true,
+                defaultBudgetCategoryCode: true,
+                specs: true,
+              },
+            });
+            return rows.map((r: any) => ({
+              ...r,
+              referencePrice: Number(r.referencePrice ?? 0),
+            }));
+          },
+        ),
+    );
+
+    server.registerTool(
+      "get_project_cost_config",
+      {
+        description:
+          "Get cost configuration defaults (pricing mode, overhead/contingency/profit/VAT percentages) for a project.",
+        inputSchema: {
+          projectId: positiveInt,
+        },
+        annotations: readAnnotations,
+      },
+      (args) =>
+        this.runTool(
+          actor,
+          "get_project_cost_config",
+          "READ",
+          "read",
+          args,
+          () => this.projectQuotation.getCostConfig(args.projectId, actor.userId),
+        ),
+    );
+
+    // --- 8 Write tools ---
     server.registerTool(
       "create_project",
       {
@@ -679,6 +958,90 @@ export class McpToolsService {
           }
           return this.languageService.setTranslations(args, actor.userId);
         }),
+    );
+
+    server.registerTool(
+      "create_quotation_draft",
+      {
+        description:
+          "Create a new DRAFT project quotation or variation order / addendum (status is always DRAFT; requires DIRECTOR, PM, or QS role).",
+        inputSchema: {
+          projectId: positiveInt,
+          title: z.string().trim().min(1).max(191),
+          pricingMode: quotationPricingModeEnum.optional(),
+          isVariationOrder: z.boolean().optional(),
+          parentQuotationId: positiveInt.nullable().optional(),
+          overheadPct: z.number().finite().min(0).max(100).optional(),
+          contingencyPct: z.number().finite().min(0).max(100).optional(),
+          profitPct: z.number().finite().min(0).max(100).optional(),
+          vatPct: z.number().finite().min(0).max(100).optional(),
+          clientName: z.string().trim().max(191).nullable().optional(),
+          clientPhone: z.string().trim().max(50).nullable().optional(),
+          clientAddress: z.string().trim().max(191).nullable().optional(),
+          note: z.string().max(4000).nullable().optional(),
+          sections: z.array(quotationSectionInputSchema).max(50).optional(),
+        },
+        annotations: nonIdempotentWriteAnnotations,
+      },
+      (args) =>
+        this.runTool(
+          actor,
+          "create_quotation_draft",
+          "WRITE",
+          "write",
+          args,
+          () => {
+            const { projectId, ...rest } = args;
+            return this.projectQuotation.createQuotation(
+              projectId,
+              rest,
+              actor.userId,
+            );
+          },
+        ),
+    );
+
+    server.registerTool(
+      "import_quotation_items",
+      {
+        description:
+          "Import BOQ sections and items into an existing DRAFT quotation using REPLACE or APPEND mode (requires DIRECTOR, PM, or QS role).",
+        inputSchema: {
+          projectId: positiveInt,
+          quotationId: positiveInt,
+          mode: z.enum(["REPLACE", "APPEND"]),
+          sections: z.array(quotationSectionInputSchema).min(1).max(50),
+        },
+        annotations: idempotentWriteAnnotations,
+      },
+      (args) =>
+        this.runTool(
+          actor,
+          "import_quotation_items",
+          "WRITE",
+          "write",
+          args,
+          async () => {
+            const existing = await this.projectQuotation.getQuotation(
+              args.quotationId,
+              actor.userId,
+            );
+            if (existing.projectId !== args.projectId) {
+              throw new NotFoundException("Quotation not found in this project");
+            }
+            if (existing.status !== "DRAFT") {
+              throw new BadRequestException(
+                "MCP import_quotation_items can only modify quotations in DRAFT status",
+              );
+            }
+            return this.projectQuotation.importQuotationItems(
+              args.projectId,
+              args.quotationId,
+              { mode: args.mode, sections: args.sections },
+              actor.userId,
+            );
+          },
+        ),
     );
 
     return server;

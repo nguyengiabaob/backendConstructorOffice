@@ -6,10 +6,11 @@ import { LlmKeyVaultService } from "../services/ChatWorkspace/llm-key-vault.serv
 import { McpBridgeService } from "../services/ChatWorkspace/mcp-bridge.service";
 import { McpModule } from "./mcpModule";
 import { PrismaModule } from "./prisma.module";
+import { ProjectModule } from "./projectModule";
 
 @Module({
   controllers: [ChatWorkspaceController],
-  imports: [PrismaModule, McpModule],
+  imports: [PrismaModule, ProjectModule, McpModule],
   providers: [
     LlmKeyVaultService,
     ByokModelFactory,

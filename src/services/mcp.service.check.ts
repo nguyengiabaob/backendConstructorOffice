@@ -731,6 +731,11 @@ async function checkLiveStreamableHttpAndScopeEnforcement() {
       "get_languages",
       "get_translations",
       "search_users",
+      "extract_cad_summary",
+      "list_project_quotations",
+      "get_quotation_detail",
+      "search_material_catalog",
+      "get_project_cost_config",
     ];
     const expectedWriteTools = [
       "create_project",
@@ -739,6 +744,8 @@ async function checkLiveStreamableHttpAndScopeEnforcement() {
       "update_task",
       "create_folder",
       "set_translations",
+      "create_quotation_draft",
+      "import_quotation_items",
     ];
     const actualNames = tools.map((t) => t.name).sort();
     assert.deepEqual(

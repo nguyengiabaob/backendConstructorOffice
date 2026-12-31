@@ -3,6 +3,7 @@ export interface McpIntentRouterInput {
   mcpEnabled: boolean;
   previousAssistantUsedTools?: boolean;
   hasPendingApproval?: boolean;
+  hasProjectContext?: boolean;
 }
 
 export interface McpIntentDecision {
@@ -11,7 +12,7 @@ export interface McpIntentDecision {
 }
 
 const DIRECT_MCP_TOOL_PATTERN =
-  /\b(search_projects|get_project|create_project|update_project|search_tasks|get_task|create_task|update_task|search_files|get_folders|create_folder|get_languages|get_translations|set_translations|search_users)\b/;
+  /\b(search_projects|get_project|create_project|update_project|search_tasks|get_task|create_task|update_task|search_files|get_folders|create_folder|get_languages|get_translations|set_translations|search_users|extract_cad_summary|list_project_quotations|get_quotation_detail|search_material_catalog|get_project_cost_config|create_quotation_draft|import_quotation_items)\b/;
 
 const EXPLICIT_SYSTEM_TRIGGER_PATTERN =
   /\b(mcp|myoffice|my office|constructoroffice|workspace|trong he thong|he thong noi bo|trong app|trong phan mem|du lieu noi bo|database|csdl)\b/;
@@ -47,6 +48,9 @@ const CODE_FILE_THEORY_PATTERN =
 
 const USER_TEAM_DOMAIN_PATTERN =
   /\b(nhan su|nhan vien|thanh vien|danh sach user|tim user|search user|list users?|nguoi phu trach|assignee)\b/;
+
+const QUOTATION_BOQ_DOMAIN_PATTERN =
+  /\b(bao gia|phu luc|phat sinh|boq|dwg|dxf|boc tach|du toan|quotations?|addend(um|a)|variations?|variation orders?|danh muc vat tu|vat lieu|material catalog|cost config)\b/;
 
 const APP_LOCALIZATION_DOMAIN_PATTERN =
   /\b(ban dich he thong|ngon ngu he thong|translation keys?|translations|company languages?|i18n|ngon ngu ung dung|ngon ngu app)\b/;
@@ -97,6 +101,10 @@ export function shouldAttachMcpTools(
     return { useMcp: false, reason: "mcp_disabled" };
   }
 
+  if (input.hasProjectContext) {
+    return { useMcp: true, reason: "explicit_project_context" };
+  }
+
   const normalized = normalizeIntentText(input.message ?? "");
   if (!normalized) {
     return { useMcp: false, reason: "empty_message" };
@@ -108,6 +116,10 @@ export function shouldAttachMcpTools(
 
   if (EXPLICIT_SYSTEM_TRIGGER_PATTERN.test(normalized)) {
     return { useMcp: true, reason: "explicit_system_trigger" };
+  }
+
+  if (QUOTATION_BOQ_DOMAIN_PATTERN.test(normalized)) {
+    return { useMcp: true, reason: "domain_quotations" };
   }
 
   if (

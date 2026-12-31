@@ -1194,6 +1194,39 @@ export class ProjectQuotationService {
     }
   }
 
+  private async validateParentQuotation(
+    projectId: number,
+    parentQuotationId: unknown,
+    selfQuotationId?: number,
+    db: any = this.prisma,
+  ): Promise<number | null> {
+    if (parentQuotationId === undefined || parentQuotationId === null) {
+      return null;
+    }
+    const parsedId = parseStrictPositiveInt(
+      parentQuotationId,
+      "parentQuotationId",
+    );
+    if (selfQuotationId !== undefined && parsedId === selfQuotationId) {
+      throw new BadRequestException(
+        "parentQuotationId cannot reference the quotation itself",
+      );
+    }
+    if (!db.projectQuotation?.findUnique) {
+      return parsedId;
+    }
+    const parent = await db.projectQuotation.findUnique({
+      where: { id: parsedId },
+      select: { id: true, projectId: true },
+    });
+    if (!parent || parent.projectId !== projectId) {
+      throw new BadRequestException(
+        "parentQuotationId must reference an existing quotation in the same project",
+      );
+    }
+    return parent.id;
+  }
+
   private async getProjectApprovalThreshold(
     projectId: number,
     db: any = this.prisma,
@@ -1237,6 +1270,7 @@ export class ProjectQuotationService {
     return {
       id: row.id,
       projectId: row.projectId,
+      parentQuotationId: row.parentQuotationId ?? null,
       code: row.code,
       version: row.version,
       title: row.title,
@@ -1978,6 +2012,12 @@ export class ProjectQuotationService {
 
     try {
       const created = await (this.prisma as any).$transaction(async (tx: any) => {
+        const parentQuotationId = await this.validateParentQuotation(
+          projectId,
+          data.parentQuotationId,
+          undefined,
+          tx,
+        );
         await this.validateSectionMilestones(projectId, rawSections, tx);
         await this.validateItemMaterials(rawSections, tx);
         const code =
@@ -1986,6 +2026,7 @@ export class ProjectQuotationService {
         const row = await tx.projectQuotation.create({
           data: {
             projectId,
+            parentQuotationId,
             code,
             version: 1,
             title: data.title.trim(),
@@ -2207,6 +2248,15 @@ export class ProjectQuotationService {
     });
 
     const updated = await (this.prisma as any).$transaction(async (tx: any) => {
+      const parentQuotationId =
+        data.parentQuotationId !== undefined
+          ? await this.validateParentQuotation(
+              existing.projectId,
+              data.parentQuotationId,
+              quotationId,
+              tx,
+            )
+          : (existing.parentQuotationId ?? null);
       if (replacingSections) {
         await this.validateSectionMilestones(
           existing.projectId,
@@ -2241,6 +2291,7 @@ export class ProjectQuotationService {
           clientAddress,
           pricingMode,
           isVariationOrder,
+          parentQuotationId,
           overheadPct,
           contingencyPct,
           profitPct,
@@ -2474,6 +2525,7 @@ export class ProjectQuotationService {
       return tx.projectQuotation.create({
         data: {
           projectId: source.projectId,
+          parentQuotationId: source.parentQuotationId ?? null,
           code: candidateCode,
           version: nextVersion,
           title,

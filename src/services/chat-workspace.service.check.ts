@@ -604,13 +604,13 @@ async function checkMcpBridgeModesAndAudit() {
     approveEvents.push(evt),
   );
   try {
-    assert.equal(approveSession.discoveredTools.length, 15);
-    assert.equal(Object.keys(approveSession.tools).length, 15);
+    assert.equal(approveSession.discoveredTools.length, 22);
+    assert.equal(Object.keys(approveSession.tools).length, 22);
 
     const readTools = approveSession.discoveredTools.filter((t) => t.readOnly);
     const writeTools = approveSession.discoveredTools.filter((t) => !t.readOnly);
-    assert.equal(readTools.length, 9);
-    assert.equal(writeTools.length, 6);
+    assert.equal(readTools.length, 14);
+    assert.equal(writeTools.length, 8);
 
     for (const rt of readTools) {
       assert.equal(
@@ -690,7 +690,7 @@ async function checkApprovalsOwnershipConcurrencyAndSseMissingKey() {
   const providersPayload = await service.getProviders(7);
   assert.equal(providersPayload.providers.length, 4);
   assert.equal(providersPayload.mcpBuiltIn.id, "myoffice");
-  assert.equal(providersPayload.mcpBuiltIn.toolCount, 15);
+  assert.equal(providersPayload.mcpBuiltIn.toolCount, 22);
 
   // Create thread & enforce ownership
   const thread = await service.createThread(7, {
@@ -1065,7 +1065,7 @@ async function checkSanitizedToolSchemasAndSystemPrompt() {
     { type: "string" },
   );
 
-  // Integration check: all 15 MCP tools discovered via McpBridgeService have sanitized schemas.
+  // Integration check: all 22 MCP tools discovered via McpBridgeService have sanitized schemas.
   const { prisma } = createInMemoryPrisma();
   const { mcpToolsService } = createMockMcpToolsService(prisma);
   const bridge = new McpBridgeService(mcpToolsService);
@@ -1074,7 +1074,7 @@ async function checkSanitizedToolSchemasAndSystemPrompt() {
     "auto",
   );
   try {
-    assert.equal(Object.keys(session.tools).length, 15);
+    assert.equal(Object.keys(session.tools).length, 22);
     for (const [toolName, aiTool] of Object.entries(session.tools)) {
       const jsonSchemaObj = (aiTool as any).inputSchema?.jsonSchema;
       assert.ok(jsonSchemaObj, `Tool ${toolName} must expose jsonSchema`);
